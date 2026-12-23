@@ -1,0 +1,345 @@
+jest.mock("react-native-tcp-socket", () => ({
+  __esModule: true,
+  default: {
+    createServer: jest.fn(() => ({
+      listen: jest.fn((_opts: any, cb: () => void) => cb()),
+      on: jest.fn(),
+      close: jest.fn(),
+    })),
+  },
+}));
+
+jest.mock("@react-native-community/netinfo", () => ({
+  __esModule: true,
+  default: {
+    fetch: jest.fn(async () => ({ type: "wifi", details: { ipAddress: "127.0.0.1" } })),
+  },
+}));
+
+import {
+  AdFilterPlaylistStore,
+  DEFAULT_RESOLVE_TIMEOUT_MS,
+  DEFAULT_SELF_CHECK_TIMEOUT_MS,
+  constantTimeEqual,
+  defaultSelfCheckLocalPlaylist,
+  parseAdFilterRequestPath,
+  adFilterService,
+} from "../adFilterService";
+import { sharedTcpHttpServer } from "../tcpHttpServer";
+
+describe("adFilterService", () => {
+  afterEach(() => {
+    adFilterService.clearCache();
+    jest.restoreAllMocks();
+  });
+
+  it("compares tokens in constant time helper", () => {
+    expect(constantTimeEqual("abcdef1234", "abcdef1234")).toBe(true);
+    expect(constantTimeEqual("abcdef1234", "abcdef1235")).toBe(false);
+    expect(constantTimeEqual("short", "longer")).toBe(false);
+  });
+
+  it("parses strict /adfilter/<id>/<token>.m3u8 paths and rejects arbitrary URLs", () => {
+    expect(parseAdFilterRequestPath("/adfilter/1-abc12345/0123456789abcdef0123456789abcdef.m3u8")).toEqual({
+      id: "1-abc12345",
+      token: "0123456789abcdef0123456789abcdef",
+    });
+    expect(parseAdFilterRequestPath("/adfilter/../../etc/passwd")).toBeNull();
+    expect(parseAdFilterRequestPath("/m3u8?url=https://evil.example.com")).toBeNull();
+    expect(parseAdFilterRequestPath("/adfilter/1-abc/short.m3u8")).toBeNull();
+  });
+
+  it("evicts oldest entries when cache exceeds maxEntries", () => {
+    const store = new AdFilterPlaylistStore(2, 60_000);
+    const first = store.put("#EXTM3U\nfirst\n");
+    const second = store.put("#EXTM3U\nsecond\n");
+    const third = store.put("#EXTM3U\nthird\n");
+
+    expect(store.size()).toBe(2);
+    expect(store.get(first.id, first.token)).toBeNull();
+    expect(store.get(second.id, second.token)).toBe("#EXTM3U\nsecond\n");
+    expect(store.get(third.id, third.token)).toBe("#EXTM3U\nthird\n");
+  });
+
+  it("serves stored playlists only to loopback with valid token", async () => {
+    const playlistWithAd = [
+      "#EXTM3U",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i}.ts`),
+      "#EXT-X-DISCONTINUITY",
+      "#EXTINF:10.0,\nad/a0.ts",
+      "#EXT-X-DISCONTINUITY",
+      ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i + 15}.ts`),
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+
+    const fetchSpy = jest.spyOn(global, "fetch" as any).mockResolvedValue({
+      ok: true,
+      status: 200,
+      url: "https://cdn.example.com/v1/index.m3u8",
+      text: async () => playlistWithAd,
+    });
+
+    const result = await adFilterService.resolvePlayableUrl(
+      "https://cdn.example.com/v1/index.m3u8",
+      { enabled: true, selfCheck: async () => true }
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(result.filtered).toBe(true);
+    expect(result.url).toMatch(/^http:\/\/127\.0\.0\.1:12346\/adfilter\/.+\.m3u8$/);
+
+    const pathOnly = result.url.replace(/^http:\/\/127\.0\.0\.1:12346/, "");
+
+    // Valid loopback GET
+    const okResp = adFilterService.handleRequest({
+      method: "GET",
+      url: pathOnly,
+      headers: {},
+      body: "",
+      remoteAddress: "127.0.0.1",
+    });
+    expect(okResp.statusCode).toBe(200);
+    expect(okResp.headers["Content-Type"]).toContain("mpegurl");
+    expect(okResp.body).not.toContain("ad/a0.ts");
+
+    // Valid loopback HEAD
+    const headResp = adFilterService.handleRequest({
+      method: "HEAD",
+      url: pathOnly,
+      headers: {},
+      body: "",
+      remoteAddress: "::ffff:127.0.0.1",
+    });
+    expect(headResp.statusCode).toBe(200);
+    expect(headResp.headOnly).toBe(true);
+
+    // Non-loopback rejected
+    const lanResp = adFilterService.handleRequest({
+      method: "GET",
+      url: pathOnly,
+      headers: {},
+      body: "",
+      remoteAddress: "192.168.1.50",
+    });
+    expect(lanResp.statusCode).toBe(403);
+
+    // Wrong token rejected
+    const badTokenPath = pathOnly.replace(/[0-9a-f]{32}\.m3u8$/, "0".repeat(32) + ".m3u8");
+    const badResp = adFilterService.handleRequest({
+      method: "GET",
+      url: badTokenPath,
+      headers: {},
+      body: "",
+      remoteAddress: "127.0.0.1",
+    });
+    expect(badResp.statusCode).toBe(403);
+
+    // Disallowed HTTP method
+    const postResp = adFilterService.handleRequest({
+      method: "POST",
+      url: pathOnly,
+      headers: {},
+      body: "",
+      remoteAddress: "127.0.0.1",
+    });
+    expect(postResp.statusCode).toBe(405);
+  });
+
+  it("falls back to original URL when disabled, non-m3u8, or fetch fails", async () => {
+    const rawUrl = "https://cdn.example.com/movie/index.m3u8";
+    const mp4Url = "https://cdn.example.com/movie/video.mp4";
+
+    expect((await adFilterService.resolvePlayableUrl(rawUrl, { enabled: false })).url).toBe(rawUrl);
+    expect((await adFilterService.resolvePlayableUrl(mp4Url, { enabled: true })).url).toBe(mp4Url);
+
+    jest.spyOn(global, "fetch" as any).mockRejectedValue(new Error("Network down"));
+    const failed = await adFilterService.resolvePlayableUrl(rawUrl, { enabled: true });
+    expect(failed.filtered).toBe(false);
+    expect(failed.reason).toBe("error");
+    expect(failed.url).toBe(rawUrl);
+  });
+
+  it("hard-times out when startLocal hangs forever and falls back to original URL", async () => {
+    const rawUrl = "https://cdn.example.com/movie/index.m3u8";
+    jest.spyOn(sharedTcpHttpServer, "startLocal").mockImplementation(
+      () => new Promise<string>(() => {}) // never settles
+    );
+
+    const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+      enabled: true,
+      timeoutMs: 40,
+    });
+    expect(res).toEqual({ url: rawUrl, filtered: false, reason: "timeout" });
+  });
+
+  it("hard-times out when fetch hangs forever and falls back to original URL", async () => {
+    const rawUrl = "https://cdn.example.com/movie/index.m3u8";
+    jest.spyOn(global, "fetch" as any).mockImplementation(
+      () => new Promise(() => {}) // never settles
+    );
+
+    const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+      enabled: true,
+      timeoutMs: 40,
+    });
+    expect(res).toEqual({ url: rawUrl, filtered: false, reason: "timeout" });
+  });
+
+  it("falls back to original URL when local playlist self-check fails", async () => {
+    const rawUrl = "https://cdn.example.com/v1/index.m3u8";
+    const playlistWithAd = [
+      "#EXTM3U",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i}.ts`),
+      "#EXT-X-DISCONTINUITY",
+      "#EXTINF:10.0,\nad/a0.ts",
+      "#EXT-X-DISCONTINUITY",
+      ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i + 15}.ts`),
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+
+    jest.spyOn(global, "fetch" as any).mockResolvedValue({
+      ok: true,
+      status: 200,
+      url: rawUrl,
+      text: async () => playlistWithAd,
+    });
+
+    const selfCheck = jest.fn(async () => false);
+    const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+      enabled: true,
+      selfCheck,
+    });
+    expect(selfCheck).toHaveBeenCalledTimes(2);
+    expect(res.filtered).toBe(false);
+    expect(res.reason).toBe("self_check_failed");
+    expect(res.url).toBe(rawUrl);
+  });
+
+  it("uses updated timeout constants and sends mpegurl Accept header", async () => {
+    expect(DEFAULT_RESOLVE_TIMEOUT_MS).toBe(12000);
+    expect(DEFAULT_SELF_CHECK_TIMEOUT_MS).toBe(3000);
+
+    const rawUrl = "https://cdn.example.com/v1/index.m3u8";
+    const fetchSpy = jest.spyOn(global, "fetch" as any).mockResolvedValue({
+      ok: true,
+      status: 200,
+      url: rawUrl,
+      text: async () => "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10,\nmain/s0.ts\n#EXT-X-ENDLIST\n",
+    });
+
+    const res = await adFilterService.resolvePlayableUrl(rawUrl, { enabled: true });
+    expect(res.reason).toBe("unchanged");
+    expect(fetchSpy).toHaveBeenCalledWith(
+      rawUrl,
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Accept: "application/vnd.apple.mpegurl,*/*",
+        }),
+      })
+    );
+  });
+
+  it("does not retry HTTP 404 and reports reason=http_404", async () => {
+    const rawUrl = "https://cdn.example.com/missing/index.m3u8";
+    const fetchSpy = jest.spyOn(global, "fetch" as any).mockResolvedValue({
+      ok: false,
+      status: 404,
+      url: rawUrl,
+      text: async () => "Not Found",
+    });
+
+    const res = await adFilterService.resolvePlayableUrl(rawUrl, { enabled: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(res).toEqual({ url: rawUrl, filtered: false, reason: "http_404" });
+  });
+
+  it("retries once on HTTP 5xx and succeeds if second attempt recovers", async () => {
+    const rawUrl = "https://cdn.example.com/flaky/index.m3u8";
+    const playlistWithAd = [
+      "#EXTM3U",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i}.ts`),
+      "#EXT-X-DISCONTINUITY",
+      "#EXTINF:10.0,\nad/a0.ts",
+      "#EXT-X-DISCONTINUITY",
+      ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i + 15}.ts`),
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+
+    const fetchSpy = jest
+      .spyOn(global, "fetch" as any)
+      .mockResolvedValueOnce({ ok: false, status: 503, url: rawUrl, text: async () => "Busy" })
+      .mockResolvedValueOnce({ ok: true, status: 200, url: rawUrl, text: async () => playlistWithAd });
+
+    const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+      enabled: true,
+      selfCheck: async () => true,
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(res.filtered).toBe(true);
+    expect(res.stats?.removedBlocks).toBe(1);
+  });
+
+  it("retries self-check once and succeeds when second check returns true", async () => {
+    const rawUrl = "https://cdn.example.com/v1/index.m3u8";
+    const playlistWithAd = [
+      "#EXTM3U",
+      "#EXT-X-TARGETDURATION:10",
+      "#EXT-X-PLAYLIST-TYPE:VOD",
+      ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i}.ts`),
+      "#EXT-X-DISCONTINUITY",
+      "#EXTINF:10.0,\nad/a0.ts",
+      "#EXT-X-DISCONTINUITY",
+      ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i + 15}.ts`),
+      "#EXT-X-ENDLIST",
+    ].join("\n");
+
+    jest.spyOn(global, "fetch" as any).mockResolvedValue({
+      ok: true,
+      status: 200,
+      url: rawUrl,
+      text: async () => playlistWithAd,
+    });
+
+    const selfCheck = jest
+      .fn<Promise<boolean>, [string, number]>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
+
+    const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+      enabled: true,
+      selfCheck,
+    });
+    expect(selfCheck).toHaveBeenCalledTimes(2);
+    expect(res.filtered).toBe(true);
+  });
+
+  it("defaultSelfCheckLocalPlaylist requires HTTP 200 and #EXTM3U header", async () => {
+    const fetchSpy = jest.spyOn(global, "fetch" as any);
+
+    fetchSpy.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => "#EXTM3U\n#EXT-X-ENDLIST\n",
+    });
+    expect(await defaultSelfCheckLocalPlaylist("http://127.0.0.1:12346/adfilter/a/b.m3u8", 500)).toBe(true);
+
+    fetchSpy.mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      text: async () => "Forbidden",
+    });
+    expect(await defaultSelfCheckLocalPlaylist("http://127.0.0.1:12346/adfilter/a/b.m3u8", 500)).toBe(false);
+
+    fetchSpy.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () => "not a playlist",
+    });
+    expect(await defaultSelfCheckLocalPlaylist("http://127.0.0.1:12346/adfilter/a/b.m3u8", 500)).toBe(false);
+  });
+});

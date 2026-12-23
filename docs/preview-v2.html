@@ -1,0 +1,905 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1920, initial-scale=1.0" />
+<title>OrionTV v2 — 1920×1080 TV 10-foot UI 預覽</title>
+<style>
+  :root {
+    --bg: #121417;
+    --surface: #1C1F24;
+    --surface-elevated: #252930;
+    --border: #2E333B;
+    --text: #ECEDEE;
+    --text-muted: #A6ADB4;
+    --primary: #00bb5e;
+    --focus: #34D399;
+    --gold: #FBBF24;
+    --safe-x: 77px;   /* 4.0% of 1920 */
+    --safe-y: 38px;   /* 3.5% of 1080 */
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 1920px;
+    background: #0a0b0d;
+    color: var(--text);
+    font-family: "Noto Sans TC", "Droid Sans Fallback", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .switcher {
+    display: flex;
+    gap: 12px;
+    padding: 12px 24px;
+    background: #0f1114;
+    border-bottom: 1px solid var(--border);
+    align-items: center;
+    font-size: 14px;
+    color: var(--text-muted);
+  }
+  .switcher a {
+    color: var(--text);
+    text-decoration: none;
+    padding: 6px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .switcher a.active {
+    border-color: var(--focus);
+    color: var(--focus);
+    background: rgba(0, 187, 94, 0.14);
+  }
+
+  /* Pure single-screen mode for Playwright screenshots */
+  body.capture .switcher { display: none; }
+  body.capture .screen { display: none; }
+  body.capture-home #screen-home { display: block; }
+  body.capture-live #screen-live { display: block; }
+
+  .screen {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    background: var(--bg);
+    overflow: hidden;
+    margin-bottom: 40px;
+  }
+  body.capture .screen { margin-bottom: 0; }
+
+  /* Overscan safe-area dashed guides */
+  .safe-guide {
+    position: absolute;
+    left: var(--safe-x);
+    right: var(--safe-x);
+    top: var(--safe-y);
+    bottom: var(--safe-y);
+    border: 1.5px dashed rgba(251, 191, 36, 0.55);
+    pointer-events: none;
+    z-index: 90;
+  }
+  .safe-badge {
+    position: absolute;
+    background: rgba(251, 191, 36, 0.16);
+    border: 1px solid rgba(251, 191, 36, 0.65);
+    color: #FDE68A;
+    font-size: 12px;
+    line-height: 16px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    z-index: 91;
+    pointer-events: none;
+  }
+  .safe-badge.tl { top: 8px; left: 77px; }
+  .safe-badge.br { bottom: 8px; right: 77px; }
+
+  .safe-content {
+    position: absolute;
+    left: var(--safe-x);
+    right: var(--safe-x);
+    top: var(--safe-y);
+    bottom: var(--safe-y);
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ==================== TvTopNav ==================== */
+  .top-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 10px;
+    margin-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .nav-left { display: flex; align-items: center; }
+  .brand {
+    display: flex;
+    align-items: center;
+    margin-right: 20px;
+    padding-right: 4px;
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 5px;
+    background: var(--primary);
+    margin-right: 8px;
+  }
+  .brand-text {
+    color: #fff;
+    font-size: 24px;
+    line-height: 32px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+  }
+  .nav-list { display: flex; align-items: center; gap: 8px; }
+  .nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-radius: 10px;
+    border: 2.5px solid transparent;
+    font-size: 22px;
+    line-height: 30px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+  .nav-item.active {
+    color: var(--focus);
+    font-weight: 700;
+    background: rgba(0, 187, 94, 0.14);
+    border-color: rgba(52, 211, 153, 0.28);
+  }
+  .nav-item.active::after {
+    content: "";
+    position: absolute;
+    left: 12px; right: 12px; bottom: -2px;
+    height: 3px; border-radius: 2px;
+    background: var(--primary);
+  }
+  .nav-right {
+    font-size: 16px;
+    line-height: 22px;
+    color: var(--text-muted);
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .close-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: 10px;
+    border: 2.5px solid transparent;
+    background: rgba(255,255,255,0.06);
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  /* ==================== HOME SCREEN ==================== */
+  .home-body {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+  .sidebar {
+    width: 256px;          /* 14.5% of 1766 */
+    margin-right: 24px;
+    padding-right: 10px;
+    border-right: 1px solid var(--border);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+  }
+  .cat-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    padding: 11px 14px;
+    border-radius: 10px;
+    border: 2.5px solid transparent;
+    font-size: 18px;
+    line-height: 25px;
+    color: var(--text-muted);
+    font-weight: 500;
+    min-height: 48px;
+  }
+  .cat-item span { padding-left: 4px; }
+  .cat-item.selected {
+    background: rgba(0, 187, 94, 0.14);
+    border-color: rgba(52, 211, 153, 0.24);
+    color: var(--focus);
+    font-weight: 700;
+  }
+  .cat-item.selected::before {
+    content: "";
+    position: absolute;
+    left: 4px; top: 10px; bottom: 10px;
+    width: 4px; border-radius: 2px;
+    background: var(--primary);
+  }
+  .cat-item.focused {
+    background: rgba(0, 187, 94, 0.30);
+    border-color: var(--focus);
+    color: #fff;
+    font-weight: 700;
+  }
+
+  .main-col {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .tag-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 16px;
+    margin-bottom: 8px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .tag-chip {
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 2.5px solid transparent;
+    background: var(--surface);
+    color: var(--text-muted);
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .tag-chip.selected {
+    background: rgba(0, 187, 94, 0.18);
+    border-color: var(--primary);
+    color: var(--focus);
+    font-weight: 700;
+  }
+  .tag-chip.more {
+    color: #6B7280;
+    background: transparent;
+    padding: 6px 6px;
+  }
+
+  /* 6-column poster wall inside mainWidth 1486px (gridPaddingH 16, colGap 20, slotWidth 225, cardWidth 217, cardHeight 326) */
+  .poster-grid {
+    flex: 1;
+    padding: 14px 16px 24px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    overflow: hidden;
+  }
+  .poster-row {
+    display: flex;
+    justify-content: flex-start;
+    gap: 20px;
+  }
+  .card-slot {
+    width: 225px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    transition: transform 0.15s ease;
+  }
+  .card-slot.focused {
+    transform: scale(1.06);
+    z-index: 10;
+  }
+  .card-frame {
+    border-radius: 12px;
+    border: 3px solid transparent;
+    padding: 1px;
+  }
+  .card-slot.focused .card-frame {
+    border-color: var(--focus);
+    background: var(--surface-elevated);
+    box-shadow: 0 0 18px rgba(0, 187, 94, 0.72);
+  }
+  .poster {
+    position: relative;
+    width: 217px;
+    height: 326px; /* exact 2:3 ratio */
+    border-radius: 8px;
+    overflow: hidden;
+    display: flex;
+    align-items: flex-end;
+    padding: 16px;
+    background: #232833;
+  }
+  .poster-label {
+    font-size: 20px;
+    line-height: 28px;
+    font-weight: 800;
+    color: rgba(255,255,255,0.92);
+    text-shadow: 0 2px 8px rgba(0,0,0,0.65);
+  }
+  .poster-source {
+    position: absolute;
+    top: 6px; left: 6px;
+    background: rgba(0,0,0,0.78);
+    color: #F3F4F6;
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+  .poster-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(0,0,0,0.28);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .continue-badge {
+    background: var(--primary);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 6px;
+  }
+  .progress-track {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 4px;
+    background: rgba(0,0,0,0.85);
+  }
+  .progress-fill {
+    height: 4px;
+    background: var(--focus);
+  }
+  .card-info {
+    width: 225px;
+    margin-top: 7px;
+    padding: 0 3px;
+  }
+  .card-title {
+    font-size: 17px;
+    line-height: 24px;
+    min-height: 48px;  /* fixed 2-line height */
+    font-weight: 600;
+    color: var(--text);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .card-slot.focused .card-title {
+    color: #fff;
+    font-weight: 700;
+  }
+  .card-meta {
+    margin-top: 3px;
+    min-height: 20px;
+    font-size: 14px;
+    line-height: 20px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+  .card-meta .star { color: var(--gold); font-weight: 700; }
+  .card-meta .continue { color: var(--focus); font-weight: 600; }
+
+  /* ==================== LIVE SCREEN ==================== */
+  #screen-live {
+    background: linear-gradient(135deg, #0b1116 0%, #091815 45%, #0d0f13 100%);
+  }
+  .live-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(10, 12, 14, 0.84);
+  }
+  .live-panel {
+    flex: 1;
+    background: rgba(22, 25, 30, 0.96);
+    border-radius: 16px;
+    border: 1px solid var(--border);
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+  }
+  .live-split {
+    flex: 1;
+    display: flex;
+    gap: 20px;
+    min-height: 0;
+  }
+  .live-groups {
+    width: 378px; /* 22% of 1718 */
+    border-right: 1px solid var(--border);
+    padding-right: 12px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .col-heading {
+    color: var(--text-muted);
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 600;
+    margin-bottom: 10px;
+    padding: 0 6px;
+  }
+  .group-list { display: flex; flex-direction: column; gap: 6px; padding: 6px 4px; }
+  .group-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 2.5px solid transparent;
+    font-size: 18px;
+    line-height: 25px;
+    color: var(--text-muted);
+    gap: 8px;
+  }
+  .group-row .gname { padding-left: 4px; flex: 1; }
+  .group-row.selected {
+    background: rgba(0, 187, 94, 0.16);
+    border-color: rgba(52, 211, 153, 0.28);
+    color: var(--focus);
+    font-weight: 700;
+  }
+  .group-row.selected::before {
+    content: "";
+    position: absolute;
+    left: 4px; top: 10px; bottom: 10px;
+    width: 4px; border-radius: 2px;
+    background: var(--primary);
+  }
+  .group-count {
+    background: var(--surface);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .group-row.selected .group-count {
+    background: rgba(0, 187, 94, 0.28);
+  }
+
+  .live-channels { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .channel-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 425px);
+    gap: 14px;
+    padding: 8px;
+  }
+  .channel-cell {
+    background: var(--surface);
+    border-radius: 12px;
+    border: 2.5px solid var(--border);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .channel-cell.playing {
+    background: rgba(0, 187, 94, 0.16);
+    border-color: var(--primary);
+  }
+  .channel-cell.focused {
+    background: rgba(0, 187, 94, 0.30);
+    border-color: var(--focus);
+    box-shadow: 0 0 14px rgba(0, 187, 94, 0.6);
+  }
+  .ch-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+  .ch-num {
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 700;
+    color: var(--text-muted);
+  }
+  .channel-cell.playing .ch-num { color: var(--focus); }
+  .channel-cell.focused .ch-num { color: #fff; }
+  .playing-badge {
+    background: var(--primary);
+    color: #fff;
+    font-size: 13px;
+    line-height: 18px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .ch-name {
+    font-size: 17px;
+    line-height: 24px;
+    min-height: 48px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .channel-cell.playing .ch-name,
+  .channel-cell.focused .ch-name { color: #fff; font-weight: 700; }
+
+  .live-footer {
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 500;
+  }
+
+  /* Mini preview of LivePlayer 4-second info overlay inside bottom-left */
+  .live-overlay-demo {
+    margin-top: auto;
+    margin-bottom: 14px;
+    padding: 0 8px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .demo-info-card {
+    display: flex;
+    background: rgba(18, 20, 23, 0.92);
+    border: 1px dashed rgba(52, 211, 153, 0.5);
+    border-radius: 12px;
+    overflow: hidden;
+    max-width: 720px;
+  }
+  .demo-accent { width: 6px; background: var(--primary); }
+  .demo-body { padding: 10px 16px; }
+  .demo-caption { font-size: 12px; color: #6EE7B7; margin-bottom: 4px; font-weight: 600; }
+  .demo-badges { display: flex; gap: 8px; margin-bottom: 4px; }
+  .demo-idx { background: var(--primary); color: #fff; font-size: 13px; font-weight: 700; padding: 1px 8px; border-radius: 5px; }
+  .demo-grp { background: var(--surface-elevated); border: 1px solid var(--border); color: var(--text); font-size: 13px; font-weight: 600; padding: 1px 8px; border-radius: 5px; }
+  .demo-title { font-size: 24px; line-height: 32px; font-weight: 800; color: #fff; margin-bottom: 4px; }
+  .demo-adj { font-size: 13px; color: var(--text-muted); display: flex; gap: 16px; }
+  .demo-hintbar {
+    background: rgba(18, 20, 23, 0.88);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 600;
+    padding: 6px 16px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  /* Poster palette */
+  .p1 { background: linear-gradient(160deg, #2b4560, #162230); }
+  .p2 { background: linear-gradient(160deg, #4b3158, #201427); }
+  .p3 { background: linear-gradient(160deg, #2c5446, #142721); }
+  .p4 { background: linear-gradient(160deg, #5d3d2f, #261812); }
+  .p5 { background: linear-gradient(160deg, #3c435c, #1a1e2c); }
+  .p6 { background: linear-gradient(160deg, #5b2e3d, #241118); }
+  .p7 { background: linear-gradient(160deg, #38515c, #172329); }
+  .p8 { background: linear-gradient(160deg, #4c4a2e, #212014); }
+</style>
+</head>
+<body>
+
+<div class="switcher">
+  <span>OrionTV v2 靜態版面預覽（1920×1080，黃色虛線 = TV Overscan 安全邊界 77px / 38px）</span>
+  <a href="#screen-home">首頁</a>
+  <a href="#screen-live">直播頻道列表</a>
+</div>
+
+<!-- ==================== SCREEN 1: HOME ==================== -->
+<section id="screen-home" class="screen">
+  <div class="safe-guide"></div>
+  <div class="safe-badge tl">TV 安全邊界：左右 77px (4%) / 上下 38px (3.5%) ｜ 內容區 1766×1004</div>
+  <div class="safe-badge br">左側分類 256px (14.5%) ｜ 右側 6 欄海報牆 slotWidth 225px / cardWidth 217px (2:3)</div>
+
+  <div class="safe-content">
+    <header class="top-nav">
+      <div class="nav-left">
+        <div class="brand"><div class="brand-dot"></div><span class="brand-text">OrionTV</span></div>
+        <nav class="nav-list">
+          <div class="nav-item active">首頁</div>
+          <div class="nav-item">直播</div>
+          <div class="nav-item">收藏</div>
+          <div class="nav-item">搜尋</div>
+          <div class="nav-item">設定</div>
+        </nav>
+      </div>
+      <div class="nav-right">電影 · 日本</div>
+    </header>
+
+    <div class="home-body">
+      <aside class="sidebar">
+        <div class="cat-item"><span>最近播放</span></div>
+        <div class="cat-item"><span>熱門劇集</span></div>
+        <div class="cat-item"><span>電視劇</span></div>
+        <div class="cat-item selected"><span>電影</span></div>
+        <div class="cat-item"><span>綜藝</span></div>
+        <div class="cat-item"><span>豆瓣 Top250</span></div>
+      </aside>
+
+      <main class="main-col">
+        <div class="tag-bar">
+          <div class="tag-chip">熱門</div>
+          <div class="tag-chip">最新</div>
+          <div class="tag-chip">經典</div>
+          <div class="tag-chip">豆瓣高分</div>
+          <div class="tag-chip">冷門佳片</div>
+          <div class="tag-chip">華語</div>
+          <div class="tag-chip">歐美</div>
+          <div class="tag-chip">韓國</div>
+          <div class="tag-chip selected">日本</div>
+          <div class="tag-chip">動作</div>
+          <div class="tag-chip">喜劇</div>
+          <div class="tag-chip">愛情</div>
+          <div class="tag-chip">科幻</div>
+          <div class="tag-chip">懸疑</div>
+          <div class="tag-chip more">→</div>
+        </div>
+
+        <div class="poster-grid">
+          <!-- Row 1 -->
+          <div class="poster-row">
+            <div class="card-slot focused">
+              <div class="card-frame">
+                <div class="poster p1">
+                  <div class="poster-source">續播紀錄</div>
+                  <div class="poster-overlay"><div class="continue-badge">▶ 繼續觀看</div></div>
+                  <div class="poster-label">蒼鷺與少年</div>
+                  <div class="progress-track"><div class="progress-fill" style="width: 62%;"></div></div>
+                </div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">蒼鷺與少年（焦點範例）</div>
+                <div class="card-meta"><span class="continue">第1集 · 已看 62%</span></div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p2"><div class="poster-label">完美的日子</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">完美的日子</div>
+                <div class="card-meta">2023 · <span class="star">★ 8.5</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p3"><div class="poster-label">怪物</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">怪物：是枝裕和長片作品示範</div>
+                <div class="card-meta">2023 · <span class="star">★ 8.6</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p4"><div class="poster-label">哥吉拉-1.0</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">哥吉拉 -1.0</div>
+                <div class="card-meta">2023 · <span class="star">★ 8.1</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p5"><div class="poster-label">灌籃高手</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">THE FIRST SLAM DUNK 灌籃高手</div>
+                <div class="card-meta">2022 · <span class="star">★ 8.9</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p6"><div class="poster-label">鈴芽之旅</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">鈴芽之旅</div>
+                <div class="card-meta">2022 · <span class="star">★ 7.9</span> · 日本</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Row 2 -->
+          <div class="poster-row">
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p7"><div class="poster-label">在車上</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">在車上 Drive My Car</div>
+                <div class="card-meta">2021 · <span class="star">★ 8.4</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p8"><div class="poster-label">小偷家族</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">小偷家族</div>
+                <div class="card-meta">2018 · <span class="star">★ 8.7</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p2"><div class="poster-label">花束般的戀愛</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">花束般的戀愛</div>
+                <div class="card-meta">2021 · <span class="star">★ 8.6</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p4"><div class="poster-label">神隱少女</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">神隱少女</div>
+                <div class="card-meta">2001 · <span class="star">★ 9.4</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p1"><div class="poster-label">你的名字</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">你的名字。</div>
+                <div class="card-meta">2016 · <span class="star">★ 8.5</span> · 日本</div>
+              </div>
+            </div>
+
+            <div class="card-slot">
+              <div class="card-frame">
+                <div class="poster p3"><div class="poster-label">送行者</div></div>
+              </div>
+              <div class="card-info">
+                <div class="card-title">送行者：禮儀師的樂章</div>
+                <div class="card-meta">2008 · <span class="star">★ 8.9</span> · 日本</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== SCREEN 2: LIVE PANEL ==================== -->
+<section id="screen-live" class="screen">
+  <div class="live-backdrop"></div>
+  <div class="safe-guide"></div>
+  <div class="safe-badge tl">直播全安全區面板（非 450px 窄側欄）｜ 左分組 378px (22%) ＋ 右 3 欄頻道格 425px</div>
+  <div class="safe-badge br">切台時顯示資訊卡 4 秒後自動隱藏（不常駐遮擋）</div>
+
+  <div class="safe-content">
+    <div class="live-panel">
+      <header class="top-nav">
+        <div class="nav-left">
+          <div class="brand"><div class="brand-dot"></div><span class="brand-text">OrionTV</span></div>
+          <nav class="nav-list">
+            <div class="nav-item">首頁</div>
+            <div class="nav-item active">直播</div>
+            <div class="nav-item">收藏</div>
+            <div class="nav-item">搜尋</div>
+            <div class="nav-item">設定</div>
+          </nav>
+        </div>
+        <div class="nav-right">
+          <span>共 42 台 · 新聞綜合</span>
+          <span class="close-pill">✕ 關閉</span>
+        </div>
+      </header>
+
+      <div class="live-split">
+        <aside class="live-groups">
+          <div class="col-heading">頻道分組（5）</div>
+          <div class="group-list">
+            <div class="group-row selected"><span class="gname">新聞綜合</span><span class="group-count">12</span></div>
+            <div class="group-row"><span class="gname">電影戲劇</span><span class="group-count">9</span></div>
+            <div class="group-row"><span class="gname">體育賽事</span><span class="group-count">7</span></div>
+            <div class="group-row"><span class="gname">紀錄探索</span><span class="group-count">6</span></div>
+            <div class="group-row"><span class="gname">卡通動漫</span><span class="group-count">8</span></div>
+          </div>
+        </aside>
+
+        <main class="live-channels">
+          <div class="col-heading">新聞綜合（12 台）</div>
+          <div class="channel-grid">
+            <div class="channel-cell">
+              <div class="ch-top"><span class="ch-num">#1</span></div>
+              <div class="ch-name">公視主頻 HD</div>
+            </div>
+            <div class="channel-cell playing focused">
+              <div class="ch-top"><span class="ch-num">#2</span><span class="playing-badge">● 播放中</span></div>
+              <div class="ch-name">公視台語台 HD（播放中＋焦點）</div>
+            </div>
+            <div class="channel-cell">
+              <div class="ch-top"><span class="ch-num">#3</span></div>
+              <div class="ch-name">TVBS 新聞台</div>
+            </div>
+            <div class="channel-cell">
+              <div class="ch-top"><span class="ch-num">#4</span></div>
+              <div class="ch-name">東森新聞 HD</div>
+            </div>
+            <div class="channel-cell">
+              <div class="ch-top"><span class="ch-num">#5</span></div>
+              <div class="ch-name">民視新聞台</div>
+            </div>
+            <div class="channel-cell">
+              <div class="ch-top"><span class="ch-num">#6</span></div>
+              <div class="ch-name">三立新聞 iNEWS</div>
+            </div>
+            <div class="channel-cell">
+              <div class="ch-top"><span class="ch-num">#7</span></div>
+              <div class="ch-name">年代新聞 HD</div>
+            </div>
+            <div class="channel-cell">
+              <div class="ch-top"><span class="ch-num">#8</span></div>
+              <div class="ch-name">華視新聞資訊台</div>
+            </div>
+            <div class="channel-cell">
+              <div class="ch-top"><span class="ch-num">#9</span></div>
+              <div class="ch-name">鏡電視新聞台</div>
+            </div>
+          </div>
+
+          <!-- Embedded preview of the 4-second playback overlay -->
+          <div class="live-overlay-demo">
+            <div class="demo-info-card">
+              <div class="demo-accent"></div>
+              <div class="demo-body">
+                <div class="demo-caption">播放中切台資訊覆蓋層示意（實際播放時位於安全區左下，4 秒自動隱藏）</div>
+                <div class="demo-badges">
+                  <span class="demo-idx">第 2 / 共 42 台</span>
+                  <span class="demo-grp">新聞綜合</span>
+                </div>
+                <div class="demo-title">公視台語台 HD</div>
+                <div class="demo-adj">
+                  <span>↑ 上一台：公視主頻 HD</span>
+                  <span>↓ 下一台：TVBS 新聞台</span>
+                </div>
+              </div>
+            </div>
+            <div class="demo-hintbar">↑↓ 切台 · OK 頻道列表 · 返回 離開</div>
+          </div>
+        </main>
+      </div>
+
+      <div class="live-footer">方向鍵選擇分組與頻道 · OK 播放 · 返回 關閉面板</div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get('view');
+  if (view === 'home') {
+    document.body.classList.add('capture', 'capture-home');
+  } else if (view === 'live') {
+    document.body.classList.add('capture', 'capture-live');
+  }
+</script>
+</body>
+</html>

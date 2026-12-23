@@ -1,0 +1,1047 @@
+import { create } from "zustand";
+import Toast from "react-native-toast-message";
+import { AVPlaybackStatus, Video } from "expo-av";
+import { RefObject } from "react";
+import {
+  PlayRecord,
+  PlayRecordManager,
+  PlayerSettingsManager,
+  LastPlaybackErrorManager,
+  PlaybackErrorStage,
+} from "@/services/storage";
+import useDetailStore, { episodesSelectorBySource } from "./detailStore";
+import { useSettingsStore } from "./settingsStore";
+import { adFilterService } from "@/services/adFilterService";
+import { isM3u8Url } from "@/services/m3u8AdFilter";
+import { MAX_AUTO_SOURCE_SWITCHES } from "@/utils/playbackWatchdog";
+import {
+  ALL_SOURCES_FAILED_MESSAGE,
+  PLAYBACK_ERROR_DETAIL_MAX_LENGTH,
+  PlaybackErrorType,
+  formatPlaybackDiagnosticMessage,
+  sanitizePlaybackErrorDetail,
+} from "@/utils/playbackError";
+import { AppErrorLogManager } from "@/utils/errorLog";
+import Logger from '@/utils/Logger';
+
+const logger = Logger.withTag('PlayerStore');
+
+interface Episode {
+  url: string;
+  title: string;
+}
+
+export interface AdFilterStatus {
+  filtered: boolean;
+  removedBlocks: number;
+  reason?: string;
+  episodeIndex: number;
+}
+
+interface PlayerState {
+  videoRef: RefObject<Video> | null;
+  currentEpisodeIndex: number;
+  episodes: Episode[];
+  resolvedEpisodeUrl: string | null;
+  isResolvingAdFilter: boolean;
+  adFilterStatus: AdFilterStatus | null;
+  _adFilterRequestId: number;
+  playbackError: string | null;
+  playbackAttemptId: number;
+  autoSourceSwitchCount: number;
+  fallbackUsedForCurrentEpisode: boolean;
+  status: AVPlaybackStatus | null;
+  isLoading: boolean;
+  showControls: boolean;
+  showEpisodeModal: boolean;
+  showSourceModal: boolean;
+  showSpeedModal: boolean;
+  showNextEpisodeOverlay: boolean;
+  isSeeking: boolean;
+  seekPosition: number;
+  progressPosition: number;
+  initialPosition: number;
+  playbackRate: number;
+  introEndTime?: number;
+  outroStartTime?: number;
+  setVideoRef: (ref: RefObject<Video>) => void;
+  loadVideo: (options: {
+    source: string;
+    id: string;
+    title: string;
+    episodeIndex: number;
+    position?: number;
+  }) => Promise<void>;
+  playEpisode: (index: number) => void;
+  togglePlayPause: () => void;
+  seek: (duration: number) => void;
+  handlePlaybackStatusUpdate: (newStatus: AVPlaybackStatus) => void;
+  setLoading: (loading: boolean) => void;
+  setPlaybackError: (message: string | null, stage?: PlaybackErrorStage, rawUrl?: string) => void;
+  watchdogFallbackToOriginal: (reason?: "timeout" | "resolve_timeout" | "error") => boolean;
+  setShowControls: (show: boolean) => void;
+  setShowEpisodeModal: (show: boolean) => void;
+  setShowSourceModal: (show: boolean) => void;
+  setShowSpeedModal: (show: boolean) => void;
+  setShowNextEpisodeOverlay: (show: boolean) => void;
+  setPlaybackRate: (rate: number) => void;
+  setIntroEndTime: () => void;
+  setOutroStartTime: () => void;
+  reset: () => void;
+  _seekTimeout?: NodeJS.Timeout;
+  _seekSaveTimeout?: NodeJS.Timeout;
+  _isRecordSaveThrottled: boolean;
+  _isSwitchingEpisode: boolean;
+  _handlingErrorKey: string | null;
+  // Internal helper
+  _savePlayRecord: (updates?: Partial<PlayRecord>, options?: { immediate?: boolean }) => void;
+  _resolveEpisodeUrl: (index: number, episodesList?: Episode[]) => Promise<void>;
+  handleVideoError: (
+    errorType: PlaybackErrorType,
+    failedUrl: string,
+    rawMessage?: string
+  ) => Promise<void>;
+}
+
+const usePlayerStore = create<PlayerState>((set, get) => ({
+  videoRef: null,
+  episodes: [],
+  resolvedEpisodeUrl: null,
+  isResolvingAdFilter: false,
+  adFilterStatus: null,
+  _adFilterRequestId: 0,
+  playbackError: null,
+  playbackAttemptId: 0,
+  autoSourceSwitchCount: 0,
+  fallbackUsedForCurrentEpisode: false,
+  currentEpisodeIndex: -1,
+  status: null,
+  isLoading: true,
+  showControls: false,
+  showEpisodeModal: false,
+  showSourceModal: false,
+  showSpeedModal: false,
+  showNextEpisodeOverlay: false,
+  isSeeking: false,
+  seekPosition: 0,
+  progressPosition: 0,
+  initialPosition: 0,
+  playbackRate: 1.0,
+  introEndTime: undefined,
+  outroStartTime: undefined,
+  _seekTimeout: undefined,
+  _seekSaveTimeout: undefined,
+  _isRecordSaveThrottled: false,
+  _isSwitchingEpisode: false,
+  _handlingErrorKey: null,
+
+  setVideoRef: (ref) => set({ videoRef: ref }),
+
+  loadVideo: async ({ source, id, episodeIndex, position, title }) => {
+    const perfStart = performance.now();
+    logger.info(`[PERF] PlayerStore.loadVideo START - source: ${source}, id: ${id}, title: ${title}`);
+    
+    let detail = useDetailStore.getState().detail;
+    let episodes: string[] = [];
+    
+    // 如果有detail，使用detail的source获取episodes；否则使用传入的source
+    if (detail && detail.source) {
+      logger.info(`[INFO] Using existing detail source "${detail.source}" to get episodes`);
+      episodes = episodesSelectorBySource(detail.source)(useDetailStore.getState());
+    } else {
+      logger.info(`[INFO] No existing detail, using provided source "${source}" to get episodes`);
+      episodes = episodesSelectorBySource(source)(useDetailStore.getState());
+    }
+
+    set({
+      isLoading: true,
+      playbackError: null,
+      autoSourceSwitchCount: 0,
+      fallbackUsedForCurrentEpisode: false,
+    });
+
+    const needsDetailInit = !detail || !episodes || episodes.length === 0 || detail.title !== title;
+    logger.info(`[PERF] Detail check - needsInit: ${needsDetailInit}, hasDetail: ${!!detail}, episodesCount: ${episodes?.length || 0}`);
+
+    if (needsDetailInit) {
+      const detailInitStart = performance.now();
+      logger.info(`[PERF] DetailStore.init START - ${title}`);
+      
+      await useDetailStore.getState().init(title, source, id);
+      
+      const detailInitEnd = performance.now();
+      logger.info(`[PERF] DetailStore.init END - took ${(detailInitEnd - detailInitStart).toFixed(2)}ms`);
+      
+      detail = useDetailStore.getState().detail;
+      
+      if (!detail) {
+        logger.error(`[ERROR] Detail not found after initialization for "${title}" (source: ${source}, id: ${id})`);
+        
+        // 检查DetailStore的错误状态
+        const detailStoreState = useDetailStore.getState();
+        const message = detailStoreState.error || "找不到影片詳情，請稍後重試";
+        if (detailStoreState.error) {
+          logger.error(`[ERROR] DetailStore error: ${detailStoreState.error}`);
+        } else {
+          logger.error(`[ERROR] DetailStore init completed but no detail found and no error reported`);
+        }
+        LastPlaybackErrorManager.save({
+          stage: "detail",
+          message,
+          source,
+          episodeIndex: episodeIndex + 1,
+        });
+        set({
+          isLoading: false,
+          playbackError: message,
+        });
+        return;
+      }
+      
+      // 使用DetailStore找到的实际source来获取episodes，而不是原始的preferredSource
+      logger.info(`[INFO] Using actual source "${detail.source}" instead of preferred source "${source}"`);  
+      episodes = episodesSelectorBySource(detail.source)(useDetailStore.getState());
+      
+      if (!episodes || episodes.length === 0) {
+        logger.error(`[ERROR] No episodes found for "${title}" from source "${detail.source}" (${detail.source_name})`);
+        
+        // 尝试从searchResults中直接获取episodes
+        const detailStoreState = useDetailStore.getState();
+        logger.info(`[INFO] Available sources in searchResults: ${detailStoreState.searchResults.map(r => `${r.source}(${r.episodes?.length || 0} episodes)`).join(', ')}`);
+        
+        // 如果当前source没有episodes，尝试使用第一个有episodes的source
+        const sourceWithEpisodes = detailStoreState.searchResults.find(r => r.episodes && r.episodes.length > 0);
+        if (sourceWithEpisodes) {
+          logger.info(`[FALLBACK] Using alternative source "${sourceWithEpisodes.source}" with ${sourceWithEpisodes.episodes.length} episodes`);
+          episodes = sourceWithEpisodes.episodes;
+          // 更新detail为有episodes的source
+          detail = sourceWithEpisodes;
+        } else {
+          logger.error(`[ERROR] No source with episodes found in searchResults`);
+          const message = "此影片目前沒有可用的播放集數";
+          LastPlaybackErrorManager.save({
+            stage: "detail",
+            message,
+            source: detail.source,
+            episodeIndex: episodeIndex + 1,
+          });
+          set({ isLoading: false, playbackError: message });
+          return;
+        }
+      }
+      
+      logger.info(`[SUCCESS] Detail and episodes loaded - source: ${detail.source_name}, episodes: ${episodes.length}`);
+    } else {
+      logger.info(`[PERF] Skipping DetailStore.init - using cached data`);
+      
+      // 即使是缓存的数据，也要确保使用正确的source获取episodes
+      if (detail && detail.source && detail.source !== source) {
+        logger.info(`[INFO] Cached detail source "${detail.source}" differs from provided source "${source}", updating episodes`);
+        episodes = episodesSelectorBySource(detail.source)(useDetailStore.getState());
+        
+        if (!episodes || episodes.length === 0) {
+          logger.warn(`[WARN] Cached detail source "${detail.source}" has no episodes, trying provided source "${source}"`);
+          episodes = episodesSelectorBySource(source)(useDetailStore.getState());
+        }
+      }
+    }
+
+    // 最终验证：确保我们有有效的detail和episodes数据
+    if (!detail) {
+      logger.error(`[ERROR] Final check failed: detail is null`);
+      const message = "找不到影片詳情，請稍後重試";
+      LastPlaybackErrorManager.save({
+        stage: "detail",
+        message,
+        source,
+        episodeIndex: episodeIndex + 1,
+      });
+      set({ isLoading: false, playbackError: message });
+      return;
+    }
+    
+    if (!episodes || episodes.length === 0) {
+      logger.error(`[ERROR] Final check failed: no episodes available for source "${detail.source}" (${detail.source_name})`);
+      const message = "此來源目前沒有可用的播放集數";
+      LastPlaybackErrorManager.save({
+        stage: "detail",
+        message,
+        source: detail.source,
+        episodeIndex: episodeIndex + 1,
+      });
+      set({ isLoading: false, playbackError: message });
+      return;
+    }
+    
+    logger.info(`[SUCCESS] Final validation passed - detail: ${detail.source_name}, episodes: ${episodes.length}`);
+
+    try {
+      const storageStart = performance.now();
+      logger.info(`[PERF] Storage operations START`);
+      
+      const playRecord = await PlayRecordManager.get(detail!.source, detail!.id.toString());
+      const storagePlayRecordEnd = performance.now();
+      logger.info(`[PERF] PlayRecordManager.get took ${(storagePlayRecordEnd - storageStart).toFixed(2)}ms`);
+      
+      const playerSettings = await PlayerSettingsManager.get(detail!.source, detail!.id.toString());
+      const storageEnd = performance.now();
+      logger.info(`[PERF] PlayerSettingsManager.get took ${(storageEnd - storagePlayRecordEnd).toFixed(2)}ms`);
+      logger.info(`[PERF] Total storage operations took ${(storageEnd - storageStart).toFixed(2)}ms`);
+      
+      const initialPositionFromRecord =
+        playRecord?.index === episodeIndex + 1 && playRecord?.play_time
+          ? playRecord.play_time * 1000
+          : 0;
+      const savedPlaybackRate = playerSettings?.playbackRate || 1.0;
+      
+      const episodesMappingStart = performance.now();
+      const mappedEpisodes = episodes.map((ep, index) => ({
+        url: ep,
+        title: `第 ${index + 1} 集`,
+      }));
+      const episodesMappingEnd = performance.now();
+      logger.info(`[PERF] Episodes mapping (${episodes.length} episodes) took ${(episodesMappingEnd - episodesMappingStart).toFixed(2)}ms`);
+
+      const safeEpisodeIndex =
+        Number.isFinite(episodeIndex) && episodeIndex >= 0 && episodeIndex < mappedEpisodes.length
+          ? episodeIndex
+          : 0;
+      const rawUrl = mappedEpisodes[safeEpisodeIndex]?.url?.trim() || "";
+      const adFilterEnabled = useSettingsStore.getState().adFilterEnabled;
+      const needsAdFilter = Boolean(rawUrl && adFilterEnabled && isM3u8Url(rawUrl));
+
+      set((state) => ({
+        isLoading: true,
+        currentEpisodeIndex: safeEpisodeIndex,
+        initialPosition: position ?? initialPositionFromRecord,
+        playbackRate: savedPlaybackRate,
+        episodes: mappedEpisodes,
+        resolvedEpisodeUrl: needsAdFilter ? null : rawUrl || null,
+        isResolvingAdFilter: needsAdFilter,
+        adFilterStatus: null,
+        introEndTime: playRecord?.introEndTime || playerSettings?.introEndTime,
+        outroStartTime: playRecord?.outroStartTime || playerSettings?.outroStartTime,
+        playbackError: null,
+        status: null,
+        fallbackUsedForCurrentEpisode: false,
+        playbackAttemptId: state.playbackAttemptId + 1,
+      }));
+
+      if (needsAdFilter) {
+        await get()._resolveEpisodeUrl(safeEpisodeIndex, mappedEpisodes);
+      }
+      
+      const perfEnd = performance.now();
+      logger.info(`[PERF] PlayerStore.loadVideo COMPLETE - total time: ${(perfEnd - perfStart).toFixed(2)}ms`);
+      
+    } catch (error) {
+      logger.debug("Failed to load play record", error);
+      const message = error instanceof Error ? error.message : "載入播放資訊失敗，請重試";
+      LastPlaybackErrorManager.save({
+        stage: "detail",
+        message,
+        source: detail?.source || source,
+        episodeIndex: episodeIndex + 1,
+      });
+      set({ isLoading: false, playbackError: message });
+      
+      const perfEnd = performance.now();
+      logger.info(`[PERF] PlayerStore.loadVideo ERROR - total time: ${(perfEnd - perfStart).toFixed(2)}ms`);
+    }
+  },
+
+  _resolveEpisodeUrl: async (index, episodesList) => {
+    const list = episodesList ?? get().episodes;
+    const rawUrl = list[index]?.url?.trim() || "";
+    const requestId = get()._adFilterRequestId + 1;
+
+    if (!rawUrl) {
+      set({
+        _adFilterRequestId: requestId,
+        resolvedEpisodeUrl: null,
+        isResolvingAdFilter: false,
+        adFilterStatus: null,
+      });
+      return;
+    }
+
+    const adFilterEnabled = useSettingsStore.getState().adFilterEnabled;
+    if (!adFilterEnabled || !isM3u8Url(rawUrl)) {
+      set({
+        _adFilterRequestId: requestId,
+        resolvedEpisodeUrl: rawUrl,
+        isResolvingAdFilter: false,
+        adFilterStatus: null,
+      });
+      return;
+    }
+
+    set({
+      _adFilterRequestId: requestId,
+      resolvedEpisodeUrl: null,
+      isResolvingAdFilter: true,
+      adFilterStatus: null,
+    });
+
+    try {
+      const result = await adFilterService.resolvePlayableUrl(rawUrl, {
+        enabled: adFilterEnabled,
+      });
+      if (get()._adFilterRequestId !== requestId) {
+        return;
+      }
+      set({
+        resolvedEpisodeUrl: result.url || rawUrl,
+        isResolvingAdFilter: false,
+        adFilterStatus: {
+          filtered: result.filtered,
+          removedBlocks: result.stats?.removedBlocks ?? 0,
+          reason: result.reason,
+          episodeIndex: index,
+        },
+      });
+    } catch (error) {
+      logger.warn("Failed to resolve ad-filtered URL, falling back:", error);
+      if (get()._adFilterRequestId !== requestId) {
+        return;
+      }
+      set({
+        resolvedEpisodeUrl: rawUrl,
+        isResolvingAdFilter: false,
+        adFilterStatus: {
+          filtered: false,
+          removedBlocks: 0,
+          reason: "error",
+          episodeIndex: index,
+        },
+      });
+    } finally {
+      // Guarantee isResolvingAdFilter is never left stuck true for the active request
+      if (get()._adFilterRequestId === requestId && get().isResolvingAdFilter) {
+        set((state) => ({
+          resolvedEpisodeUrl: state.resolvedEpisodeUrl || rawUrl,
+          isResolvingAdFilter: false,
+        }));
+      }
+    }
+  },
+
+  playEpisode: async (index) => {
+    if (get()._isSwitchingEpisode) {
+      return;
+    }
+    const { episodes, videoRef, resolvedEpisodeUrl: prevResolvedUrl, currentEpisodeIndex } = get();
+    if (index >= 0 && index < episodes.length) {
+      // 換集前先立即儲存舊集進度
+      if (currentEpisodeIndex >= 0 && currentEpisodeIndex !== index) {
+        get()._savePlayRecord({}, { immediate: true });
+      }
+      set((state) => ({
+        _isSwitchingEpisode: true,
+        currentEpisodeIndex: index,
+        showNextEpisodeOverlay: false,
+        initialPosition: 0,
+        progressPosition: 0,
+        seekPosition: 0,
+        playbackError: null,
+        status: null,
+        autoSourceSwitchCount: 0,
+        fallbackUsedForCurrentEpisode: false,
+        adFilterStatus: null,
+        playbackAttemptId: state.playbackAttemptId + 1,
+      }));
+      try {
+        await get()._resolveEpisodeUrl(index, episodes);
+        const nextResolvedUrl = get().resolvedEpisodeUrl;
+        // When the URI changes, <Video shouldPlay /> handles loading the new source automatically.
+        // Only call replayAsync if we are replaying the exact same URI and the ref is mounted.
+        if (nextResolvedUrl && nextResolvedUrl === prevResolvedUrl && videoRef?.current) {
+          try {
+            await videoRef.current.replayAsync();
+          } catch (error) {
+            logger.debug("Failed to replay video:", error);
+            Toast.show({ type: "error", text1: "播放失败" });
+          }
+        }
+      } finally {
+        set({ _isSwitchingEpisode: false });
+      }
+    }
+  },
+
+  togglePlayPause: async () => {
+    const { status, videoRef } = get();
+    if (status?.isLoaded) {
+      try {
+        if (status.isPlaying) {
+          await videoRef?.current?.pauseAsync();
+        } else {
+          await videoRef?.current?.playAsync();
+        }
+      } catch (error) {
+        logger.debug("Failed to toggle play/pause:", error);
+        Toast.show({ type: "error", text1: "操作失败" });
+      }
+    }
+  },
+
+  seek: async (duration) => {
+    const { status, videoRef } = get();
+    if (!status?.isLoaded || !status.durationMillis) return;
+
+    const newPosition = Math.max(0, Math.min(status.positionMillis + duration, status.durationMillis));
+    try {
+      await videoRef?.current?.setPositionAsync(newPosition);
+    } catch (error) {
+      logger.debug("Failed to seek video:", error);
+      Toast.show({ type: "error", text1: "快进/快退失败" });
+    }
+
+    set({
+      isSeeking: true,
+      seekPosition: newPosition / status.durationMillis,
+    });
+
+    const prevSeekTimeout = get()._seekTimeout;
+    if (prevSeekTimeout) {
+      clearTimeout(prevSeekTimeout);
+    }
+    const timeoutId = setTimeout(() => set({ isSeeking: false, _seekTimeout: undefined }), 1000);
+
+    const prevSeekSaveTimeout = get()._seekSaveTimeout;
+    if (prevSeekSaveTimeout) {
+      clearTimeout(prevSeekSaveTimeout);
+    }
+    const seekSaveTimeoutId = setTimeout(() => {
+      set({ _seekSaveTimeout: undefined });
+      get()._savePlayRecord(
+        { play_time: Math.floor(newPosition / 1000) },
+        { immediate: true }
+      );
+    }, 1500);
+
+    set({ _seekTimeout: timeoutId, _seekSaveTimeout: seekSaveTimeoutId });
+  },
+
+  setIntroEndTime: () => {
+    const { status, introEndTime: existingIntroEndTime } = get();
+    const detail = useDetailStore.getState().detail;
+    if (!status?.isLoaded || !detail) return;
+
+    if (existingIntroEndTime) {
+      // Clear the time
+      set({ introEndTime: undefined });
+      get()._savePlayRecord({ introEndTime: undefined }, { immediate: true });
+      Toast.show({
+        type: "info",
+        text1: "已清除片头时间",
+      });
+    } else {
+      // Set the time
+      const newIntroEndTime = status.positionMillis;
+      set({ introEndTime: newIntroEndTime });
+      get()._savePlayRecord({ introEndTime: newIntroEndTime }, { immediate: true });
+      Toast.show({
+        type: "success",
+        text1: "设置成功",
+        text2: "片头时间已记录。",
+      });
+    }
+  },
+
+  setOutroStartTime: () => {
+    const { status, outroStartTime: existingOutroStartTime } = get();
+    const detail = useDetailStore.getState().detail;
+    if (!status?.isLoaded || !detail) return;
+
+    if (existingOutroStartTime) {
+      // Clear the time
+      set({ outroStartTime: undefined });
+      get()._savePlayRecord({ outroStartTime: undefined }, { immediate: true });
+      Toast.show({
+        type: "info",
+        text1: "已清除片尾时间",
+      });
+    } else {
+      // Set the time
+      if (!status.durationMillis) return;
+      const newOutroStartTime = status.durationMillis - status.positionMillis;
+      set({ outroStartTime: newOutroStartTime });
+      get()._savePlayRecord({ outroStartTime: newOutroStartTime }, { immediate: true });
+      Toast.show({
+        type: "success",
+        text1: "设置成功",
+        text2: "片尾时间已记录。",
+      });
+    }
+  },
+
+  _savePlayRecord: (updates = {}, options = {}) => {
+    const { immediate = false } = options;
+    if (!immediate) {
+      if (get()._isRecordSaveThrottled) {
+        return;
+      }
+      set({ _isRecordSaveThrottled: true });
+      setTimeout(() => {
+        set({ _isRecordSaveThrottled: false });
+      }, 10000); // 10 seconds
+    }
+
+    const { detail } = useDetailStore.getState();
+    const { currentEpisodeIndex, episodes, status, introEndTime, outroStartTime } = get();
+    if (detail && status?.isLoaded) {
+      const existingRecord = {
+        introEndTime,
+        outroStartTime,
+      };
+      PlayRecordManager.save(detail.source, detail.id.toString(), {
+        title: detail.title,
+        cover: detail.poster || "",
+        index: currentEpisodeIndex + 1,
+        total_episodes: episodes.length,
+        play_time: Math.floor(status.positionMillis / 1000),
+        total_time: status.durationMillis ? Math.floor(status.durationMillis / 1000) : 0,
+        source_name: detail.source_name,
+        year: detail.year || "",
+        ...existingRecord,
+        ...updates,
+      });
+    }
+  },
+
+  handlePlaybackStatusUpdate: (newStatus) => {
+    if (!newStatus.isLoaded) {
+      if (newStatus.error) {
+        logger.debug(`Playback Error: ${newStatus.error}`);
+      }
+      set({ status: newStatus });
+      return;
+    }
+
+    if (get().isResolvingAdFilter || get()._isSwitchingEpisode) {
+      return;
+    }
+
+    const { currentEpisodeIndex, episodes, outroStartTime, playEpisode } = get();
+    const detail = useDetailStore.getState().detail;
+
+    if (
+      outroStartTime &&
+      newStatus.durationMillis &&
+      newStatus.positionMillis >= newStatus.durationMillis - outroStartTime
+    ) {
+      if (currentEpisodeIndex < episodes.length - 1) {
+        playEpisode(currentEpisodeIndex + 1);
+        return; // Stop further processing for this update
+      }
+    }
+
+    if (detail && newStatus.durationMillis) {
+      get()._savePlayRecord();
+
+      const isNearEnd = newStatus.positionMillis / newStatus.durationMillis > 0.95;
+      if (isNearEnd && currentEpisodeIndex < episodes.length - 1 && !outroStartTime) {
+        set({ showNextEpisodeOverlay: true });
+      } else {
+        set({ showNextEpisodeOverlay: false });
+      }
+    }
+
+    if (newStatus.didJustFinish) {
+      if (currentEpisodeIndex < episodes.length - 1) {
+        playEpisode(currentEpisodeIndex + 1);
+      }
+    }
+
+    const progressPosition = newStatus.durationMillis ? newStatus.positionMillis / newStatus.durationMillis : 0;
+    const shouldClearLoading = Boolean(get().isLoading && newStatus.isPlaying);
+    set({
+      status: newStatus,
+      progressPosition,
+      ...(shouldClearLoading ? { isLoading: false } : {}),
+    });
+  },
+
+  setLoading: (loading) => set({ isLoading: loading }),
+  setPlaybackError: (message, stage = "watchdog_timeout", rawUrl) => {
+    if (message) {
+      const { currentEpisodeIndex, episodes, resolvedEpisodeUrl } = get();
+      const detail = useDetailStore.getState().detail;
+      const targetUrl = rawUrl ?? resolvedEpisodeUrl ?? episodes[currentEpisodeIndex]?.url;
+      LastPlaybackErrorManager.save({
+        stage,
+        message,
+        source: detail?.source,
+        episodeIndex: currentEpisodeIndex >= 0 ? currentEpisodeIndex + 1 : undefined,
+        rawUrl: targetUrl,
+      });
+      AppErrorLogManager.record({
+        type: "playback",
+        page: "play",
+        stage,
+        message,
+        rawUrl: targetUrl,
+      }).catch(() => {});
+    }
+    set({
+      playbackError: message,
+      ...(message ? { isLoading: false, isResolvingAdFilter: false } : {}),
+    });
+  },
+  watchdogFallbackToOriginal: (reason = "timeout") => {
+    const { currentEpisodeIndex, episodes } = get();
+    const rawEpisodeUrl = episodes[currentEpisodeIndex]?.url?.trim() || "";
+    const detail = useDetailStore.getState().detail;
+    if (!rawEpisodeUrl) {
+      const message = "找不到有效的播放網址，請換源、重試或返回上一頁";
+      LastPlaybackErrorManager.save({
+        stage: reason === "resolve_timeout" ? "resolve" : "watchdog_timeout",
+        message,
+        source: detail?.source,
+        episodeIndex: currentEpisodeIndex >= 0 ? currentEpisodeIndex + 1 : undefined,
+      });
+      set({
+        isLoading: false,
+        isResolvingAdFilter: false,
+        playbackError: message,
+      });
+      return false;
+    }
+
+    logger.warn(`[ADFILTER_FALLBACK] reason=${reason}, switching back to original URL`);
+    LastPlaybackErrorManager.save({
+      stage: "fallback",
+      message:
+        reason === "resolve_timeout"
+          ? "廣告過濾解析逾時，已改回原始網址播放"
+          : reason === "error"
+          ? "本機過濾清單播放錯誤，已改回原始網址播放"
+          : "本機過濾清單載入逾時，已改回原始網址播放",
+      source: detail?.source,
+      episodeIndex: currentEpisodeIndex >= 0 ? currentEpisodeIndex + 1 : undefined,
+      rawUrl: rawEpisodeUrl,
+    });
+    Toast.show({
+      type: "info",
+      text1: "廣告過濾播放異常",
+      text2: "已自動改回原始網址播放",
+    });
+
+    set((state) => ({
+      _adFilterRequestId: state._adFilterRequestId + 1,
+      resolvedEpisodeUrl: rawEpisodeUrl,
+      isResolvingAdFilter: false,
+      adFilterStatus: null,
+      isLoading: true,
+      playbackError: null,
+      status: null,
+      fallbackUsedForCurrentEpisode: true,
+      playbackAttemptId: state.playbackAttemptId + 1,
+    }));
+    return true;
+  },
+  setShowControls: (show) => set({ showControls: show }),
+  setShowEpisodeModal: (show) => set({ showEpisodeModal: show }),
+  setShowSourceModal: (show) => set({ showSourceModal: show }),
+  setShowSpeedModal: (show) => set({ showSpeedModal: show }),
+  setShowNextEpisodeOverlay: (show) => set({ showNextEpisodeOverlay: show }),
+
+  setPlaybackRate: async (rate) => {
+    const { videoRef } = get();
+    const detail = useDetailStore.getState().detail;
+    
+    try {
+      await videoRef?.current?.setRateAsync(rate, true);
+      set({ playbackRate: rate });
+      
+      // Save the playback rate preference
+      if (detail) {
+        await PlayerSettingsManager.save(detail.source, detail.id.toString(), { playbackRate: rate });
+      }
+    } catch (error) {
+      logger.debug("Failed to set playback rate:", error);
+    }
+  },
+
+  reset: () => {
+    const { _seekTimeout, _seekSaveTimeout } = get();
+    if (_seekTimeout) {
+      clearTimeout(_seekTimeout);
+    }
+    if (_seekSaveTimeout) {
+      clearTimeout(_seekSaveTimeout);
+    }
+    set((state) => ({
+      episodes: [],
+      resolvedEpisodeUrl: null,
+      isResolvingAdFilter: false,
+      adFilterStatus: null,
+      _isSwitchingEpisode: false,
+      _handlingErrorKey: null,
+      _adFilterRequestId: state._adFilterRequestId + 1,
+      playbackError: null,
+      playbackAttemptId: state.playbackAttemptId + 1,
+      autoSourceSwitchCount: 0,
+      fallbackUsedForCurrentEpisode: false,
+      currentEpisodeIndex: 0,
+      status: null,
+      isLoading: true,
+      showControls: false,
+      showEpisodeModal: false,
+      showSourceModal: false,
+      showSpeedModal: false,
+      showNextEpisodeOverlay: false,
+      isSeeking: false,
+      seekPosition: 0,
+      progressPosition: 0,
+      initialPosition: 0,
+      playbackRate: 1.0,
+      introEndTime: undefined,
+      outroStartTime: undefined,
+      _seekTimeout: undefined,
+      _seekSaveTimeout: undefined,
+    }));
+  },
+
+  handleVideoError: async (
+    errorType: PlaybackErrorType,
+    failedUrl: string,
+    rawMessage?: string
+  ) => {
+    const perfStart = performance.now();
+    const { currentEpisodeIndex, episodes, status, initialPosition } = get();
+    const errorGuardKey = `${currentEpisodeIndex}|${failedUrl}`;
+
+    // In-flight guard: ignore duplicate onError bursts for the same episode + URL
+    if (get()._handlingErrorKey === errorGuardKey) {
+      logger.info(`[VIDEO_ERROR] Ignoring duplicate in-flight error for ${errorGuardKey}`);
+      return;
+    }
+
+    set({ _handlingErrorKey: errorGuardKey });
+    try {
+      logger.error(`[VIDEO_ERROR] Handling ${errorType} error for URL: ${failedUrl}`);
+
+      const adFilterEnabled = useSettingsStore.getState().adFilterEnabled;
+
+      // If playback failed on a locally rewritten ad-filter playlist, retry the original URL first (once)
+      const rawEpisodeUrl = episodes[currentEpisodeIndex]?.url;
+      if (
+        adFilterEnabled &&
+        adFilterService.isLocalFilteredUrl(failedUrl) &&
+        rawEpisodeUrl &&
+        !get().fallbackUsedForCurrentEpisode
+      ) {
+        get().watchdogFallbackToOriginal("error");
+        return;
+      }
+
+      // Preserve playback position (>5s) for same-episode source switching
+      const currentPosMs =
+        status?.isLoaded &&
+        typeof status.positionMillis === "number" &&
+        Number.isFinite(status.positionMillis)
+          ? status.positionMillis
+          : 0;
+      const preservedPosition =
+        currentPosMs > 5000
+          ? Math.floor(currentPosMs)
+          : initialPosition > 5000
+          ? initialPosition
+          : 0;
+
+      // Record sanitized playback error (host only, query/token stripped, detail truncated to 200 chars)
+      const sanitizedDetail = sanitizePlaybackErrorDetail(
+        rawMessage,
+        PLAYBACK_ERROR_DETAIL_MAX_LENGTH
+      );
+      const diagnosticMessage = formatPlaybackDiagnosticMessage(errorType, rawMessage);
+      LastPlaybackErrorManager.save({
+        stage: "video_error",
+        message: diagnosticMessage,
+        ...(sanitizedDetail ? { detail: sanitizedDetail } : {}),
+        source: useDetailStore.getState().detail?.source,
+        episodeIndex: currentEpisodeIndex >= 0 ? currentEpisodeIndex + 1 : undefined,
+        rawUrl: failedUrl,
+      });
+      AppErrorLogManager.record({
+        type: "playback",
+        page: "play",
+        stage: "video_error",
+        message: diagnosticMessage,
+        rawUrl: failedUrl,
+      }).catch(() => {});
+
+      const detailStoreState = useDetailStore.getState();
+      const canOpenSourceModal = detailStoreState.searchResults.length > 0;
+
+      // Cap automatic/error-triggered source switching to prevent infinite loops.
+      // Intentionally NOT reset on playback start so flaky sources cannot loop infinitely;
+      // failedSources guarantees each source is tried at most once.
+      if (get().autoSourceSwitchCount >= MAX_AUTO_SOURCE_SWITCHES) {
+        logger.error(`[VIDEO_ERROR] Reached max source switch limit (${MAX_AUTO_SOURCE_SWITCHES})`);
+        Toast.show({
+          type: "error",
+          text1: "播放失敗",
+          text2: ALL_SOURCES_FAILED_MESSAGE,
+        });
+        set({
+          isLoading: false,
+          isResolvingAdFilter: false,
+          playbackError: ALL_SOURCES_FAILED_MESSAGE,
+          ...(canOpenSourceModal ? { showSourceModal: true } : {}),
+        });
+        return;
+      }
+
+      const { detail } = detailStoreState;
+
+      if (!detail) {
+        logger.error(`[VIDEO_ERROR] Cannot fallback - no detail available`);
+        set({
+          isLoading: false,
+          isResolvingAdFilter: false,
+          playbackError: "找不到影片詳情，請返回上一頁重試",
+        });
+        return;
+      }
+
+      // 标记当前source为失败
+      const currentSource = detail.source;
+      const errorReason = sanitizedDetail
+        ? `${errorType} error: ${sanitizedDetail}`
+        : `${errorType} error`;
+      useDetailStore.getState().markSourceAsFailed(currentSource, errorReason);
+
+      // 获取下一个可用的source
+      const fallbackSource = useDetailStore
+        .getState()
+        .getNextAvailableSource(currentSource, currentEpisodeIndex);
+
+      if (!fallbackSource) {
+        logger.error(
+          `[VIDEO_ERROR] No fallback sources available for episode ${currentEpisodeIndex + 1}`
+        );
+        Toast.show({
+          type: "error",
+          text1: "播放失敗",
+          text2: ALL_SOURCES_FAILED_MESSAGE,
+        });
+        set({
+          isLoading: false,
+          isResolvingAdFilter: false,
+          playbackError: ALL_SOURCES_FAILED_MESSAGE,
+          ...(canOpenSourceModal ? { showSourceModal: true } : {}),
+        });
+        return;
+      }
+
+      logger.info(
+        `[VIDEO_ERROR] Switching to fallback source: ${fallbackSource.source} (${fallbackSource.source_name})`
+      );
+
+      // 更新DetailStore的当前detail为fallback source
+      await useDetailStore.getState().setDetail(fallbackSource);
+
+      // 重新加载当前集数的episodes
+      const newEpisodes = fallbackSource.episodes || [];
+      if (newEpisodes.length > currentEpisodeIndex) {
+        const mappedEpisodes = newEpisodes.map((ep, index) => ({
+          url: ep,
+          title: `第 ${index + 1} 集`,
+        }));
+
+        set((state) => ({
+          episodes: mappedEpisodes,
+          initialPosition: preservedPosition,
+          isLoading: false, // 让Video组件重新渲染
+          playbackError: null,
+          status: null,
+          adFilterStatus: null,
+          fallbackUsedForCurrentEpisode: false,
+          autoSourceSwitchCount: state.autoSourceSwitchCount + 1,
+          playbackAttemptId: state.playbackAttemptId + 1,
+        }));
+        await get()._resolveEpisodeUrl(currentEpisodeIndex, mappedEpisodes);
+
+        const perfEnd = performance.now();
+        logger.info(
+          `[VIDEO_ERROR] Successfully switched to fallback source in ${(perfEnd - perfStart).toFixed(2)}ms`
+        );
+        logger.info(
+          `[VIDEO_ERROR] New episode URL: ${newEpisodes[currentEpisodeIndex].substring(0, 100)}...`
+        );
+
+        Toast.show({
+          type: "success",
+          text1: "已切換播放源",
+          text2: `正在使用 ${fallbackSource.source_name}`,
+        });
+      } else {
+        logger.error(
+          `[VIDEO_ERROR] Fallback source doesn't have episode ${currentEpisodeIndex + 1}`
+        );
+        set({
+          isLoading: false,
+          isResolvingAdFilter: false,
+          playbackError: "備用播放源缺少目前集數，請返回上一頁",
+        });
+      }
+    } catch (error) {
+      logger.error(`[VIDEO_ERROR] Failed to switch to fallback source:`, error);
+      set({
+        isLoading: false,
+        isResolvingAdFilter: false,
+        playbackError: "切換播放源失敗，請重試或返回上一頁",
+      });
+    } finally {
+      if (get()._handlingErrorKey === errorGuardKey) {
+        set({ _handlingErrorKey: null });
+      }
+    }
+  },
+}));
+
+export default usePlayerStore;
+
+/**
+ * Stable selector returning the original episode object reference from state.episodes
+ * (avoids Zustand v5 useSyncExternalStore infinite re-render loops caused by allocating
+ * a new object on every snapshot read).
+ */
+export const selectCurrentEpisode = (state: PlayerState): Episode | undefined => {
+  if (
+    state.episodes &&
+    Array.isArray(state.episodes) &&
+    state.episodes.length > 0 &&
+    state.currentEpisodeIndex >= 0 &&
+    state.currentEpisodeIndex < state.episodes.length
+  ) {
+    const episode = state.episodes[state.currentEpisodeIndex];
+    if (!episode || !episode.url || episode.url.trim() === "") {
+      return undefined;
+    }
+    if (state.isResolvingAdFilter) {
+      return undefined;
+    }
+    return episode;
+  }
+  return undefined;
+};
+
+/**
+ * Primitive selector returning the effective playable URI string (always Object.is stable).
+ */
+export const selectPlayableEpisodeUrl = (state: PlayerState): string | undefined => {
+  if (state.isResolvingAdFilter) {
+    return undefined;
+  }
+  const episode = selectCurrentEpisode(state);
+  if (!episode) {
+    return undefined;
+  }
+  const resolved = state.resolvedEpisodeUrl?.trim();
+  const raw = episode.url?.trim();
+  return resolved || raw || undefined;
+};

@@ -1,0 +1,762 @@
+import React, { useState, useEffect, useRef } from "react";
+import { View, StyleSheet, Alert, Platform, Text, TouchableOpacity } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { ThemedView } from "@/components/ThemedView";
+import { ThemedText } from "@/components/ThemedText";
+import { StyledButton } from "@/components/StyledButton";
+import { useThemeColor } from "@/hooks/useThemeColor";
+import { useSettingsStore } from "@/stores/settingsStore";
+import { LastPlaybackError, LastPlaybackErrorManager } from "@/services/storage";
+import { AppErrorEntry, AppErrorLogManager } from "@/utils/errorLog";
+// import useAuthStore from "@/stores/authStore";
+import { useRemoteControlStore } from "@/stores/remoteControlStore";
+import { APIConfigSection } from "@/components/settings/APIConfigSection";
+import { AdFilterSection } from "@/components/settings/AdFilterSection";
+import { AudioVolumeSection } from "@/components/settings/AudioVolumeSection";
+import { LiveStreamSection } from "@/components/settings/LiveStreamSection";
+import { RemoteInputSection } from "@/components/settings/RemoteInputSection";
+import { UpdateSection } from "@/components/settings/UpdateSection";
+// import { VideoSourceSection } from "@/components/settings/VideoSourceSection";
+import Toast from "react-native-toast-message";
+import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
+import { getCommonResponsiveStyles } from "@/utils/ResponsiveStyles";
+import ResponsiveNavigation from "@/components/navigation/ResponsiveNavigation";
+import ResponsiveHeader from "@/components/navigation/ResponsiveHeader";
+import { DeviceUtils } from "@/utils/DeviceUtils";
+import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
+import { TvSafeArea, useTvLayout } from "@/components/TvSafeArea";
+import { TvTopNav, TvTopNavHandles } from "@/components/TvTopNav";
+import { Colors } from "@/constants/Colors";
+import { IOSTheme } from "@/constants/IOSTheme";
+import { useSingleNodeHandle } from "@/hooks/useNodeHandles";
+
+type SectionItem = {
+  component: React.ReactElement;
+  key: string;
+};
+
+/** 过滤掉 false/undefined，帮 TypeScript 推断出真正的数组元素类型 */
+function isSectionItem(
+  item: false | undefined | SectionItem
+): item is SectionItem {
+  return !!item;
+}
+
+export default function SettingsScreen() {
+  const { loadSettings, saveSettings, setApiBaseUrl, setM3uUrl } = useSettingsStore();
+  const { lastMessage, targetPage, clearMessage } = useRemoteControlStore();
+  const backgroundColor = useThemeColor({}, "background");
+  const insets = useSafeAreaInsets();
+
+  // 响应式布局配置
+  const responsiveConfig = useResponsiveLayout();
+  const commonStyles = getCommonResponsiveStyles(responsiveConfig);
+  const { deviceType, spacing } = responsiveConfig;
+  const tvLayout = useTvLayout();
+  const isTV = deviceType === "tv";
+
+  const [hasChanges, setHasChanges] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [currentSection, setCurrentSection] = useState<string | null>(null);
+  const [lastPlaybackError, setLastPlaybackError] = useState<LastPlaybackError | null>(null);
+  const [appErrors, setAppErrors] = useState<AppErrorEntry[]>([]);
+  const [navHandles, setNavHandles] = useState<TvTopNavHandles>({});
+  const [firstSectionHandle, firstSectionRef] = useSingleNodeHandle({ enabled: isTV });
+
+  const apiSectionRef = useRef<any>(null);
+  const liveStreamSectionRef = useRef<any>(null);
+
+  useEffect(() => {
+    loadSettings();
+    LastPlaybackErrorManager.get().then(setLastPlaybackError);
+    AppErrorLogManager.getAll().then(setAppErrors);
+  }, [loadSettings]);
+
+  const handleClearDiagnostics = async () => {
+    await Promise.all([LastPlaybackErrorManager.clear(), AppErrorLogManager.clear()]);
+    setLastPlaybackError(null);
+    setAppErrors([]);
+  };
+
+  useEffect(() => {
+    if (lastMessage && !targetPage) {
+      const realMessage = lastMessage.split("_")[0];
+      handleRemoteInput(realMessage);
+      clearMessage(); // Clear the message after processing
+      markAsChanged();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastMessage, targetPage]);
+
+  const handleRemoteInput = (message: string) => {
+    // Handle remote input based on currently focused section
+    if (currentSection === "api" && apiSectionRef.current) {
+      // API Config Section
+      setApiBaseUrl(message);
+    } else if (currentSection === "livestream" && liveStreamSectionRef.current) {
+      // Live Stream Section
+      setM3uUrl(message);
+    }
+  };
+
+  const handleSave = async () => {
+    setIsLoading(true);
+    try {
+      await saveSettings();
+      setHasChanges(false);
+      Toast.show({
+        type: "success",
+        text1: "儲存成功",
+      });
+    } catch {
+      Alert.alert("錯誤", "儲存設定失敗");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const markAsChanged = () => {
+    setHasChanges(true);
+  };
+
+  // const sections = [
+  //   // 远程输入配置 - 仅在非手机端显示
+  //   deviceType !== "mobile" && {
+  //     component: (
+  //       <RemoteInputSection
+  //         onChanged={markAsChanged}
+  //         onFocus={() => {
+  //           setCurrentFocusIndex(0);
+  //           setCurrentSection("remote");
+  //         }}
+  //       />
+  //     ),
+  //     key: "remote",
+  //   },
+  //   {
+  //     component: (
+  //       <APIConfigSection
+  //         ref={apiSectionRef}
+  //         onChanged={markAsChanged}
+  //         hideDescription={deviceType === "mobile"}
+  //         onFocus={() => {
+  //           setCurrentFocusIndex(1);
+  //           setCurrentSection("api");
+  //         }}
+  //       />
+  //     ),
+  //     key: "api",
+  //   },
+  //   // 直播源配置 - 仅在非手机端显示
+  //   deviceType !== "mobile" && {
+  //     component: (
+  //       <LiveStreamSection
+  //         ref={liveStreamSectionRef}
+  //         onChanged={markAsChanged}
+  //         onFocus={() => {
+  //           setCurrentFocusIndex(2);
+  //           setCurrentSection("livestream");
+  //         }}
+  //       />
+  //     ),
+  //     key: "livestream",
+  //   },
+  //   // {
+  //   //   component: (
+  //   //     <VideoSourceSection
+  //   //       onChanged={markAsChanged}
+  //   //       onFocus={() => {
+  //   //         setCurrentFocusIndex(3);
+  //   //         setCurrentSection("videoSource");
+  //   //       }}
+  //   //     />
+  //   //   ),
+  //   //   key: "videoSource",
+  //   // },
+  //   Platform.OS === "android" && {
+  //     component: <UpdateSection />,
+  //     key: "update",
+  //   },
+  // ].filter(Boolean);
+  const rawSections = [
+    {
+      component: (
+        <AdFilterSection
+          hasTVPreferredFocus={isTV}
+          nextFocusUp={isTV ? navHandles.settings ?? navHandles.active : undefined}
+          onRegisterRef={isTV ? firstSectionRef : undefined}
+          onChanged={markAsChanged}
+          onFocus={() => {
+            setCurrentSection("adfilter");
+          }}
+        />
+      ),
+      key: "adfilter",
+    },
+    {
+      component: (
+        <AudioVolumeSection
+          nextFocusUp={isTV ? firstSectionHandle : undefined}
+          onChanged={markAsChanged}
+          onFocus={() => {
+            setCurrentSection("audioVolume");
+          }}
+        />
+      ),
+      key: "audioVolume",
+    },
+    deviceType !== "mobile" && {
+      component: (
+        <RemoteInputSection
+          onChanged={markAsChanged}
+          onFocus={() => {
+            setCurrentSection("remote");
+          }}
+        />
+      ),
+      key: "remote",
+    },
+    {
+      component: (
+        <APIConfigSection
+          ref={apiSectionRef}
+          onChanged={markAsChanged}
+          hideDescription={deviceType === "mobile"}
+          onFocus={() => {
+            setCurrentSection("api");
+          }}
+        />
+      ),
+      key: "api",
+    },
+    deviceType !== "mobile" && {
+      component: (
+        <LiveStreamSection
+          ref={liveStreamSectionRef}
+          onChanged={markAsChanged}
+          onFocus={() => {
+            setCurrentSection("livestream");
+          }}
+        />
+      ),
+      key: "livestream",
+    },
+    Platform.OS === "android" && {
+      component: <UpdateSection />,
+      key: "update",
+    },
+  ] as const; // 把每个对象都当作字面量保留
+  /** 这里得到的 sections 已经是 SectionItem[]（没有 false） */
+  const sections: SectionItem[] = rawSections.filter(isSectionItem);
+
+  // 动态样式
+  const dynamicStyles = createResponsiveStyles(deviceType, spacing, insets);
+  const isMobile = deviceType === "mobile";
+
+  const renderMobileSettingsContent = () => (
+    <KeyboardAwareScrollView
+      enableOnAndroid={true}
+      extraScrollHeight={20}
+      keyboardOpeningTime={0}
+      keyboardShouldPersistTaps="always"
+      scrollEnabled={true}
+      style={mobileSettingsStyles.scroll}
+      contentContainerStyle={mobileSettingsStyles.scrollContent}
+      showsVerticalScrollIndicator={false}
+    >
+      {/* 版本資訊 Grouped Card */}
+      <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
+      <View style={mobileSettingsStyles.versionCard}>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v15（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionSub}>
+          自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
+        </Text>
+      </View>
+
+      {/* 各設定群組 */}
+      {sections.map((item) => {
+        const headerLabel =
+          item.key === "adfilter"
+            ? "播放設定"
+            : item.key === "api"
+            ? "伺服器"
+            : item.key === "update"
+            ? "應用程式更新"
+            : undefined;
+        return (
+          <View key={item.key} style={mobileSettingsStyles.groupBlock}>
+            {headerLabel ? (
+              <Text style={mobileSettingsStyles.sectionHeader}>{headerLabel}</Text>
+            ) : null}
+            {item.component}
+            {item.key === "update" ? (
+              <Text style={mobileSettingsStyles.groupFooter}>
+                自動更新已關閉（避免官方更新覆蓋改版）
+              </Text>
+            ) : null}
+          </View>
+        );
+      })}
+
+      {/* 診斷資訊 Grouped Card */}
+      <View style={mobileSettingsStyles.groupBlock}>
+        <View style={mobileSettingsStyles.sectionHeaderRow}>
+          <Text style={mobileSettingsStyles.sectionHeader}>診斷資訊</Text>
+          {(lastPlaybackError || appErrors.length > 0) && (
+            <TouchableOpacity
+              onPress={handleClearDiagnostics}
+              activeOpacity={0.7}
+              style={mobileSettingsStyles.clearDiagBtn}
+            >
+              <Text style={mobileSettingsStyles.clearDiagText}>清除紀錄</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+        <View style={mobileSettingsStyles.diagCard}>
+          {lastPlaybackError || appErrors.length > 0 ? (
+            <>
+              {appErrors.slice(0, 5).map((entry, idx) => (
+                <View key={`${entry.timestamp}-${idx}`}>
+                  <View style={mobileSettingsStyles.diagRow}>
+                    <Text style={mobileSettingsStyles.diagEntryTitle}>
+                      [{entry.type.toUpperCase()}] {new Date(entry.timestamp).toLocaleString("zh-TW")}
+                      {entry.page ? ` · ${entry.page}` : ""}
+                      {entry.stage ? ` (${entry.stage})` : ""}
+                    </Text>
+                    <Text style={mobileSettingsStyles.diagEntryMessage}>
+                      {entry.message}
+                      {entry.host ? ` · 主機：${entry.host}` : ""}
+                    </Text>
+                  </View>
+                  {(idx < Math.min(appErrors.length, 5) - 1 || lastPlaybackError) && (
+                    <View style={mobileSettingsStyles.rowSeparator} />
+                  )}
+                </View>
+              ))}
+              {lastPlaybackError && (
+                <View style={mobileSettingsStyles.diagRow}>
+                  <Text style={mobileSettingsStyles.diagEntryTitle}>
+                    [PLAYBACK] {new Date(lastPlaybackError.timestamp).toLocaleString("zh-TW")} · 階段：
+                    {lastPlaybackError.stage}
+                  </Text>
+                  <Text style={mobileSettingsStyles.diagEntryMessage}>
+                    {lastPlaybackError.message}
+                  </Text>
+                  {lastPlaybackError.detail &&
+                    !lastPlaybackError.message.includes(lastPlaybackError.detail) && (
+                      <Text style={mobileSettingsStyles.diagEntryMeta}>
+                        詳細：{lastPlaybackError.detail}
+                      </Text>
+                    )}
+                  {(lastPlaybackError.source || lastPlaybackError.episodeIndex !== undefined) && (
+                    <Text style={mobileSettingsStyles.diagEntryMeta}>
+                      來源/集數：{lastPlaybackError.source || "-"}
+                      {lastPlaybackError.episodeIndex !== undefined
+                        ? ` · 第 ${lastPlaybackError.episodeIndex} 集`
+                        : ""}
+                    </Text>
+                  )}
+                  {lastPlaybackError.host && (
+                    <Text style={mobileSettingsStyles.diagEntryMeta}>
+                      主機：{lastPlaybackError.host}
+                    </Text>
+                  )}
+                </View>
+              )}
+            </>
+          ) : (
+            <View style={mobileSettingsStyles.diagRow}>
+              <Text style={mobileSettingsStyles.diagEmpty}>目前沒有錯誤紀錄</Text>
+            </View>
+          )}
+        </View>
+      </View>
+
+      {/* 儲存設定 Pill Button */}
+      <TouchableOpacity
+        onPress={handleSave}
+        disabled={!hasChanges || isLoading}
+        activeOpacity={0.82}
+        style={[
+          mobileSettingsStyles.savePill,
+          (!hasChanges || isLoading) && mobileSettingsStyles.savePillDisabled,
+        ]}
+        accessibilityRole="button"
+      >
+        <Text style={mobileSettingsStyles.savePillText}>
+          {isLoading ? "儲存中..." : "儲存設定"}
+        </Text>
+      </TouchableOpacity>
+    </KeyboardAwareScrollView>
+  );
+
+  const renderSettingsContent = () => (
+    <KeyboardAwareScrollView
+      enableOnAndroid={true}
+      extraScrollHeight={20}
+      keyboardOpeningTime={0}
+      keyboardShouldPersistTaps="always"
+      scrollEnabled={true}
+      style={{ flex: 1, backgroundColor: isTV ? "transparent" : backgroundColor }}
+      showsVerticalScrollIndicator={!isTV}
+    >
+      <ThemedView
+        style={[
+          isTV ? dynamicStyles.tvContainer : [commonStyles.container, dynamicStyles.container],
+        ]}
+      >
+        <View style={isTV ? dynamicStyles.tvContentWidth : dynamicStyles.scrollView}>
+          <View style={dynamicStyles.versionBanner}>
+            <ThemedText style={dynamicStyles.versionBannerText}>
+              JOJO TV 改版 v15（基於 1.3.14）
+            </ThemedText>
+            <ThemedText style={dynamicStyles.versionBannerSub}>
+              自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
+            </ThemedText>
+          </View>
+
+          {sections.map(item => (
+            <View key={item.key} style={dynamicStyles.itemWrapper}>
+              {item.component}
+            </View>
+          ))}
+
+          <View style={dynamicStyles.diagCard}>
+            <View style={dynamicStyles.diagHeader}>
+              <ThemedText style={dynamicStyles.diagTitle}>最近錯誤診斷（App / JS / 播放）</ThemedText>
+              {(lastPlaybackError || appErrors.length > 0) && (
+                <StyledButton
+                  text="清除診斷"
+                  variant="ghost"
+                  onPress={handleClearDiagnostics}
+                  style={dynamicStyles.diagClearButton}
+                />
+              )}
+            </View>
+            {lastPlaybackError || appErrors.length > 0 ? (
+              <View style={dynamicStyles.diagBody}>
+                {appErrors.slice(0, 5).map((entry, idx) => (
+                  <View key={`${entry.timestamp}-${idx}`} style={dynamicStyles.diagEntry}>
+                    <ThemedText style={dynamicStyles.diagLine}>
+                      [{entry.type.toUpperCase()}] {new Date(entry.timestamp).toLocaleString("zh-TW")}
+                      {entry.page ? ` · ${entry.page}` : ""}
+                      {entry.stage ? ` (${entry.stage})` : ""}
+                    </ThemedText>
+                    <ThemedText style={dynamicStyles.diagLine}>
+                      訊息：{entry.message}
+                      {entry.host ? ` · 主機：${entry.host}` : ""}
+                    </ThemedText>
+                  </View>
+                ))}
+                {lastPlaybackError && (
+                  <View style={dynamicStyles.diagEntry}>
+                    <ThemedText style={dynamicStyles.diagLine}>
+                      [PLAYBACK] {new Date(lastPlaybackError.timestamp).toLocaleString("zh-TW")} · 階段：{lastPlaybackError.stage}
+                    </ThemedText>
+                    <ThemedText style={dynamicStyles.diagLine}>
+                      訊息：{lastPlaybackError.message}
+                    </ThemedText>
+                    {lastPlaybackError.detail &&
+                      !lastPlaybackError.message.includes(lastPlaybackError.detail) && (
+                        <ThemedText style={dynamicStyles.diagLine}>
+                          詳細：{lastPlaybackError.detail}
+                        </ThemedText>
+                      )}
+                    {(lastPlaybackError.source || lastPlaybackError.episodeIndex !== undefined) && (
+                      <ThemedText style={dynamicStyles.diagLine}>
+                        來源/集數：{lastPlaybackError.source || "-"}
+                        {lastPlaybackError.episodeIndex !== undefined ? ` · 第 ${lastPlaybackError.episodeIndex} 集` : ""}
+                      </ThemedText>
+                    )}
+                    {lastPlaybackError.host && (
+                      <ThemedText style={dynamicStyles.diagLine}>
+                        主機：{lastPlaybackError.host}
+                      </ThemedText>
+                    )}
+                  </View>
+                )}
+              </View>
+            ) : (
+              <ThemedText style={dynamicStyles.diagEmpty}>無</ThemedText>
+            )}
+          </View>
+
+          <View style={dynamicStyles.footer}>
+            <StyledButton
+              text={isLoading ? "儲存中..." : "儲存設定"}
+              onPress={handleSave}
+              variant="primary"
+              disabled={!hasChanges || isLoading}
+              style={[dynamicStyles.saveButton, (!hasChanges || isLoading) && dynamicStyles.disabledButton]}
+            />
+          </View>
+        </View>
+      </ThemedView>
+    </KeyboardAwareScrollView>
+  );
+
+  // 根据设备类型决定是否包装在响应式导航中
+  if (isTV) {
+    return (
+      <TvSafeArea>
+        <TvTopNav
+          activeRoute="settings"
+          downTargetHandle={firstSectionHandle}
+          onHandlesChange={setNavHandles}
+          rightLabel={hasChanges ? "有未儲存的變更" : `視窗 ${tvLayout.screenWidth}×${tvLayout.screenHeight}`}
+        />
+        {renderSettingsContent()}
+      </TvSafeArea>
+    );
+  }
+
+  if (isMobile) {
+    return (
+      <ResponsiveNavigation>
+        <ResponsiveHeader title="設定" />
+        {renderMobileSettingsContent()}
+      </ResponsiveNavigation>
+    );
+  }
+
+  return (
+    <ResponsiveNavigation>
+      <ResponsiveHeader title="設定" showBackButton />
+      {renderSettingsContent()}
+    </ResponsiveNavigation>
+  );
+}
+
+const createResponsiveStyles = (deviceType: string, spacing: number, insets: any) => {
+  const isMobile = deviceType === "mobile";
+  const isTablet = deviceType === "tablet";
+  const minTouchTarget = DeviceUtils.getMinTouchTargetSize();
+
+  return StyleSheet.create({
+    container: {
+      flex: 1,
+      padding: spacing,
+      paddingTop: isMobile ? insets.top + spacing : insets.top + spacing * 1.5,
+    },
+    tvContainer: {
+      flex: 1,
+      backgroundColor: Colors.dark.background,
+      alignItems: "center",
+      paddingTop: 8,
+      paddingBottom: 28,
+      paddingHorizontal: 6,
+    },
+    tvContentWidth: {
+      width: "100%",
+      maxWidth: 1120,
+    },
+    header: {
+      flexDirection: "row",
+      justifyContent: "space-between",
+      alignItems: "center",
+      marginBottom: spacing,
+    },
+    title: {
+      fontSize: isMobile ? 24 : isTablet ? 28 : 32,
+      fontWeight: "bold",
+      paddingTop: spacing,
+      color: "white",
+    },
+    scrollView: {
+      flex: 1,
+    },
+    listContent: {
+      paddingBottom: spacing,
+    },
+    footer: {
+      paddingTop: spacing,
+      paddingBottom: 12,
+      alignItems: isMobile ? "center" : "flex-end",
+    },
+    saveButton: {
+      minHeight: isMobile ? minTouchTarget : 50,
+      minWidth: isMobile ? undefined : 160,
+      width: isMobile ? "100%" : undefined,
+      maxWidth: isMobile ? 280 : undefined,
+    },
+    disabledButton: {
+      opacity: 0.5,
+    },
+    itemWrapper: {
+      marginBottom: spacing,
+    },
+    versionBanner: {
+      padding: 16,
+      marginBottom: spacing,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: Colors.dark.border,
+      backgroundColor: Colors.dark.surface,
+    },
+    versionBannerText: {
+      fontSize: isMobile ? 17 : 20,
+      fontWeight: "bold",
+      color: Colors.dark.focusBorder,
+    },
+    versionBannerSub: {
+      fontSize: isMobile ? 13 : 14,
+      color: Colors.dark.textMuted,
+      marginTop: 4,
+    },
+    diagCard: {
+      padding: 16,
+      marginBottom: spacing,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: Colors.dark.border,
+      backgroundColor: Colors.dark.surface,
+    },
+    diagHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginBottom: 8,
+    },
+    diagTitle: {
+      fontSize: isMobile ? 16 : 18,
+      fontWeight: "bold",
+      color: Colors.dark.text,
+    },
+    diagClearButton: {
+      paddingHorizontal: 12,
+      paddingVertical: 6,
+    },
+    diagBody: {
+      gap: 8,
+    },
+    diagEntry: {
+      paddingVertical: 6,
+      paddingHorizontal: 10,
+      borderRadius: 8,
+      backgroundColor: "rgba(255, 255, 255, 0.04)",
+      gap: 2,
+    },
+    diagLine: {
+      fontSize: isMobile ? 13 : 14,
+      color: Colors.dark.textMuted,
+    },
+    diagEmpty: {
+      fontSize: isMobile ? 14 : 15,
+      color: Colors.dark.textMuted,
+    },
+  });
+};
+
+const mobileSettingsStyles = StyleSheet.create({
+  scroll: {
+    flex: 1,
+    backgroundColor: IOSTheme.colors.systemBackground,
+  },
+  scrollContent: {
+    paddingHorizontal: IOSTheme.spacing.horizontalPadding,
+    paddingTop: 12,
+    paddingBottom: 32,
+  },
+  groupBlock: {
+    marginTop: 20,
+  },
+  sectionHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  sectionHeader: {
+    color: IOSTheme.colors.secondaryLabel,
+    fontSize: IOSTheme.typography.footnote.fontSize,
+    fontWeight: "600",
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+    marginBottom: 8,
+    paddingHorizontal: 4,
+  },
+  groupFooter: {
+    color: IOSTheme.colors.secondaryLabel,
+    fontSize: IOSTheme.typography.footnote.fontSize,
+    marginTop: 8,
+    paddingHorizontal: 4,
+  },
+  versionCard: {
+    backgroundColor: IOSTheme.colors.groupedBackground,
+    borderRadius: IOSTheme.radii.group,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+  },
+  versionTitle: {
+    fontSize: 17,
+    fontWeight: "600",
+    color: IOSTheme.colors.accent,
+  },
+  versionSub: {
+    fontSize: IOSTheme.typography.footnote.fontSize,
+    lineHeight: IOSTheme.typography.footnote.lineHeight,
+    color: IOSTheme.colors.secondaryLabel,
+    marginTop: 4,
+  },
+  clearDiagBtn: {
+    minHeight: 32,
+    justifyContent: "center",
+    paddingHorizontal: 4,
+    marginBottom: 4,
+  },
+  clearDiagText: {
+    color: IOSTheme.colors.accent,
+    fontSize: IOSTheme.typography.footnote.fontSize,
+    fontWeight: "500",
+  },
+  diagCard: {
+    backgroundColor: IOSTheme.colors.groupedBackground,
+    borderRadius: IOSTheme.radii.group,
+    overflow: "hidden",
+  },
+  diagRow: {
+    minHeight: IOSTheme.spacing.settingsRowMinHeight,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    justifyContent: "center",
+    gap: 3,
+  },
+  rowSeparator: {
+    height: IOSTheme.hairlineWidth,
+    backgroundColor: IOSTheme.colors.separator,
+    marginLeft: 16,
+  },
+  diagEntryTitle: {
+    color: IOSTheme.colors.label,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  diagEntryMessage: {
+    color: IOSTheme.colors.secondaryLabel,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  diagEntryMeta: {
+    color: IOSTheme.colors.tertiaryLabel,
+    fontSize: 12,
+  },
+  diagEmpty: {
+    color: IOSTheme.colors.secondaryLabel,
+    fontSize: 15,
+  },
+  savePill: {
+    marginTop: 28,
+    height: 50,
+    borderRadius: IOSTheme.radii.pill,
+    backgroundColor: IOSTheme.colors.accent,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  savePillDisabled: {
+    backgroundColor: IOSTheme.colors.accentDisabled,
+  },
+  savePillText: {
+    color: IOSTheme.colors.label,
+    fontSize: IOSTheme.typography.headline.fontSize,
+    fontWeight: "600",
+  },
+});

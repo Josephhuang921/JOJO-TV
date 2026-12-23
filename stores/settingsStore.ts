@@ -1,0 +1,241 @@
+import { create } from "zustand";
+import { SettingsManager } from "@/services/storage";
+import { api, ServerConfig } from "@/services/api";
+import { storageConfig } from "@/services/storageConfig";
+import {
+  AudioVolumeMode,
+  DEFAULT_AUDIO_VOLUME_MODE,
+  normalizeAudioVolumeMode,
+} from "@/services/audioVolume";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import Logger from "@/utils/Logger";
+
+const logger = Logger.withTag('SettingsStore');
+
+// 模块级引用：当前正在进行的 fetchServerConfig Promise。
+// 供 authStore.checkLoginStatus 直接 await，避免用固定超时轮询导致冷启动误判。
+let serverConfigPromise: Promise<void> | null = null;
+
+/**
+ * 获取当前正在进行的 fetchServerConfig Promise（若没有则返回 null）。
+ * 调用方可 await 它以确保 serverConfig 已就绪，而不是用固定超时轮询。
+ */
+export function getServerConfigPromise(): Promise<void> | null {
+  return serverConfigPromise;
+}
+
+const formatServerConfigError = (error: unknown): string => {
+  let errorMessage = '服务器连接失败';
+  if (error instanceof Error) {
+    switch (error.message) {
+      case 'API_URL_NOT_SET':
+        errorMessage = 'API地址未设置';
+        break;
+      case 'UNAUTHORIZED':
+        errorMessage = '服务器认证失败';
+        break;
+      default:
+        if (error.message.includes('Network')) {
+          errorMessage = '网络连接失败，请检查网络或服务器地址';
+        } else if (error.message.includes('timeout')) {
+          errorMessage = '连接超时，请检查服务器地址';
+        } else if (error.message.includes('404')) {
+          errorMessage = '服务器地址无效，请检查API路径';
+        } else if (error.message.includes('500')) {
+          errorMessage = '服务器内部错误';
+        }
+        break;
+    }
+  }
+  return errorMessage;
+};
+
+interface SettingsState {
+  apiBaseUrl: string;
+  m3uUrl: string;
+  remoteInputEnabled: boolean;
+  adFilterEnabled: boolean;
+  adFilterV3OptIn: boolean;
+  audioVolumeMode: AudioVolumeMode;
+  audioVolumeEffectStatus: string | null;
+  videoSource: {
+    enabledAll: boolean;
+    sources: {
+      [key: string]: boolean;
+    };
+  };
+  isModalVisible: boolean;
+  serverConfig: ServerConfig | null;
+  serverConfigError: string | null;
+  serverConfigUrl: string | null;
+  isLoadingServerConfig: boolean;
+  loadSettings: () => Promise<void>;
+  fetchServerConfig: () => Promise<void>;
+  setApiBaseUrl: (url: string) => void;
+  setM3uUrl: (url: string) => void;
+  setRemoteInputEnabled: (enabled: boolean) => void;
+  setAdFilterEnabled: (enabled: boolean) => void;
+  setAudioVolumeMode: (mode: AudioVolumeMode) => void;
+  setAudioVolumeEffectStatus: (status: string | null) => void;
+  saveSettings: () => Promise<void>;
+  setVideoSource: (config: { enabledAll: boolean; sources: { [key: string]: boolean } }) => void;
+  showModal: () => void;
+  hideModal: () => void;
+}
+
+export const useSettingsStore = create<SettingsState>((set, get) => ({
+  apiBaseUrl: "",
+  m3uUrl: "",
+  liveStreamSources: [],
+  remoteInputEnabled: false,
+  adFilterEnabled: false,
+  adFilterV3OptIn: false,
+  audioVolumeMode: DEFAULT_AUDIO_VOLUME_MODE,
+  audioVolumeEffectStatus: null,
+  isModalVisible: false,
+  serverConfig: null,
+  serverConfigError: null,
+  serverConfigUrl: null,
+  isLoadingServerConfig: false,
+  videoSource: {
+    enabledAll: true,
+    sources: {},
+  },
+  loadSettings: async () => {
+    const settings = await SettingsManager.get();
+    set({
+      apiBaseUrl: settings.apiBaseUrl,
+      m3uUrl: settings.m3uUrl,
+      remoteInputEnabled: settings.remoteInputEnabled || false,
+      adFilterEnabled: settings.adFilterV3OptIn === true && settings.adFilterEnabled === true,
+      adFilterV3OptIn: settings.adFilterV3OptIn === true,
+      audioVolumeMode: normalizeAudioVolumeMode(settings.audioVolumeMode),
+      videoSource: settings.videoSource || {
+        enabledAll: true,
+        sources: {},
+      },
+    });
+    if (settings.apiBaseUrl) {
+      api.setBaseUrl(settings.apiBaseUrl);
+      await get().fetchServerConfig();
+    } else {
+      set({
+        serverConfig: null,
+        serverConfigError: null,
+        serverConfigUrl: null,
+      });
+    }
+  },
+  fetchServerConfig: () => {
+    const requestedUrl = (api.baseURL || get().apiBaseUrl || "").trim() || null;
+    let p: Promise<void> | null = null;
+    p = (async () => {
+      set({
+        isLoadingServerConfig: true,
+        serverConfigError: null,
+        serverConfigUrl: requestedUrl,
+      });
+      try {
+        const config = await api.getServerConfig();
+        if (config) {
+          storageConfig.setStorageType(config.StorageType);
+          set({
+            serverConfig: config,
+            serverConfigError: null,
+            serverConfigUrl: requestedUrl,
+          });
+        } else {
+          set({
+            serverConfig: null,
+            serverConfigError: "无法获取服务器配置",
+            serverConfigUrl: requestedUrl,
+          });
+        }
+      } catch (error) {
+        set({
+          serverConfig: null,
+          serverConfigError: formatServerConfigError(error),
+          serverConfigUrl: requestedUrl,
+        });
+        logger.error("Failed to fetch server config:", error);
+      } finally {
+        set({ isLoadingServerConfig: false });
+        if (serverConfigPromise === p) {
+          serverConfigPromise = null;
+        }
+      }
+    })();
+    serverConfigPromise = p;
+    return p;
+  },
+  setApiBaseUrl: (url) => set({ apiBaseUrl: url }),
+  setM3uUrl: (url) => set({ m3uUrl: url }),
+  setRemoteInputEnabled: (enabled) => set({ remoteInputEnabled: enabled }),
+  setAdFilterEnabled: (enabled) => {
+    set({ adFilterEnabled: enabled, adFilterV3OptIn: enabled });
+    // 廣告過濾開關點擊即持久化，不依賴設定頁「儲存設定」按鈕
+    SettingsManager.save({ adFilterEnabled: enabled, adFilterV3OptIn: enabled }).catch((error) =>
+      logger.info("Failed to persist adFilterEnabled:", error)
+    );
+  },
+  setAudioVolumeMode: (mode) => {
+    const normalized = normalizeAudioVolumeMode(mode);
+    set({ audioVolumeMode: normalized });
+    // 音量檔位點擊即持久化，不依賴設定頁「儲存設定」按鈕
+    SettingsManager.save({ audioVolumeMode: normalized }).catch((error) =>
+      logger.info("Failed to persist audioVolumeMode:", error)
+    );
+  },
+  setAudioVolumeEffectStatus: (status) => set({ audioVolumeEffectStatus: status }),
+  setVideoSource: (config) => set({ videoSource: config }),
+  saveSettings: async () => {
+    const {
+      apiBaseUrl,
+      m3uUrl,
+      remoteInputEnabled,
+      adFilterEnabled,
+      adFilterV3OptIn,
+      audioVolumeMode,
+      videoSource,
+    } = get();
+    const currentSettings = await SettingsManager.get()
+    const currentApiBaseUrl = currentSettings.apiBaseUrl;
+    let processedApiBaseUrl = apiBaseUrl.trim();
+    if (processedApiBaseUrl.endsWith("/")) {
+      processedApiBaseUrl = processedApiBaseUrl.slice(0, -1);
+    }
+
+    if (!/^https?:\/\//i.test(processedApiBaseUrl)) {
+      const hostPart = processedApiBaseUrl.split("/")[0];
+      // Simple check for IP address format.
+      const isIpAddress = /^((\d{1,3}\.){3}\d{1,3})(:\d+)?$/.test(hostPart);
+      // Check if the domain includes a port.
+      const hasPort = /:\d+/.test(hostPart);
+
+      if (isIpAddress || hasPort) {
+        processedApiBaseUrl = "http://" + processedApiBaseUrl;
+      } else {
+        processedApiBaseUrl = "https://" + processedApiBaseUrl;
+      }
+    }
+
+    await SettingsManager.save({
+      apiBaseUrl: processedApiBaseUrl,
+      m3uUrl,
+      remoteInputEnabled,
+      adFilterEnabled,
+      adFilterV3OptIn,
+      audioVolumeMode: normalizeAudioVolumeMode(audioVolumeMode),
+      videoSource,
+    });
+    if ( currentApiBaseUrl !== processedApiBaseUrl) {
+      await AsyncStorage.setItem('authCookies', '');
+    }
+    api.setBaseUrl(processedApiBaseUrl);
+    // Also update the URL in the state so the input field shows the processed URL
+    set({ isModalVisible: false, apiBaseUrl: processedApiBaseUrl });
+    await get().fetchServerConfig();
+  },
+  showModal: () => set({ isModalVisible: true }),
+  hideModal: () => set({ isModalVisible: false }),
+}));
