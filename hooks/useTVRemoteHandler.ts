@@ -99,6 +99,15 @@ export const useTVRemoteHandler = () => {
         }
       }
 
+      // v20: dedicated fast-forward / rewind remote keys seek even while
+      // the control bar is visible (left/right remain focus navigation).
+      if (event.eventType === "fastForward" || event.eventType === "rewind") {
+        seek(event.eventType === "fastForward" ? SEEK_STEP : -SEEK_STEP);
+        setShowControls(true);
+        resetTimer();
+        return;
+      }
+
       if (event.eventType === "playPause") {
         clearLongSeek();
         togglePlayPause();

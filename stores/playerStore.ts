@@ -592,14 +592,17 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
 
   seek: async (duration) => {
     const { status, videoRef, currentEpisodeIndex, playbackAttemptId } = get();
-    if (!status?.isLoaded || !status.durationMillis) return;
+    if (!status?.isLoaded) return;
+    // v20: HLS (incl. ad-filter proxy) may report no durationMillis early;
+    // seek relative to position instead of silently doing nothing.
+    const durationMillis = status.durationMillis || 0;
 
     const snapshotDetail = useDetailStore.getState().detail;
     const snapshotEpisodeIndex = currentEpisodeIndex;
     const snapshotSource = snapshotDetail?.source;
     const snapshotId = snapshotDetail?.id != null ? snapshotDetail.id.toString() : undefined;
     const snapshotAttemptId = playbackAttemptId;
-    const snapshotDurationSec = Math.floor(status.durationMillis / 1000);
+    const snapshotDurationSec = Math.floor(durationMillis / 1000);
 
     // v19: cumulative seek base. Rapid left/right presses must accumulate from
     // the last seek target (status may lag/freeze), and prefer a fresh native
@@ -618,7 +621,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         // fall back to store status
       }
     }
-    const newPosition = Math.max(0, Math.min(basePosition + duration, status.durationMillis));
+    const newPosition = Math.max(0, durationMillis > 0 ? Math.min(basePosition + duration, durationMillis) : basePosition + duration);
     try {
       await videoRef?.current?.setPositionAsync(newPosition);
     } catch (error) {
@@ -628,7 +631,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
 
     set((state) => ({
       isSeeking: true,
-      seekPosition: newPosition / status.durationMillis!,
+      seekPosition: durationMillis > 0 ? newPosition / durationMillis : 0,
       seekSeq: state.seekSeq + 1,
       lastSeekTargetMs: newPosition,
     }));

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
-import { View, StyleSheet, Alert, Platform, Text, TouchableOpacity } from "react-native";
+import { View, StyleSheet, Alert, Platform, Text, TouchableOpacity, ScrollView } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ThemedView } from "@/components/ThemedView";
 import { ThemedText } from "@/components/ThemedText";
@@ -77,8 +77,21 @@ export default function SettingsScreen() {
   // settings page stuck at the top on the TV box.
   const scrollToSection = (key: string) => {
     const y = sectionOffsetsRef.current[key];
-    if (typeof y === "number") {
-      settingsScrollRef.current?.scrollTo?.({ y: Math.max(0, y - 24), animated: true });
+    if (typeof y !== "number") return;
+    const targetY = Math.max(0, y - 24);
+    const scroller = settingsScrollRef.current;
+    // v20: KeyboardAwareScrollView has no scrollTo (only scrollToPosition);
+    // v19's optional-chained scrollTo silently no-opped on the TV box.
+    if (typeof scroller?.scrollTo === "function") {
+      scroller.scrollTo({ y: targetY, animated: true });
+    } else if (typeof scroller?.scrollToPosition === "function") {
+      scroller.scrollToPosition(0, targetY, true);
+    }
+  };
+  const scrollSettingsToEnd = () => {
+    const scroller = settingsScrollRef.current;
+    if (typeof scroller?.scrollToEnd === "function") {
+      scroller.scrollToEnd({ animated: true });
     }
   };
   const liveStreamSectionRef = useRef<any>(null);
@@ -303,7 +316,7 @@ export default function SettingsScreen() {
       {/* 版本資訊 Grouped Card */}
       <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
       <View style={mobileSettingsStyles.versionCard}>
-        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v19（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v20（基於 1.3.14）</Text>
         <Text style={mobileSettingsStyles.versionSub}>
           自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
         </Text>
@@ -426,17 +439,8 @@ export default function SettingsScreen() {
     </KeyboardAwareScrollView>
   );
 
-  const renderSettingsContent = () => (
-    <KeyboardAwareScrollView
-      ref={settingsScrollRef}
-      enableOnAndroid={true}
-      extraScrollHeight={20}
-      keyboardOpeningTime={0}
-      keyboardShouldPersistTaps="always"
-      scrollEnabled={true}
-      style={{ flex: 1, backgroundColor: isTV ? "transparent" : backgroundColor }}
-      showsVerticalScrollIndicator={!isTV}
-    >
+  const renderSettingsContent = () => {
+    const inner = (
       <ThemedView
         style={[
           isTV ? dynamicStyles.tvContainer : [commonStyles.container, dynamicStyles.container],
@@ -445,7 +449,7 @@ export default function SettingsScreen() {
         <View style={isTV ? dynamicStyles.tvContentWidth : dynamicStyles.scrollView}>
           <View style={dynamicStyles.versionBanner}>
             <ThemedText style={dynamicStyles.versionBannerText}>
-              JOJO TV 改版 v19（基於 1.3.14）
+              JOJO TV 改版 v20（基於 1.3.14）
             </ThemedText>
             <ThemedText style={dynamicStyles.versionBannerSub}>
               自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
@@ -529,6 +533,7 @@ export default function SettingsScreen() {
             <StyledButton
               text={isLoading ? "儲存中..." : "儲存設定"}
               onPress={handleSave}
+              onFocus={scrollSettingsToEnd}
               variant="primary"
               disabled={isLoading}
               style={[dynamicStyles.saveButton, (!hasChanges || isLoading) && dynamicStyles.disabledButton]}
@@ -536,8 +541,37 @@ export default function SettingsScreen() {
           </View>
         </View>
       </ThemedView>
-    </KeyboardAwareScrollView>
-  );
+    );
+    // v20: TV uses a plain ScrollView (real scrollTo + native
+    // focus-into-view); KeyboardAwareScrollView is only for touch devices
+    // with on-screen keyboards.
+    if (isTV) {
+      return (
+        <ScrollView
+          ref={settingsScrollRef}
+          style={{ flex: 1, backgroundColor: Colors.dark.background }}
+          contentContainerStyle={{ flexGrow: 1 }}
+          showsVerticalScrollIndicator={false}
+        >
+          {inner}
+        </ScrollView>
+      );
+    }
+    return (
+      <KeyboardAwareScrollView
+        ref={settingsScrollRef}
+        enableOnAndroid={true}
+        extraScrollHeight={20}
+        keyboardOpeningTime={0}
+        keyboardShouldPersistTaps="always"
+        scrollEnabled={true}
+        style={{ flex: 1, backgroundColor }}
+        showsVerticalScrollIndicator={true}
+      >
+        {inner}
+      </KeyboardAwareScrollView>
+    );
+  };
 
   // 根据设备类型决定是否包装在响应式导航中
   if (isTV) {
@@ -583,7 +617,7 @@ const createResponsiveStyles = (deviceType: string, spacing: number, insets: any
       paddingTop: isMobile ? insets.top + spacing : insets.top + spacing * 1.5,
     },
     tvContainer: {
-      flex: 1,
+      flexGrow: 1,
       backgroundColor: Colors.dark.background,
       alignItems: "center",
       paddingTop: 8,

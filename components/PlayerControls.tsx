@@ -1,6 +1,6 @@
 import React, { useCallback } from "react";
 import { View, Text, StyleSheet, Pressable } from "react-native";
-import { Pause, Play, SkipForward, FastForward, List, Tv, ArrowDownToDot, ArrowUpFromDot, Gauge } from "lucide-react-native";
+import { Pause, Play, SkipForward, FastForward, Rewind, List, Tv, ArrowDownToDot, ArrowUpFromDot, Gauge } from "lucide-react-native";
 import { LinearGradient } from "expo-linear-gradient";
 import { ThemedText } from "@/components/ThemedText";
 import { MediaButton } from "@/components/MediaButton";
@@ -83,7 +83,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls }) 
   const currentEpisodeIndex = usePlayerStore((s) => s.currentEpisodeIndex);
   const episodes = usePlayerStore((s) => s.episodes);
   const isPlaying = usePlayerStore((s) => Boolean(s.status?.isLoaded && s.status.isPlaying));
-  const canSeek = usePlayerStore((s) => Boolean(s.status?.isLoaded && s.status.durationMillis));
+  const canSeek = usePlayerStore((s) => Boolean(s.status?.isLoaded));
   const playbackRate = usePlayerStore((s) => s.playbackRate);
   const introEndTime = usePlayerStore((s) => s.introEndTime);
   const outroStartTime = usePlayerStore((s) => s.outroStartTime);
@@ -127,6 +127,10 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls }) 
 
   const onSeekForward = useCallback(() => {
     seek(30000);
+  }, [seek]);
+
+  const onSeekBackward = useCallback(() => {
+    seek(-30000);
   }, [seek]);
 
   const onPlayNextEpisode = useCallback(() => {
@@ -228,6 +232,15 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls }) 
             style={styles.compactMediaButton}
           >
             <ArrowDownToDot color="white" size={24} />
+          </MediaButton>
+
+          <MediaButton
+            onPress={onSeekBackward}
+            label="-30秒"
+            disabled={!canSeek}
+            style={styles.compactMediaButton}
+          >
+            <Rewind color={canSeek ? "white" : "#666"} size={24} />
           </MediaButton>
 
           <MediaButton
