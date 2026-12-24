@@ -147,3 +147,59 @@ describe("settingsStore audioVolumeMode default & persistence", () => {
     expect(useSettingsStore.getState().audioVolumeEffectStatus).toBeNull();
   });
 });
+
+describe("settingsStore v17 sourceHealthSortingEnabled & movieHeavenStripEnabled", () => {
+  beforeEach(() => {
+    mockStorage.clear();
+    useSettingsStore.setState({
+      apiBaseUrl: "",
+      m3uUrl: "",
+      remoteInputEnabled: false,
+      adFilterEnabled: false,
+      adFilterV3OptIn: false,
+      sourceHealthSortingEnabled: true,
+      movieHeavenStripEnabled: false,
+    });
+  });
+
+  it("defaults sourceHealthSortingEnabled to true and movieHeavenStripEnabled to false", async () => {
+    const fresh = await SettingsManager.get();
+    expect(fresh.sourceHealthSortingEnabled).toBe(true);
+    expect(fresh.movieHeavenStripEnabled).toBe(false);
+
+    mockStorage.set("mytv_settings", JSON.stringify({ apiBaseUrl: "http://example.local" }));
+    await useSettingsStore.getState().loadSettings();
+    expect(useSettingsStore.getState().sourceHealthSortingEnabled).toBe(true);
+    expect(useSettingsStore.getState().movieHeavenStripEnabled).toBe(false);
+  });
+
+  it("persists setSourceHealthSortingEnabled and setMovieHeavenStripEnabled immediately", async () => {
+    useSettingsStore.getState().setSourceHealthSortingEnabled(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    useSettingsStore.getState().setMovieHeavenStripEnabled(true);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    let persisted = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(persisted.sourceHealthSortingEnabled).toBe(false);
+    expect(persisted.movieHeavenStripEnabled).toBe(true);
+
+    // Reload verifies persistence
+    useSettingsStore.setState({ sourceHealthSortingEnabled: true, movieHeavenStripEnabled: false });
+    await useSettingsStore.getState().loadSettings();
+    expect(useSettingsStore.getState().sourceHealthSortingEnabled).toBe(false);
+    expect(useSettingsStore.getState().movieHeavenStripEnabled).toBe(true);
+
+    useSettingsStore.getState().setSourceHealthSortingEnabled(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    useSettingsStore.getState().setMovieHeavenStripEnabled(false);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    persisted = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(persisted.sourceHealthSortingEnabled).toBe(true);
+    expect(persisted.movieHeavenStripEnabled).toBe(false);
+  });
+});

@@ -8,6 +8,8 @@ export interface Channel {
   url: string;
   logo: string;
   group: string;
+  tvgId?: string;
+  origin?: "user" | "iptv-org";
 }
 
 export const parseM3U = (m3uText: string): Channel[] => {
@@ -31,6 +33,10 @@ export const parseM3U = (m3uText: string): Channel[] => {
         if (groupMatch && groupMatch[1]) {
           currentChannelInfo.group = groupMatch[1];
         }
+        const tvgIdMatch = attributesPart.match(/tvg-id="([^"]*)"/i);
+        if (tvgIdMatch && tvgIdMatch[1]) {
+          currentChannelInfo.tvgId = tvgIdMatch[1].trim();
+        }
       } else {
         currentChannelInfo.name = trimmedLine.substring(8).trim();
       }
@@ -45,6 +51,7 @@ export const parseM3U = (m3uText: string): Channel[] => {
         name: currentChannelInfo.name || 'Unknown',
         logo: currentChannelInfo.logo || '',
         group: currentChannelInfo.group || 'Default',
+        ...(currentChannelInfo.tvgId ? { tvgId: currentChannelInfo.tvgId } : {}),
       };
       
       parsedChannels.push(finalChannel);

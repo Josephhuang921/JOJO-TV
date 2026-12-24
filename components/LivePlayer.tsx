@@ -21,6 +21,8 @@ export interface LiveChannelOverlayInfo {
   group: string;
   prevName?: string;
   nextName?: string;
+  epgNow?: string;
+  epgNext?: string;
 }
 
 interface LivePlayerProps {
@@ -206,6 +208,33 @@ export default function LivePlayer({
               >
                 {overlayInfo.name}
               </Text>
+
+              {(overlayInfo.epgNow || overlayInfo.epgNext) && (
+                <View style={styles.epgOverlayBlock}>
+                  {overlayInfo.epgNow ? (
+                    <Text
+                      style={[
+                        styles.epgNowText,
+                        { fontSize: typography.body, lineHeight: typography.bodyLineHeight },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      現在：{overlayInfo.epgNow}
+                    </Text>
+                  ) : null}
+                  {overlayInfo.epgNext ? (
+                    <Text
+                      style={[
+                        styles.epgNextText,
+                        { fontSize: typography.hint, lineHeight: typography.hintLineHeight },
+                      ]}
+                      numberOfLines={1}
+                    >
+                      接著：{overlayInfo.epgNext}
+                    </Text>
+                  ) : null}
+                </View>
+              )}
 
               {(overlayInfo.prevName || overlayInfo.nextName) && (
                 <View style={styles.adjacentRow}>
@@ -434,6 +463,18 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontWeight: "800",
     marginBottom: 6,
+  },
+  epgOverlayBlock: {
+    marginBottom: 6,
+    gap: 2,
+  },
+  epgNowText: {
+    color: Colors.dark.focusBorder,
+    fontWeight: "600",
+  },
+  epgNextText: {
+    color: Colors.dark.textMuted,
+    fontWeight: "500",
   },
   adjacentRow: {
     flexDirection: "row",

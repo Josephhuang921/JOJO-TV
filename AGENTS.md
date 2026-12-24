@@ -4,7 +4,7 @@ OrionTV 1.3.14 改版，App 顯示名稱 **JOJO TV**（不要叫 Orion），套�
 後端 LunaTV 在 arm 容器 moontv-core:3002（<your-lunatv-host>）。裝置：Android TV 機上盒。
 
 ## 改版原則
-- 介面/操作參考 TVBox 經典 TV 慣例，不引入任何解析源/直播源內容。
+- 介面/操作參考 TVBox 經典 TV 慣例，不引入解析源；直播源僅 JOJO 2026-12-24 授權的 iptv-org 公開頻道額外分組。
 - TVBox 不能直接調用 LunaTV（格式不相容），JOJO 已決定不做轉接層，繼續改本 App。
 - 自動更新已關閉（只剩設定頁手動檢查），不要恢復自動檢查/彈窗。
 - 廣告過濾：播放前刪 m3u8 廣告段（規則見 ~/lunatv-adproxy/server.py），**預設關閉**，設定頁手動開啟；失敗 fallback 原 URL，不可卡死。

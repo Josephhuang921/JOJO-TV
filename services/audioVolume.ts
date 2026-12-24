@@ -1,4 +1,6 @@
-import { NativeModules } from "react-native";
+import { NativeModules, PermissionsAndroid, Platform } from "react-native";
+export { AUDIO_AGC_PARAMS } from "./agcController";
+export type { AgcMode, AgcModeParams, AgcState } from "./agcController";
 
 export type AudioVolumeMode = "off" | "standard" | "strong";
 
@@ -129,18 +131,33 @@ export function formatAudioVolumeStatus(
     };
   }
 
-  const atIndex = raw.indexOf("@");
-  const effectKey = atIndex >= 0 ? raw.slice(0, atIndex) : raw;
-  const sessionScope = atIndex >= 0 ? raw.slice(atIndex + 1) : "";
+  const pipeIndex = raw.indexOf("|");
+  const baseRaw = pipeIndex >= 0 ? raw.slice(0, pipeIndex).trim() : raw;
+  const agcFlag = pipeIndex >= 0 ? raw.slice(pipeIndex + 1).trim() : "";
+
+  const atIndex = baseRaw.indexOf("@");
+  const effectKey = atIndex >= 0 ? baseRaw.slice(0, atIndex) : baseRaw;
+  const sessionScope = atIndex >= 0 ? baseRaw.slice(atIndex + 1) : "";
   const scopeLabel =
     sessionScope === "session"
       ? "播放器 session"
       : sessionScope === "global"
       ? "全域混音，可能不作用"
       : "";
-  const detailLabel = scopeLabel ? `${scopeLabel}，${modeLabel}` : modeLabel;
+  const agcSuffix =
+    agcFlag === "agc-denied"
+      ? "；動態壓制未授權，點選標準/強以授權"
+      : agcFlag === "agc-unavailable"
+      ? "；動態壓制不可用"
+      : "";
+  const detailLabel = (scopeLabel ? `${scopeLabel}，${modeLabel}` : modeLabel) + agcSuffix;
 
   switch (effectKey) {
+    case "dynamics+agc":
+      return {
+        text: `DynamicsProcessing＋動態壓制已啟用（${detailLabel}）`,
+        isError: false,
+      };
     case "dynamics+loudness":
       return {
         text: `DynamicsProcessing+LoudnessEnhancer 已啟用（${detailLabel}）`,
@@ -229,6 +246,39 @@ export function normalizeAudioVolumeMode(value: unknown): AudioVolumeMode {
     return value;
   }
   return DEFAULT_AUDIO_VOLUME_MODE;
+}
+
+/**
+ * 確認並請求 Android `RECORD_AUDIO` 權限（供 Visualizer 量測播放響度）。
+ * 非 Android 回傳 true；任何例外回傳 false 不拋錯。
+ */
+export async function ensureAudioVolumePermission(): Promise<boolean> {
+  if (Platform.OS !== "android") {
+    return true;
+  }
+  try {
+    if (!PermissionsAndroid?.PERMISSIONS?.RECORD_AUDIO) {
+      return false;
+    }
+    const alreadyGranted = await PermissionsAndroid.check(
+      PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
+    );
+    if (alreadyGranted) {
+      return true;
+    }
+    const result = await PermissionsAndroid.request(
+      PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+      {
+        title: "需要音訊量測權限",
+        message: "僅量測播放響度以自動壓低廣告音量，不會錄音或上傳。",
+        buttonPositive: "允許",
+        buttonNegative: "取消",
+      }
+    );
+    return result === PermissionsAndroid.RESULTS.GRANTED;
+  } catch {
+    return false;
+  }
 }
 
 /**

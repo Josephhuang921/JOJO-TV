@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { View, Pressable, StyleSheet, Platform } from "react-native";
 import { ThemedText } from "@/components/ThemedText";
 import { SettingsSection } from "./SettingsSection";
@@ -6,6 +6,7 @@ import { useSettingsStore } from "@/stores/settingsStore";
 import {
   AudioVolumeMode,
   applyAudioVolumeMode,
+  ensureAudioVolumePermission,
   formatAudioVolumeStatus,
   releaseAudioVolumeIfIdle,
 } from "@/services/audioVolume";
@@ -165,8 +166,15 @@ export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
   const isMobile = useResponsiveLayout().deviceType === "mobile";
   const { handles, refFor } = useNodeHandles<AudioVolumeMode>();
 
-  // 設定頁開啟與檔位變更時主動套用一次取得實際原生 effect 狀態
+  const isMountedRef = useRef(true);
+  const lastAppliedBySelectRef = useRef<AudioVolumeMode | null>(null);
+
+  // 設定頁開啟與檔位外部變更時主動套用一次取得實際原生 effect 狀態
   useEffect(() => {
+    if (lastAppliedBySelectRef.current === audioVolumeMode) {
+      lastAppliedBySelectRef.current = null;
+      return;
+    }
     let cancelled = false;
     applyAudioVolumeMode(audioVolumeMode)
       .then((result) => {
@@ -186,18 +194,44 @@ export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
 
   // 離開設定頁時僅在無播放元件（如從直播推入設定）掛載下釋放 session 0 音效，避免殘留影響其他 App
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       releaseAudioVolumeIfIdle().catch(() => {});
     };
   }, []);
 
   const handleSelect = useCallback(
-    (mode: AudioVolumeMode) => {
-      if (mode === audioVolumeMode) return;
-      setAudioVolumeMode(mode);
-      onChanged();
+    async (mode: AudioVolumeMode) => {
+      // standard/strong 即使已選中同一檔也先確認/補請求權限並重套用
+      if (mode !== "off") {
+        await ensureAudioVolumePermission();
+        if (!isMountedRef.current) return;
+      }
+
+      const isSameMode = mode === audioVolumeMode;
+      if (isSameMode && mode === "off") {
+        return;
+      }
+
+      if (!isSameMode) {
+        lastAppliedBySelectRef.current = mode;
+        setAudioVolumeMode(mode);
+        onChanged();
+      }
+
+      try {
+        const result = await applyAudioVolumeMode(mode);
+        if (isMountedRef.current) {
+          setAudioVolumeEffectStatus(result);
+        }
+      } catch {
+        if (isMountedRef.current) {
+          setAudioVolumeEffectStatus("error");
+        }
+      }
     },
-    [audioVolumeMode, setAudioVolumeMode, onChanged]
+    [audioVolumeMode, setAudioVolumeMode, setAudioVolumeEffectStatus, onChanged]
   );
 
   const handleFocusOption = useCallback(() => {
@@ -212,7 +246,7 @@ export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
         <View style={styles.mobileHeader}>
           <ThemedText style={styles.mobileSettingName}>音量增強</ThemedText>
           <ThemedText style={styles.mobileSettingDescription}>
-            強壓縮正規化：正片維持 v14 音量，廣告響度壓至接近正片（舊裝置 fallback 壓制有限）。切換後立即儲存。
+            動態響度壓制：廣告突入自動壓低、回正片緩慢恢復（需錄音權限，僅量測播放響度不錄音不上傳；未授權或舊裝置維持靜態壓縮）。切換後立即儲存。
           </ThemedText>
         </View>
         <View style={styles.mobileSegmentedControl}>
@@ -253,7 +287,7 @@ export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
       <View style={styles.settingInfo}>
         <ThemedText style={styles.settingName}>音量增強</ThemedText>
         <ThemedText style={styles.settingDescription}>
-          強壓縮正規化：正片維持 v14 音量，廣告響度壓至接近正片（舊裝置 fallback 壓制有限）。切換後立即儲存。
+          動態響度壓制：廣告突入自動壓低、回正片緩慢恢復（需錄音權限，僅量測播放響度不錄音不上傳；未授權或舊裝置維持靜態壓縮）。切換後立即儲存。
         </ThemedText>
       </View>
 

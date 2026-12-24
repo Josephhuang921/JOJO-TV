@@ -72,9 +72,25 @@ const VideoCard = React.memo(
   ) => {
     const router = useRouter();
     const [isFocused, setIsFocused] = useState(false);
+    const [failedPosterUri, setFailedPosterUri] = useState<string | null>(null);
     const fadeAnim = useRef(new Animated.Value(0)).current;
     const longPressTriggered = useRef(false);
     const scale = useRef(new Animated.Value(1)).current;
+
+    const posterUri = useMemo(
+      () => (poster && poster.trim() ? api.getImageProxyUrl(poster) : ""),
+      [api, poster]
+    );
+    const posterSource = useMemo(
+      () => (posterUri ? { uri: posterUri } : null),
+      [posterUri]
+    );
+
+    const imageError = Boolean(posterUri && failedPosterUri === posterUri);
+
+    const handleImageError = useCallback(() => {
+      setFailedPosterUri(posterUri || null);
+    }, [posterUri]);
 
     const { isTV, fullGrid, typography } = useTvLayout();
     const cardWidth = propCardWidth ?? fullGrid.cardWidth;
@@ -127,8 +143,7 @@ const VideoCard = React.memo(
     useEffect(() => {
       const anim = Animated.timing(fadeAnim, {
         toValue: 1,
-        duration: 320,
-        delay: Math.random() * 140,
+        duration: 240,
         useNativeDriver: true,
       });
       anim.start();
@@ -220,13 +235,29 @@ const VideoCard = React.memo(
         >
           <View style={[styles.cardFrame, isFocused && styles.cardFrameFocused]}>
             <View style={[styles.card, { width: cardWidth, height: cardHeight }]}>
-              <Image
-                source={{ uri: api.getImageProxyUrl(poster) }}
-                style={styles.poster}
-                resizeMode="cover"
-                resizeMethod="resize"
-                fadeDuration={0}
-              />
+              {posterSource && !imageError ? (
+                <Image
+                  source={posterSource}
+                  style={styles.poster}
+                  resizeMode="cover"
+                  resizeMethod="resize"
+                  fadeDuration={0}
+                  onError={handleImageError}
+                />
+              ) : (
+                <View style={styles.posterPlaceholder}>
+                  <Text
+                    style={[
+                      styles.posterPlaceholderText,
+                      { fontSize: titleFontSize, lineHeight: titleLineHeight },
+                    ]}
+                    numberOfLines={3}
+                    ellipsizeMode="tail"
+                  >
+                    {title}
+                  </Text>
+                </View>
+              )}
               {isFocused && (
                 <View style={styles.overlay}>
                   {isContinueWatching && (
@@ -379,6 +410,20 @@ const styles = StyleSheet.create({
   poster: {
     width: "100%",
     height: "100%",
+  },
+  posterPlaceholder: {
+    width: "100%",
+    height: "100%",
+    backgroundColor: Colors.dark.surface,
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 10,
+    paddingVertical: 12,
+  },
+  posterPlaceholderText: {
+    color: Colors.dark.textMuted,
+    fontWeight: "600",
+    textAlign: "center",
   },
   overlay: {
     ...StyleSheet.absoluteFillObject,

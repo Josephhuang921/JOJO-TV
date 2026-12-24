@@ -41,10 +41,32 @@ export interface FilterStats {
   origDuration: number;
   keptDuration: number;
   removedDuration?: number;
+  discontinuityStripped?: number;
   hasDiscontinuity: boolean;
   safetyTripped: boolean;
   filterApplied: boolean;
   isLive: boolean;
+}
+
+/**
+ * Strip only `#EXT-X-DISCONTINUITY` tag lines, leaving all other lines untouched.
+ * Does not remove any media segments.
+ */
+export function stripDiscontinuityTags(text: string): { text: string; stripped: number } {
+  const lines = text.split(/\r?\n/);
+  let stripped = 0;
+  const kept: string[] = [];
+  for (const line of lines) {
+    if (line.trim() === "#EXT-X-DISCONTINUITY") {
+      stripped += 1;
+      continue;
+    }
+    kept.push(line);
+  }
+  return {
+    text: stripped > 0 ? kept.join("\n") : text,
+    stripped,
+  };
 }
 
 export interface FilterResult {
@@ -354,9 +376,23 @@ export function extractMasterChildUrls(text: string, finalUrl: string): string[]
 export function filterMediaPlaylist(
   text: string,
   finalUrl: string,
-  options: { removeAds?: boolean } = {}
+  options: { removeAds?: boolean; stripDiscontinuity?: boolean } = {}
 ): FilterResult {
   const removeAds = options.removeAds !== false;
+  const stripDiscontinuity = options.stripDiscontinuity === true;
+  const finalize = (res: FilterResult): FilterResult => {
+    if (!stripDiscontinuity || res.stats.isLive) {
+      return res;
+    }
+    const stripResult = stripDiscontinuityTags(res.text);
+    return {
+      text: stripResult.text,
+      stats: {
+        ...res.stats,
+        discontinuityStripped: stripResult.stripped,
+      },
+    };
+  };
   const rawLines = text.split(/\r?\n/);
   const header: string[] = [];
   const blocks: PlaylistBlock[] = [];
@@ -480,7 +516,7 @@ export function filterMediaPlaylist(
 
   // Strict safety gate: never remove segments when ads disabled, <= 1 block, or NO discontinuity.
   if (!removeAds || segBlocks.length <= 1 || !hasAnyDiscontinuity) {
-    return {
+    return finalize({
       text: buildOutput(segBlocks, false),
       stats: {
         origBlocks: segBlocks.length,
@@ -496,7 +532,7 @@ export function filterMediaPlaylist(
         filterApplied: removeAds && hasAnyDiscontinuity,
         isLive,
       },
-    };
+    });
   }
 
   // Dominant prefix calculation (Rule 2 & Rule 3)
@@ -582,7 +618,7 @@ export function filterMediaPlaylist(
 
   // Safety valve: never drop all blocks or > 15% of total duration
   if (keptBlocks.length === 0 || (origDuration > 0 && removedDuration / origDuration > 0.15)) {
-    return {
+    return finalize({
       text: buildOutput(segBlocks, false),
       stats: {
         origBlocks: segBlocks.length,
@@ -598,7 +634,7 @@ export function filterMediaPlaylist(
         filterApplied: true,
         isLive,
       },
-    };
+    });
   }
 
   const keptSegments = keptBlocks.reduce((acc, b) => acc + b.segments.length, 0);
@@ -607,7 +643,7 @@ export function filterMediaPlaylist(
     (idx) => segBlocks[idx]?.hasDiscontinuity || segBlocks[idx + 1]?.hasDiscontinuity
   );
 
-  return {
+  return finalize({
     text: buildOutput(keptBlocks, removedDiscontinuityBlocks),
     stats: {
       origBlocks: segBlocks.length,
@@ -623,7 +659,7 @@ export function filterMediaPlaylist(
       filterApplied: true,
       isLive,
     },
-  };
+  });
 }
 
 export interface PlaylistValidationResult {
@@ -724,6 +760,7 @@ export interface ProcessPlaylistOptions {
   fetchText: (url: string) => Promise<{ finalUrl: string; text: string }>;
   registerPlaylist: (body: string) => string;
   removeAds?: boolean;
+  stripDiscontinuity?: boolean;
   maxDepth?: number;
   depth?: number;
   visited?: Set<string>;
@@ -759,6 +796,7 @@ export async function processPlaylistRecursive(
     fetchText,
     registerPlaylist,
     removeAds = true,
+    stripDiscontinuity = false,
     maxDepth = 3,
     depth = 0,
     visited = new Set<string>(),
@@ -798,6 +836,7 @@ export async function processPlaylistRecursive(
           fetchText,
           registerPlaylist,
           removeAds,
+          stripDiscontinuity,
           maxDepth,
           depth: depth + 1,
           visited,
@@ -830,6 +869,8 @@ export async function processPlaylistRecursive(
                 origDuration: acc.origDuration + s.origDuration,
                 keptDuration: acc.keptDuration + s.keptDuration,
                 removedDuration: (acc.removedDuration ?? 0) + sRemovedDuration,
+                discontinuityStripped:
+                  (acc.discontinuityStripped ?? 0) + (s.discontinuityStripped ?? 0),
                 hasDiscontinuity: acc.hasDiscontinuity || s.hasDiscontinuity,
                 safetyTripped: acc.safetyTripped || s.safetyTripped,
                 filterApplied: acc.filterApplied || s.filterApplied,
@@ -845,6 +886,7 @@ export async function processPlaylistRecursive(
               origDuration: 0,
               keptDuration: 0,
               removedDuration: 0,
+              discontinuityStripped: 0,
               hasDiscontinuity: false,
               safetyTripped: false,
               filterApplied: false,
@@ -897,8 +939,8 @@ export async function processPlaylistRecursive(
     };
   }
 
-  const result = filterMediaPlaylist(text, finalUrl, { removeAds });
-  if (result.stats.removedBlocks === 0) {
+  const result = filterMediaPlaylist(text, finalUrl, { removeAds, stripDiscontinuity });
+  if (result.stats.removedBlocks === 0 && (result.stats.discontinuityStripped ?? 0) === 0) {
     return {
       url: finalUrl,
       filtered: false,

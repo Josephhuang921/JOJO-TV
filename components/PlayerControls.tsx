@@ -10,6 +10,7 @@ import useDetailStore from "@/stores/detailStore";
 import { useSources } from "@/stores/sourceStore";
 import { formatDuration } from "@/utils/formatTime";
 import { useTvLayout } from "@/components/TvSafeArea";
+import { Colors } from "@/constants/Colors";
 
 interface PlayerControlsProps {
   showControls: boolean;
@@ -40,16 +41,43 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
   const { detail } = useDetailStore();
   const resources = useSources();
   const { margins, typography } = useTvLayout();
+  // 原始值 selector，避免 Zustand v5 Object.is 比較產生新物件重繪迴圈
+  const adFilterRemovedBlocks = usePlayerStore((s) =>
+    s.adFilterStatus &&
+    s.adFilterStatus.filtered &&
+    s.adFilterStatus.episodeIndex === s.currentEpisodeIndex
+      ? s.adFilterStatus.removedBlocks
+      : 0
+  );
 
   const videoTitle = detail?.title || "";
   const currentEpisode = episodes[currentEpisodeIndex];
-  const currentEpisodeTitle = currentEpisode?.title;
+  const currentEpisodeTitle = currentEpisode?.title?.trim();
   const currentSource = resources.find((r) => r.source === detail?.source);
-  const currentSourceName = currentSource?.source_name;
+  const currentSourceName = currentSource?.source_name || detail?.source_name;
   const hasNextEpisode = currentEpisodeIndex < (episodes.length || 0) - 1;
   const canSeek = Boolean(status?.isLoaded && status.durationMillis);
-  const episodeBadge =
-    episodes.length > 1 ? `第 ${currentEpisodeIndex + 1} / ${episodes.length} 集` : undefined;
+  const episodeNumberBadge =
+    episodes.length > 1 && currentEpisodeIndex >= 0
+      ? `第 ${currentEpisodeIndex + 1}/${episodes.length} 集`
+      : undefined;
+  const showEpisodeTitleBadge = Boolean(
+    currentEpisodeTitle && currentEpisodeTitle !== videoTitle.trim()
+  );
+  const hasHeaderBadges = Boolean(
+    showEpisodeTitleBadge || episodeNumberBadge || currentSourceName || adFilterRemovedBlocks > 0
+  );
+  const rawProgress = isSeeking ? seekPosition : progressPosition;
+  const progressRatio = Number.isFinite(rawProgress)
+    ? Math.min(1, Math.max(0, rawProgress))
+    : 0;
+  const progressPercent = `${progressRatio * 100}%` as const;
+  const durationMillis = status?.isLoaded ? status.durationMillis || 0 : 0;
+  const displayedPositionMillis = status?.isLoaded
+    ? isSeeking && durationMillis > 0
+      ? progressRatio * durationMillis
+      : status.positionMillis
+    : 0;
 
   const onPlayNextEpisode = () => {
     if (hasNextEpisode) {
@@ -71,23 +99,50 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
         ]}
       >
         <Text
-          numberOfLines={2}
+          numberOfLines={1}
           ellipsizeMode="tail"
           style={[
             styles.controlTitle,
             {
-              fontSize: Math.max(18, typography.sectionTitle),
-              lineHeight: Math.max(25, typography.sectionTitleLineHeight),
+              fontSize: Math.max(20, typography.sectionTitle + 2),
+              lineHeight: Math.max(28, typography.sectionTitleLineHeight + 2),
             },
           ]}
         >
           {videoTitle}
-          {currentEpisodeTitle ? ` - ${currentEpisodeTitle}` : ""}
-          {episodeBadge && !currentEpisodeTitle?.includes(String(currentEpisodeIndex + 1))
-            ? ` · ${episodeBadge}`
-            : ""}
-          {currentSourceName ? ` (${currentSourceName})` : ""}
         </Text>
+        {hasHeaderBadges && (
+          <View style={styles.badgeRow}>
+            {showEpisodeTitleBadge && (
+              <View style={styles.infoBadge}>
+                <Text numberOfLines={1} style={styles.infoBadgeText}>
+                  {currentEpisodeTitle}
+                </Text>
+              </View>
+            )}
+            {episodeNumberBadge && (
+              <View style={styles.infoBadge}>
+                <Text numberOfLines={1} style={styles.infoBadgeText}>
+                  {episodeNumberBadge}
+                </Text>
+              </View>
+            )}
+            {currentSourceName && (
+              <View style={styles.infoBadge}>
+                <Text numberOfLines={1} style={styles.infoBadgeText}>
+                  {currentSourceName}
+                </Text>
+              </View>
+            )}
+            {adFilterRemovedBlocks > 0 && (
+              <View style={[styles.infoBadge, styles.adFilterBadge]}>
+                <Text numberOfLines={1} style={[styles.infoBadgeText, styles.adFilterBadgeText]}>
+                  {`已去廣告 ${adFilterRemovedBlocks} 段`}
+                </Text>
+              </View>
+            )}
+          </View>
+        )}
       </LinearGradient>
 
       <LinearGradient
@@ -107,7 +162,16 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
             style={[
               styles.progressBarFilled,
               {
-                width: `${(isSeeking ? seekPosition : progressPosition) * 100}%`,
+                width: progressPercent,
+              },
+            ]}
+          />
+          <View
+            pointerEvents="none"
+            style={[
+              styles.progressThumb,
+              {
+                left: progressPercent,
               },
             ]}
           />
@@ -116,7 +180,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
 
         <ThemedText style={styles.timeText}>
           {status?.isLoaded
-            ? `${formatDuration(status.positionMillis)} / ${formatDuration(status.durationMillis || 0)}`
+            ? `${formatDuration(displayedPositionMillis)} / ${formatDuration(durationMillis)}`
             : "00:00 / 00:00"}
         </ThemedText>
 
@@ -170,6 +234,12 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
             <ArrowUpFromDot color="white" size={24} />
           </MediaButton>
 
+          <View
+            style={styles.buttonGroupDivider}
+            pointerEvents="none"
+            accessible={false}
+          />
+
           <MediaButton
             onPress={() => setShowEpisodeModal(true)}
             label="選集"
@@ -207,25 +277,54 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
   },
   topControls: {
-    flexDirection: "row",
-    justifyContent: "space-between",
+    flexDirection: "column",
+    justifyContent: "flex-start",
     alignItems: "center",
+    gap: 8,
   },
   controlTitle: {
     color: "#F3F4F6",
     fontSize: 22,
     fontWeight: "bold",
-    flex: 1,
+    maxWidth: "92%",
     textAlign: "center",
-    marginHorizontal: 16,
     textShadowColor: "rgba(0, 0, 0, 0.85)",
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 4,
+  },
+  badgeRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
+  },
+  infoBadge: {
+    backgroundColor: "rgba(255, 255, 255, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.22)",
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+    maxWidth: 260,
+  },
+  infoBadgeText: {
+    color: "#F3F4F6",
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  adFilterBadge: {
+    backgroundColor: "rgba(52, 211, 153, 0.18)",
+    borderColor: "rgba(52, 211, 153, 0.48)",
+  },
+  adFilterBadgeText: {
+    color: "#6EE7B7",
   },
   timeText: {
     color: "#E5E7EB",
     fontSize: 16,
     fontWeight: "600",
+    fontVariant: ["tabular-nums"],
     marginTop: 8,
   },
   bottomControlsContainer: {
@@ -240,13 +339,22 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     marginTop: 16,
   },
+  buttonGroupDivider: {
+    width: 1,
+    height: 32,
+    backgroundColor: "rgba(255, 255, 255, 0.24)",
+    marginHorizontal: 10,
+    marginTop: 10,
+    alignSelf: "flex-start",
+  },
   compactMediaButton: {
     minWidth: 68,
     padding: 10,
   },
   progressBarContainer: {
     width: "100%",
-    height: 8,
+    height: 14,
+    justifyContent: "center",
     position: "relative",
     marginTop: 10,
   },
@@ -254,23 +362,41 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: 0,
     right: 0,
-    height: 8,
-    backgroundColor: "rgba(255, 255, 255, 0.3)",
-    borderRadius: 4,
+    top: 4,
+    height: 6,
+    backgroundColor: "rgba(255, 255, 255, 0.28)",
+    borderRadius: 3,
   },
   progressBarFilled: {
     position: "absolute",
     left: 0,
-    height: 8,
-    backgroundColor: "#fff",
-    borderRadius: 4,
+    top: 4,
+    height: 6,
+    backgroundColor: Colors.dark.focusBorder,
+    borderRadius: 3,
+  },
+  progressThumb: {
+    position: "absolute",
+    top: 0,
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    marginLeft: -7,
+    backgroundColor: Colors.dark.focusBorder,
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+    shadowColor: Colors.dark.focusBorder,
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.7,
+    shadowRadius: 4,
+    elevation: 4,
   },
   progressBarTouchable: {
     position: "absolute",
     left: 0,
     right: 0,
     height: 30,
-    top: -10,
+    top: -8,
     zIndex: 10,
   },
   controlButton: {

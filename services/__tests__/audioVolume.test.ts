@@ -1,10 +1,13 @@
-import { NativeModules } from "react-native";
+import { NativeModules, PermissionsAndroid, Platform } from "react-native";
+import { AUDIO_AGC_PARAMS } from "../agcController";
 import {
+  AUDIO_AGC_PARAMS as REEXPORTED_AUDIO_AGC_PARAMS,
   AUDIO_VOLUME_PARAMS,
   DEFAULT_AUDIO_VOLUME_MODE,
   __resetAudioVolumeSessionsForTest,
   acquireAudioVolumeSession,
   applyAudioVolumeMode,
+  ensureAudioVolumePermission,
   formatAudioVolumeStatus,
   normalizeAudioVolumeMode,
   releaseAudioVolume,
@@ -71,6 +74,90 @@ describe("audioVolume service", () => {
       limiterPostGainDb: 0,
       loudnessGainMb: 1200,
     });
+  });
+
+  it("re-exports single-source-of-truth AUDIO_AGC_PARAMS identical to agcController", () => {
+    expect(REEXPORTED_AUDIO_AGC_PARAMS).toBe(AUDIO_AGC_PARAMS);
+    expect(REEXPORTED_AUDIO_AGC_PARAMS.standard.targetRmsDb).toBe(-16);
+    expect(REEXPORTED_AUDIO_AGC_PARAMS.strong.targetRmsDb).toBe(-13);
+    expect(REEXPORTED_AUDIO_AGC_PARAMS.standard.gainMinDb).toBe(-20);
+    expect(REEXPORTED_AUDIO_AGC_PARAMS.standard.gainMaxDb).toBe(0);
+  });
+
+  it("formatAudioVolumeStatus maps v16 AGC status strings and keeps legacy compatibility", () => {
+    expect(formatAudioVolumeStatus("standard", "dynamics+agc@session")).toEqual({
+      text: "DynamicsProcessing＋動態壓制已啟用（播放器 session，標準 +16dB）",
+      isError: false,
+    });
+
+    expect(formatAudioVolumeStatus("strong", "dynamics+agc@session")).toEqual({
+      text: "DynamicsProcessing＋動態壓制已啟用（播放器 session，強 +20dB）",
+      isError: false,
+    });
+
+    expect(formatAudioVolumeStatus("standard", "dynamics@session|agc-denied")).toEqual({
+      text: "DynamicsProcessing 已啟用（播放器 session，標準 +16dB；動態壓制未授權，點選標準/強以授權）",
+      isError: false,
+    });
+
+    expect(formatAudioVolumeStatus("standard", "dynamics@session|agc-unavailable")).toEqual({
+      text: "DynamicsProcessing 已啟用（播放器 session，標準 +16dB；動態壓制不可用）",
+      isError: false,
+    });
+
+    expect(formatAudioVolumeStatus("strong", "dynamics@global|agc-unavailable")).toEqual({
+      text: "DynamicsProcessing 已啟用（全域混音，可能不作用，強 +20dB；動態壓制不可用）",
+      isError: false,
+    });
+
+    expect(formatAudioVolumeStatus("standard", "loudness@session|agc-unavailable")).toEqual({
+      text: "LoudnessEnhancer 已啟用（播放器 session，標準 +16dB；動態壓制不可用）",
+      isError: false,
+    });
+
+    expect(formatAudioVolumeStatus("strong", "loudness@global|agc-unavailable")).toEqual({
+      text: "LoudnessEnhancer 已啟用（全域混音，可能不作用，強 +20dB；動態壓制不可用）",
+      isError: false,
+    });
+
+    expect(formatAudioVolumeStatus("off", "dynamics+agc@session")).toEqual({
+      text: "已關閉（使用影片原始音量）",
+      isError: false,
+    });
+  });
+
+  it("ensureAudioVolumePermission handles non-android, already granted, prompt, denied, and errors", async () => {
+    const originalOs = Platform.OS;
+    const setOs = (os: typeof Platform.OS) => {
+      Object.defineProperty(Platform, "OS", { value: os, configurable: true });
+    };
+
+    try {
+      setOs("ios");
+      await expect(ensureAudioVolumePermission()).resolves.toBe(true);
+
+      setOs("android");
+      const checkSpy = jest.spyOn(PermissionsAndroid, "check");
+      const requestSpy = jest.spyOn(PermissionsAndroid, "request");
+
+      checkSpy.mockResolvedValueOnce(true);
+      await expect(ensureAudioVolumePermission()).resolves.toBe(true);
+      expect(requestSpy).not.toHaveBeenCalled();
+
+      checkSpy.mockResolvedValueOnce(false);
+      requestSpy.mockResolvedValueOnce(PermissionsAndroid.RESULTS.GRANTED);
+      await expect(ensureAudioVolumePermission()).resolves.toBe(true);
+      expect(requestSpy).toHaveBeenCalledTimes(1);
+
+      checkSpy.mockResolvedValueOnce(false);
+      requestSpy.mockResolvedValueOnce(PermissionsAndroid.RESULTS.DENIED);
+      await expect(ensureAudioVolumePermission()).resolves.toBe(false);
+
+      checkSpy.mockRejectedValueOnce(new Error("permission crash"));
+      await expect(ensureAudioVolumePermission()).resolves.toBe(false);
+    } finally {
+      setOs(originalOs);
+    }
   });
 
   it("formatAudioVolumeStatus maps all native effect status strings to human-readable text", () => {

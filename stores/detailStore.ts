@@ -4,6 +4,12 @@ import { getResolutionFromM3U8 } from "@/services/m3u8";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { FavoriteManager } from "@/services/storage";
 import { isAdFilterFriendlySource } from "@/utils/sourceAdFilter";
+import {
+  getCachedSourceHealthMap,
+  getHealthBucket,
+  loadSourceHealth,
+  sortBySourceHealth,
+} from "@/services/sourceHealth";
 import Logger from "@/utils/Logger";
 
 const logger = Logger.withTag('DetailStore');
@@ -83,6 +89,7 @@ const useDetailStore = create<DetailState>((set, get) => ({
     });
 
     const { videoSource } = useSettingsStore.getState();
+    loadSourceHealth().catch(() => {});
 
     const processAndSetResults = async (results: SearchResult[], merge = false) => {
       const resolutionStart = performance.now();
@@ -112,14 +119,24 @@ const useDetailStore = create<DetailState>((set, get) => ({
 
       if (signal.aborted) return;
 
+      await loadSourceHealth().catch(() => {});
+      if (signal.aborted) return;
+
       set((state) => {
         const existingSources = new Set(state.searchResults.map((r) => r.source));
         const newResults = resultsWithResolution.filter((r) => !existingSources.has(r.source));
         const combinedResults = merge
           ? [...state.searchResults, ...newResults]
           : resultsWithResolution;
-        const adFilterEnabled = Boolean(useSettingsStore.getState().adFilterEnabled);
-        const finalResults = stablePrioritizeAdFilterSources(combinedResults, adFilterEnabled);
+        const settings = useSettingsStore.getState();
+        const adFilterEnabled = Boolean(settings.adFilterEnabled);
+        const healthEnabled = settings.sourceHealthSortingEnabled !== false;
+        const finalResults = healthEnabled
+          ? sortBySourceHealth(combinedResults, getCachedSourceHealthMap(), {
+              enabled: true,
+              adFilterEnabled,
+            })
+          : stablePrioritizeAdFilterSources(combinedResults, adFilterEnabled);
 
         return {
           searchResults: finalResults,
@@ -406,8 +423,11 @@ const useDetailStore = create<DetailState>((set, get) => ({
       return null;
     }
     
-    // 广告过滤开启时优先可去广告来源；同级优先高分辨率并保持原有顺序
-    const adFilterEnabled = Boolean(useSettingsStore.getState().adFilterEnabled);
+    // 排序鍵：可去廣告層級（廣告過濾開啟時）> 健康分桶（健康排序開啟時）> 解析度 > 原序
+    const settings = useSettingsStore.getState();
+    const adFilterEnabled = Boolean(settings.adFilterEnabled);
+    const healthEnabled = settings.sourceHealthSortingEnabled !== false;
+    const healthMap = healthEnabled ? getCachedSourceHealthMap() : {};
     const resolutionPriority = (res: string) => {
       if (res.includes('1080')) return 4;
       if (res.includes('720')) return 3;
@@ -424,6 +444,14 @@ const useDetailStore = create<DetailState>((set, get) => ({
           const bFriendly = isAdFilterFriendlySource(b.item.source_name);
           if (aFriendly !== bFriendly) {
             return aFriendly ? -1 : 1;
+          }
+        }
+        if (healthEnabled) {
+          const healthDiff =
+            getHealthBucket(healthMap[b.item.source]) -
+            getHealthBucket(healthMap[a.item.source]);
+          if (healthDiff !== 0) {
+            return healthDiff;
           }
         }
         const resDiff =

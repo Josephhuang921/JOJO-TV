@@ -45,6 +45,8 @@ export interface AppSettings {
   adFilterEnabled: boolean;
   /** v3 一次性遷移旗標：使用者在 v3 手動開啟廣告過濾後才為 true，否則一律關閉。 */
   adFilterV3OptIn?: boolean;
+  sourceHealthSortingEnabled?: boolean;
+  movieHeavenStripEnabled?: boolean;
   audioVolumeMode?: AudioVolumeMode;
   videoSource: {
     enabledAll: boolean;
@@ -365,6 +367,8 @@ export class SettingsManager {
       remoteInputEnabled: true,
       adFilterEnabled: false,
       adFilterV3OptIn: false,
+      sourceHealthSortingEnabled: true,
+      movieHeavenStripEnabled: false,
       audioVolumeMode: DEFAULT_AUDIO_VOLUME_MODE,
       videoSource: {
         enabledAll: true,
@@ -383,6 +387,8 @@ export class SettingsManager {
         ...parsed,
         adFilterEnabled: effectiveAdFilterEnabled,
         adFilterV3OptIn: optedIn,
+        sourceHealthSortingEnabled: parsed.sourceHealthSortingEnabled !== false,
+        movieHeavenStripEnabled: parsed.movieHeavenStripEnabled === true,
         audioVolumeMode: normalizeAudioVolumeMode(parsed.audioVolumeMode),
       };
       // 一次性遷移：舊版 v1/v2 曾存 adFilterEnabled=true 但尚未 opt-in，回寫關閉以免重複判定

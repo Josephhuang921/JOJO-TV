@@ -1,13 +1,19 @@
 package com.oriontv.audiovolume
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
+import android.media.audiofx.Visualizer
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -18,6 +24,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 /**
  * Loudness normalization module that prefers attaching effects to the active
@@ -49,9 +56,20 @@ import java.util.concurrent.atomic.AtomicInteger
  *   LoudnessEnhancer (800 / 1200 mB). That path has NO MBC, so ad suppression is limited
  *   and ads will still be amplified equally.
  *
- * Status suffixes:
- * - `@session`: attached to player's real audio session ID (> 0)
- * - `@global`: fallback attached to global output mix (session 0)
+ * v16: Closed-loop dynamic loudness ducking (Visualizer AGC) on top of v15 static DynamicsProcessing.
+ *
+ * Static DynamicsProcessing parameters remain identical to v15 (inputGain 0, threshold -38/-40,
+ * ratio 12/16, makeup +23/+29, limiter -3.5). When SDK >= 28, DynamicsProcessing succeeds,
+ * player sessionId > 0, and RECORD_AUDIO is granted, a Visualizer samples the session waveform
+ * every 50ms on a dedicated HandlerThread and feeds `AgcController` to dynamically duck
+ * `dynamicsProcessing.setInputGainAllChannelsTo(gainDb)` within [-20, 0] dB.
+ *
+ * Status strings:
+ * - `dynamics+agc@session`: static DP + Visualizer AGC active on player session
+ * - `dynamics@session|agc-denied`: static DP active, RECORD_AUDIO not granted
+ * - `dynamics@session|agc-unavailable` / `dynamics@global|agc-unavailable`: static DP active, AGC unavailable
+ * - `loudness@session|agc-unavailable` / `loudness@global|agc-unavailable`: LE fallback, AGC unavailable
+ * - `off` / `error:...`: unchanged
  */
 class AudioVolumeModule(reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
@@ -77,9 +95,21 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   )
 
   private val lock = Any()
-  private var dynamicsProcessing: DynamicsProcessing? = null
+  @Volatile private var dynamicsProcessing: DynamicsProcessing? = null
   private var loudnessEnhancer: LoudnessEnhancer? = null
   private var activeAudioSessionId: Int? = null
+  private var activeMode: String? = null
+
+  private var agcController: AgcController? = null
+  @Volatile private var agcVisualizer: Visualizer? = null
+  @Volatile private var agcSessionId: Int = GLOBAL_AUDIO_SESSION_ID
+  private var agcThread: HandlerThread? = null
+  private var agcHandler: Handler? = null
+  @Volatile private var agcRunning: Boolean = false
+  @Volatile private var agcGeneration: Long = 0L
+  @Volatile private var lastAppliedGainDb: Double = 0.0
+  @Volatile private var lastLoggedGainDb: Double = 0.0
+  private var consecutiveWaveformErrors: Int = 0
 
   override fun getName(): String = MODULE_NAME
 
@@ -109,8 +139,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       // Resolve player audio session ID outside `lock` to avoid lock-order deadlock with UI thread.
       val targetSessionId = resolvePlayerAudioSessionId()
       val status = synchronized(lock) {
-        releaseInternal()
-        applyActiveParamsLocked(targetParams, targetSessionId)
+        applyActiveParamsLocked(normalized, targetParams, targetSessionId)
       }
       Log.i(TAG, "applyMode mode=$normalized sessionId=$targetSessionId status=$status")
       promise.resolve(status)
@@ -148,22 +177,81 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
     super.onCatalystInstanceDestroy()
   }
 
-  private fun applyActiveParamsLocked(params: ModeParams, sessionId: Int): String {
+  private fun applyActiveParamsLocked(mode: String, params: ModeParams, sessionId: Int): String {
     val safeSessionId = if (sessionId > 0) sessionId else GLOBAL_AUDIO_SESSION_ID
     val suffix = if (safeSessionId > 0) SESSION_SUFFIX_PLAYER else SESSION_SUFFIX_GLOBAL
-
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      val dpStatus = tryApplyDynamicsProcessingLocked(params, safeSessionId)
-      if (dpStatus == STATUS_DYNAMICS) {
-        activeAudioSessionId = safeSessionId
-        return "$STATUS_DYNAMICS$suffix"
+    val isSameMode = activeMode == mode
+    val hasPermission = safeSessionId > 0 && hasRecordAudioPermission()
+    val canKeepVisualizer =
+      isSameMode &&
+        agcRunning &&
+        agcVisualizer != null &&
+        safeSessionId > 0 &&
+        agcSessionId == safeSessionId &&
+        hasPermission
+    val preservedGainDb =
+      if (isSameMode && safeSessionId > 0 && hasPermission) {
+        agcController?.gainDb ?: 0.0
+      } else {
+        0.0
       }
 
+    if (!isSameMode) {
+      stopAgcLocked(resetController = true, reason = "mode_change")
+    } else if (!canKeepVisualizer) {
+      val keepControllerState = safeSessionId > 0 && hasPermission && agcController != null
+      stopAgcLocked(
+        resetController = !keepControllerState,
+        reason = if (keepControllerState) "session_change" else "reapply_no_agc"
+      )
+    }
+
+    releaseEffectsLocked()
+    activeMode = mode
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val initialInputGainDb = preservedGainDb.toFloat()
+      val dpStatus = tryApplyDynamicsProcessingLocked(params, safeSessionId, initialInputGainDb)
+      if (dpStatus == STATUS_DYNAMICS) {
+        activeAudioSessionId = safeSessionId
+        lastAppliedGainDb = initialInputGainDb.toDouble()
+
+        if (safeSessionId <= 0) {
+          stopAgcLocked(resetController = true, reason = "global_session")
+          return "$STATUS_DYNAMICS$suffix$AGC_SUFFIX_UNAVAILABLE"
+        }
+
+        if (!hasPermission) {
+          Log.i(TAG, "AGC skipped: RECORD_AUDIO permission denied")
+          stopAgcLocked(resetController = true, reason = "permission_denied")
+          return "$STATUS_DYNAMICS$suffix$AGC_SUFFIX_DENIED"
+        }
+
+        if (canKeepVisualizer) {
+          return "$STATUS_DYNAMICS_AGC$suffix"
+        }
+
+        val started = tryStartAgcLocked(
+          mode = mode,
+          sessionId = safeSessionId,
+          reuseController = isSameMode
+        )
+        if (started) {
+          return "$STATUS_DYNAMICS_AGC$suffix"
+        }
+
+        // Reset inputGain if AGC failed to start so audio is not stuck ducked.
+        resetDynamicsInputGainLocked()
+        stopAgcLocked(resetController = true, reason = "start_failed")
+        return "$STATUS_DYNAMICS$suffix$AGC_SUFFIX_UNAVAILABLE"
+      }
+
+      stopAgcLocked(resetController = true, reason = "dp_failed")
       Log.w(TAG, "DynamicsProcessing unavailable ($dpStatus) on session=$safeSessionId, falling back to LoudnessEnhancer (no MBC)")
       val leFallbackStatus = tryApplyLoudnessEnhancerLocked(params.loudnessGainMb, safeSessionId)
       if (leFallbackStatus == STATUS_LOUDNESS) {
         activeAudioSessionId = safeSessionId
-        return "$STATUS_LOUDNESS$suffix"
+        return "$STATUS_LOUDNESS$suffix$AGC_SUFFIX_UNAVAILABLE"
       }
       activeAudioSessionId = null
       val dpDetail = dpStatus.removePrefix("error:")
@@ -171,13 +259,253 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       return "error:dp=$dpDetail;le=$leDetail"
     }
 
+    stopAgcLocked(resetController = true, reason = "sdk_below_28")
     val leStatus = tryApplyLoudnessEnhancerLocked(params.loudnessGainMb, safeSessionId)
     return if (leStatus == STATUS_LOUDNESS) {
       activeAudioSessionId = safeSessionId
-      "$STATUS_LOUDNESS$suffix"
+      "$STATUS_LOUDNESS$suffix$AGC_SUFFIX_UNAVAILABLE"
     } else {
       activeAudioSessionId = null
       leStatus
+    }
+  }
+
+  private fun hasRecordAudioPermission(): Boolean {
+    return try {
+      ContextCompat.checkSelfPermission(
+        reactApplicationContext,
+        Manifest.permission.RECORD_AUDIO
+      ) == PackageManager.PERMISSION_GRANTED
+    } catch (t: Throwable) {
+      Log.w(TAG, "RECORD_AUDIO permission check failed", t)
+      false
+    }
+  }
+
+  private fun tryStartAgcLocked(
+    mode: String,
+    sessionId: Int,
+    reuseController: Boolean
+  ): Boolean {
+    var visualizer: Visualizer? = null
+    var thread: HandlerThread? = null
+    return try {
+      val range = Visualizer.getCaptureSizeRange()
+      val minSize = if (range.isNotEmpty()) range[0] else 128
+      val maxRangeSize = if (range.size > 1) range[1] else MAX_VISUALIZER_CAPTURE_SIZE
+      val captureSize = maxRangeSize.coerceAtMost(MAX_VISUALIZER_CAPTURE_SIZE).coerceAtLeast(minSize)
+
+      visualizer = Visualizer(sessionId)
+      val sizeStatus = visualizer.setCaptureSize(captureSize)
+      if (sizeStatus != Visualizer.SUCCESS) {
+        Log.w(TAG, "Visualizer setCaptureSize($captureSize) returned $sizeStatus")
+      }
+
+      // SCALING_MODE_AS_PLAYED preserves absolute level for loudness measurement;
+      // SCALING_MODE_NORMALIZED would rescale waveform to full range and destroy RMS. API 16+.
+      try {
+        val scaleStatus = visualizer.setScalingMode(Visualizer.SCALING_MODE_AS_PLAYED)
+        if (scaleStatus != Visualizer.SUCCESS) {
+          Log.w(TAG, "Visualizer setScalingMode returned $scaleStatus")
+        }
+      } catch (t: Throwable) {
+        Log.w(TAG, "Visualizer setScalingMode unavailable, skipping", t)
+      }
+
+      val enableStatus = visualizer.setEnabled(true)
+      if (enableStatus != Visualizer.SUCCESS) {
+        safeDisableAndReleaseVisualizer(visualizer)
+        Log.w(TAG, "Visualizer setEnabled(true) returned $enableStatus")
+        return false
+      }
+
+      val actualCaptureSize = try {
+        visualizer.captureSize.takeIf { it > 0 } ?: captureSize
+      } catch (_: Throwable) {
+        captureSize
+      }
+
+      val controller = if (reuseController && agcController != null && agcController?.mode == mode) {
+        agcController!!
+      } else {
+        AgcController(mode).also { agcController = it }
+      }
+
+      val nextGeneration = agcGeneration + 1L
+      agcGeneration = nextGeneration
+      agcVisualizer = visualizer
+      agcSessionId = sessionId
+      consecutiveWaveformErrors = 0
+      agcRunning = true
+
+      thread = HandlerThread(AGC_THREAD_NAME)
+      thread.start()
+      val handler = Handler(thread.looper)
+      agcThread = thread
+      agcHandler = handler
+
+      val waveformBuffer = ByteArray(actualCaptureSize)
+      val tickRunnable = object : Runnable {
+        override fun run() {
+          val shouldReschedule = runAgcTick(nextGeneration, waveformBuffer)
+          if (shouldReschedule) {
+            synchronized(lock) {
+              if (agcRunning && agcGeneration == nextGeneration) {
+                agcHandler?.postDelayed(this, AgcController.TICK_INTERVAL_MS)
+              }
+            }
+          }
+        }
+      }
+      handler.postDelayed(tickRunnable, AgcController.TICK_INTERVAL_MS)
+      Log.i(
+        TAG,
+        "AGC started mode=$mode sessionId=$sessionId captureSize=$actualCaptureSize initialGainDb=${controller.gainDb}"
+      )
+      true
+    } catch (t: Throwable) {
+      safeDisableAndReleaseVisualizer(visualizer)
+      try {
+        thread?.quitSafely()
+      } catch (_: Throwable) {
+        // Ignore quit errors
+      }
+      agcVisualizer = null
+      agcThread = null
+      agcHandler = null
+      agcSessionId = GLOBAL_AUDIO_SESSION_ID
+      agcRunning = false
+      Log.w(TAG, "AGC start failed on sessionId=$sessionId", t)
+      false
+    }
+  }
+
+  private fun runAgcTick(expectedGeneration: Long, waveformBuffer: ByteArray): Boolean {
+    synchronized(lock) {
+      if (!agcRunning || agcGeneration != expectedGeneration) {
+        return false
+      }
+      val visualizer = agcVisualizer ?: return false
+      val dp = dynamicsProcessing ?: return false
+      val controller = agcController ?: return false
+
+      return try {
+        val rc = visualizer.getWaveForm(waveformBuffer)
+        if (rc != Visualizer.SUCCESS) {
+          consecutiveWaveformErrors += 1
+          if (consecutiveWaveformErrors >= MAX_WAVEFORM_ERRORS) {
+            Log.i(TAG, "AGC stopped after $consecutiveWaveformErrors consecutive getWaveForm errors (last=$rc)")
+            resetDynamicsInputGainLocked()
+            stopAgcLocked(resetController = true, reason = "waveform_errors")
+            return false
+          }
+          return true
+        }
+
+        consecutiveWaveformErrors = 0
+        val rmsDb = AgcController.computeWaveformRmsDb(waveformBuffer)
+        val newGainDb = controller.tick(rmsDb)
+
+        if (abs(newGainDb - lastAppliedGainDb) >= GAIN_APPLY_THRESHOLD_DB) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            dp.setInputGainAllChannelsTo(newGainDb.toFloat())
+          }
+          lastAppliedGainDb = newGainDb
+          if (abs(newGainDb - lastLoggedGainDb) >= GAIN_LOG_THRESHOLD_DB) {
+            Log.d(
+              TAG,
+              String.format(
+                Locale.US,
+                "AGC gainDb=%.2f smoothedRmsDb=%.2f rawRmsDb=%.2f",
+                newGainDb,
+                controller.smoothedRmsDb ?: 0.0,
+                rmsDb
+              )
+            )
+            lastLoggedGainDb = newGainDb
+          }
+        }
+        true
+      } catch (t: Throwable) {
+        consecutiveWaveformErrors += 1
+        Log.w(TAG, "AGC tick error ($consecutiveWaveformErrors/$MAX_WAVEFORM_ERRORS)", t)
+        if (consecutiveWaveformErrors >= MAX_WAVEFORM_ERRORS) {
+          resetDynamicsInputGainLocked()
+          stopAgcLocked(resetController = true, reason = "tick_exceptions")
+          false
+        } else {
+          true
+        }
+      }
+    }
+  }
+
+  private fun resetDynamicsInputGainLocked() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      try {
+        dynamicsProcessing?.setInputGainAllChannelsTo(0.0f)
+      } catch (t: Throwable) {
+        Log.w(TAG, "Failed to reset DynamicsProcessing inputGain", t)
+      }
+    }
+    lastAppliedGainDb = 0.0
+    lastLoggedGainDb = 0.0
+  }
+
+  private fun stopAgcLocked(resetController: Boolean, reason: String) {
+    agcGeneration += 1L
+    val wasActive = agcRunning || agcVisualizer != null || agcThread != null
+    agcRunning = false
+
+    val handler = agcHandler
+    agcHandler = null
+    if (handler != null) {
+      try {
+        handler.removeCallbacksAndMessages(null)
+      } catch (_: Throwable) {
+        // Ignore handler cleanup errors
+      }
+    }
+
+    val thread = agcThread
+    agcThread = null
+    if (thread != null) {
+      try {
+        thread.quitSafely()
+      } catch (_: Throwable) {
+        // Ignore thread quit errors
+      }
+    }
+
+    val visualizer = agcVisualizer
+    agcVisualizer = null
+    safeDisableAndReleaseVisualizer(visualizer)
+    agcSessionId = GLOBAL_AUDIO_SESSION_ID
+    consecutiveWaveformErrors = 0
+
+    if (resetController) {
+      agcController?.reset()
+      agcController = null
+      lastAppliedGainDb = 0.0
+      lastLoggedGainDb = 0.0
+    }
+
+    if (wasActive) {
+      Log.i(TAG, "AGC stopped reason=$reason reset=$resetController")
+    }
+  }
+
+  private fun safeDisableAndReleaseVisualizer(visualizer: Visualizer?) {
+    if (visualizer == null) return
+    try {
+      visualizer.setEnabled(false)
+    } catch (_: Throwable) {
+      // Ignore if already disabled/released
+    }
+    try {
+      visualizer.release()
+    } catch (_: Throwable) {
+      // Ignore release failures
     }
   }
 
@@ -274,7 +602,11 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   @RequiresApi(Build.VERSION_CODES.P)
-  private fun tryApplyDynamicsProcessingLocked(params: ModeParams, sessionId: Int): String {
+  private fun tryApplyDynamicsProcessingLocked(
+    params: ModeParams,
+    sessionId: Int,
+    initialInputGainDb: Float = params.inputGainDb
+  ): String {
     var dp: DynamicsProcessing? = null
     return try {
       val mbc = DynamicsProcessing.Mbc(true, true, 1).apply {
@@ -318,7 +650,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
         0,
         true
       )
-        .setInputGainAllChannelsTo(params.inputGainDb)
+        .setInputGainAllChannelsTo(initialInputGainDb)
         .setMbcAllChannelsTo(mbc)
         .setLimiterAllChannelsTo(limiter)
         .build()
@@ -358,12 +690,18 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
     }
   }
 
-  private fun releaseInternal() {
+  private fun releaseEffectsLocked() {
     safeDisableAndRelease(dynamicsProcessing)
     dynamicsProcessing = null
     safeDisableAndRelease(loudnessEnhancer)
     loudnessEnhancer = null
     activeAudioSessionId = null
+  }
+
+  private fun releaseInternal() {
+    stopAgcLocked(resetController = true, reason = "release")
+    releaseEffectsLocked()
+    activeMode = null
   }
 
   private fun safeDisableAndRelease(effect: AudioEffect?) {
@@ -406,9 +744,18 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
     private const val MODE_STRONG = "strong"
 
     private const val STATUS_DYNAMICS = "dynamics"
+    private const val STATUS_DYNAMICS_AGC = "dynamics+agc"
     private const val STATUS_LOUDNESS = "loudness"
     private const val SESSION_SUFFIX_PLAYER = "@session"
     private const val SESSION_SUFFIX_GLOBAL = "@global"
+    private const val AGC_SUFFIX_DENIED = "|agc-denied"
+    private const val AGC_SUFFIX_UNAVAILABLE = "|agc-unavailable"
+
+    private const val AGC_THREAD_NAME = "AudioVolumeAgc"
+    private const val MAX_VISUALIZER_CAPTURE_SIZE = 1024
+    private const val MAX_WAVEFORM_ERRORS = 20
+    private const val GAIN_APPLY_THRESHOLD_DB = 0.05
+    private const val GAIN_LOG_THRESHOLD_DB = 3.0
 
     private val STANDARD_PARAMS = ModeParams(
       inputGainDb = 0.0f,

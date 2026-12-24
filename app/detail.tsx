@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { View, Text, StyleSheet, Image, ScrollView, ActivityIndicator, TouchableOpacity } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Play, ArrowLeft, Check } from "lucide-react-native";
+import { LinearGradient } from "expo-linear-gradient";
 import { useSingleNodeHandle } from "@/hooks/useNodeHandles";
 import { ThemedView } from "@/components/ThemedView";
 import { ThemedText } from "@/components/ThemedText";
@@ -31,6 +32,7 @@ function DetailScreenInner() {
   const [backHandle, backBtnRef] = useSingleNodeHandle({ enabled: isTV });
   const [primaryActionHandle, primaryActionRef] = useSingleNodeHandle({ enabled: isTV });
   const [playRecord, setPlayRecord] = useState<PlayRecord | null>(null);
+  const [failedPosterUri, setFailedPosterUri] = useState<string | null>(null);
 
   const {
     detail,
@@ -73,6 +75,9 @@ function DetailScreenInner() {
       active = false;
     };
   }, [detail?.source, detail?.id]);
+
+  const posterUri = detail?.poster?.trim() || "";
+  const isPosterFailed = Boolean(posterUri && failedPosterUri === posterUri);
 
   const lastWatchedEpisodeIndex =
     detail &&
@@ -194,8 +199,40 @@ function DetailScreenInner() {
       )
     );
 
+    const showPosterBg = Boolean(posterUri && !isPosterFailed);
+
     return (
       <TvSafeArea>
+        {/* 效能考量：blurRadius 在低階 Android TV 機上盒具合成成本，
+            僅於詳情頁渲染單張靜態海報，不套用動畫或列表項目；缺 URL 或載入失敗時不渲染。 */}
+        {showPosterBg && (
+          <View
+            style={tvStyles.posterBgLayer}
+            pointerEvents="none"
+            accessible={false}
+            importantForAccessibility="no-hide-descendants"
+          >
+            <Image
+              source={{ uri: posterUri }}
+              style={tvStyles.posterBgImage}
+              resizeMode="cover"
+              resizeMethod="resize"
+              blurRadius={24}
+              fadeDuration={0}
+              onError={() => setFailedPosterUri(posterUri)}
+            />
+            <LinearGradient
+              colors={[
+                "rgba(18, 20, 23, 0.22)",
+                "rgba(18, 20, 23, 0.68)",
+                "rgba(18, 20, 23, 0.96)",
+                Colors.dark.background,
+              ]}
+              locations={[0, 0.35, 0.72, 1]}
+              style={StyleSheet.absoluteFillObject}
+            />
+          </View>
+        )}
         <View style={tvStyles.topBar}>
           <StyledButton
             ref={backBtnRef}
@@ -222,11 +259,36 @@ function DetailScreenInner() {
         >
           {/* 上方左右分區：左海報、右資訊 */}
           <View style={[tvStyles.topRow, { gap: Math.round(tvLayout.spacing.scale * 28) }]}>
-            <Image
-              source={{ uri: detail.poster }}
-              style={[tvStyles.poster, { width: posterW, height: posterH }]}
-              resizeMode="cover"
-            />
+            {posterUri && !isPosterFailed ? (
+              <Image
+                source={{ uri: posterUri }}
+                style={[tvStyles.poster, { width: posterW, height: posterH }]}
+                resizeMode="cover"
+                onError={() => setFailedPosterUri(posterUri)}
+              />
+            ) : (
+              <View
+                style={[
+                  tvStyles.poster,
+                  tvStyles.posterPlaceholder,
+                  { width: posterW, height: posterH },
+                ]}
+              >
+                <Text
+                  style={[
+                    tvStyles.posterPlaceholderText,
+                    {
+                      fontSize: tvLayout.typography.body,
+                      lineHeight: tvLayout.typography.bodyLineHeight,
+                    },
+                  ]}
+                  numberOfLines={4}
+                  ellipsizeMode="tail"
+                >
+                  {detail.title}
+                </Text>
+              </View>
+            )}
             <View style={tvStyles.infoCol}>
               <Text
                 style={[
@@ -444,11 +506,24 @@ function DetailScreenInner() {
         >
           {/* Hero: 2:3 圓角海報 + 資訊與收藏 */}
           <View style={mobileDetailStyles.heroRow}>
-            <Image
-              source={{ uri: detail.poster }}
-              style={mobileDetailStyles.poster}
-              resizeMode="cover"
-            />
+            {posterUri && !isPosterFailed ? (
+              <Image
+                source={{ uri: posterUri }}
+                style={mobileDetailStyles.poster}
+                resizeMode="cover"
+                onError={() => setFailedPosterUri(posterUri)}
+              />
+            ) : (
+              <View style={[mobileDetailStyles.poster, tvStyles.posterPlaceholder]}>
+                <Text
+                  style={[tvStyles.posterPlaceholderText, { fontSize: 14, lineHeight: 20 }]}
+                  numberOfLines={4}
+                  ellipsizeMode="tail"
+                >
+                  {detail.title}
+                </Text>
+              </View>
+            )}
             <View style={mobileDetailStyles.heroInfo}>
               <Text style={mobileDetailStyles.title} numberOfLines={3}>
                 {detail.title}
@@ -636,7 +711,23 @@ function DetailScreenInner() {
     return (
       <ScrollView style={dynamicStyles.scrollContainer}>
         <View style={dynamicStyles.topContainer}>
-          <Image source={{ uri: detail.poster }} style={dynamicStyles.poster} />
+          {posterUri && !isPosterFailed ? (
+            <Image
+              source={{ uri: posterUri }}
+              style={dynamicStyles.poster}
+              onError={() => setFailedPosterUri(posterUri)}
+            />
+          ) : (
+            <View style={[dynamicStyles.poster, tvStyles.posterPlaceholder]}>
+              <Text
+                style={[tvStyles.posterPlaceholderText, { fontSize: 15, lineHeight: 22 }]}
+                numberOfLines={4}
+                ellipsizeMode="tail"
+              >
+                {detail.title}
+              </Text>
+            </View>
+          )}
           <View style={dynamicStyles.infoContainer}>
             <View style={dynamicStyles.titleContainer}>
               <ThemedText style={dynamicStyles.title} numberOfLines={2} ellipsizeMode="tail">
@@ -734,6 +825,14 @@ export default function DetailScreen() {
 }
 
 const tvStyles = StyleSheet.create({
+  posterBgLayer: {
+    ...StyleSheet.absoluteFillObject,
+    overflow: "hidden",
+  },
+  posterBgImage: {
+    ...StyleSheet.absoluteFillObject,
+    opacity: 0.35,
+  },
   topBar: {
     flexDirection: "row",
     alignItems: "center",
@@ -760,6 +859,18 @@ const tvStyles = StyleSheet.create({
     borderRadius: 12,
     backgroundColor: Colors.dark.surface,
     flexShrink: 0,
+  },
+  posterPlaceholder: {
+    backgroundColor: Colors.dark.surface,
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 12,
+    paddingVertical: 16,
+  },
+  posterPlaceholderText: {
+    color: Colors.dark.textMuted,
+    fontWeight: "600",
+    textAlign: "center",
   },
   infoCol: {
     flex: 1,

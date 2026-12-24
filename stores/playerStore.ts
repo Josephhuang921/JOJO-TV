@@ -13,6 +13,8 @@ import useDetailStore, { episodesSelectorBySource } from "./detailStore";
 import { useSettingsStore } from "./settingsStore";
 import { adFilterService } from "@/services/adFilterService";
 import { isM3u8Url } from "@/services/m3u8AdFilter";
+import { recordSourceFailure, recordSourceSuccess } from "@/services/sourceHealth";
+import { isMovieHeavenSource } from "@/utils/sourceAdFilter";
 import { MAX_AUTO_SOURCE_SWITCHES } from "@/utils/playbackWatchdog";
 import {
   ALL_SOURCES_FAILED_MESSAGE,
@@ -26,6 +28,10 @@ import Logger from '@/utils/Logger';
 
 const logger = Logger.withTag('PlayerStore');
 
+// Module-level dedupe & latency tracking for source health recording
+let _lastRecordedSuccessAttemptId: number | null = null;
+let _attemptStartedAt: number | null = null;
+
 interface Episode {
   url: string;
   title: string;
@@ -34,6 +40,7 @@ interface Episode {
 export interface AdFilterStatus {
   filtered: boolean;
   removedBlocks: number;
+  discontinuityStripped?: number;
   reason?: string;
   episodeIndex: number;
 }
@@ -327,6 +334,10 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         playbackAttemptId: state.playbackAttemptId + 1,
       }));
 
+      if (!needsAdFilter) {
+        _attemptStartedAt = rawUrl ? Date.now() : null;
+      }
+
       if (needsAdFilter) {
         await get()._resolveEpisodeUrl(safeEpisodeIndex, mappedEpisodes);
       }
@@ -365,7 +376,12 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       return;
     }
 
-    const adFilterEnabled = useSettingsStore.getState().adFilterEnabled;
+    const { adFilterEnabled, movieHeavenStripEnabled } = useSettingsStore.getState();
+    const currentDetail = useDetailStore.getState().detail;
+    const stripDiscontinuity = Boolean(
+      adFilterEnabled && movieHeavenStripEnabled && isMovieHeavenSource(currentDetail?.source_name)
+    );
+    _attemptStartedAt = Date.now();
     if (!adFilterEnabled || !isM3u8Url(rawUrl)) {
       set({
         _adFilterRequestId: requestId,
@@ -386,6 +402,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
     try {
       const result = await adFilterService.resolvePlayableUrl(rawUrl, {
         enabled: adFilterEnabled,
+        stripDiscontinuity,
       });
       if (get()._adFilterRequestId !== requestId) {
         return;
@@ -396,6 +413,9 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         adFilterStatus: {
           filtered: result.filtered,
           removedBlocks: result.stats?.removedBlocks ?? 0,
+          ...(result.stats?.discontinuityStripped
+            ? { discontinuityStripped: result.stats.discontinuityStripped }
+            : {}),
           reason: result.reason,
           episodeIndex: index,
         },
@@ -656,6 +676,15 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
 
     const progressPosition = newStatus.durationMillis ? newStatus.positionMillis / newStatus.durationMillis : 0;
     const shouldClearLoading = Boolean(get().isLoading && newStatus.isPlaying);
+    if (newStatus.isPlaying && detail) {
+      const attemptId = get().playbackAttemptId;
+      if (_lastRecordedSuccessAttemptId !== attemptId) {
+        _lastRecordedSuccessAttemptId = attemptId;
+        const latencyMs =
+          _attemptStartedAt !== null ? Math.max(0, Date.now() - _attemptStartedAt) : undefined;
+        recordSourceSuccess(detail.source, detail.source_name, latencyMs);
+      }
+    }
     set({
       status: newStatus,
       progressPosition,
@@ -739,6 +768,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       fallbackUsedForCurrentEpisode: true,
       playbackAttemptId: state.playbackAttemptId + 1,
     }));
+    _attemptStartedAt = Date.now();
     return true;
   },
   setShowControls: (show) => set({ showControls: show }),
@@ -772,6 +802,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
     if (_seekSaveTimeout) {
       clearTimeout(_seekSaveTimeout);
     }
+    _attemptStartedAt = null;
     set((state) => ({
       episodes: [],
       resolvedEpisodeUrl: null,
@@ -835,6 +866,12 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       ) {
         get().watchdogFallbackToOriginal("error");
         return;
+      }
+
+      // Record source failure only after local ad-filter fallback early-return, before switching
+      const failingDetail = useDetailStore.getState().detail;
+      if (failingDetail) {
+        recordSourceFailure(failingDetail.source, failingDetail.source_name, errorType);
       }
 
       // Preserve playback position (>5s) for same-episode source switching

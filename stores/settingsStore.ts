@@ -56,6 +56,8 @@ interface SettingsState {
   remoteInputEnabled: boolean;
   adFilterEnabled: boolean;
   adFilterV3OptIn: boolean;
+  sourceHealthSortingEnabled: boolean;
+  movieHeavenStripEnabled: boolean;
   audioVolumeMode: AudioVolumeMode;
   audioVolumeEffectStatus: string | null;
   videoSource: {
@@ -75,6 +77,8 @@ interface SettingsState {
   setM3uUrl: (url: string) => void;
   setRemoteInputEnabled: (enabled: boolean) => void;
   setAdFilterEnabled: (enabled: boolean) => void;
+  setSourceHealthSortingEnabled: (enabled: boolean) => void;
+  setMovieHeavenStripEnabled: (enabled: boolean) => void;
   setAudioVolumeMode: (mode: AudioVolumeMode) => void;
   setAudioVolumeEffectStatus: (status: string | null) => void;
   saveSettings: () => Promise<void>;
@@ -90,6 +94,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   remoteInputEnabled: false,
   adFilterEnabled: false,
   adFilterV3OptIn: false,
+  sourceHealthSortingEnabled: true,
+  movieHeavenStripEnabled: false,
   audioVolumeMode: DEFAULT_AUDIO_VOLUME_MODE,
   audioVolumeEffectStatus: null,
   isModalVisible: false,
@@ -109,6 +115,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       remoteInputEnabled: settings.remoteInputEnabled || false,
       adFilterEnabled: settings.adFilterV3OptIn === true && settings.adFilterEnabled === true,
       adFilterV3OptIn: settings.adFilterV3OptIn === true,
+      sourceHealthSortingEnabled: settings.sourceHealthSortingEnabled !== false,
+      movieHeavenStripEnabled: settings.movieHeavenStripEnabled === true,
       audioVolumeMode: normalizeAudioVolumeMode(settings.audioVolumeMode),
       videoSource: settings.videoSource || {
         enabledAll: true,
@@ -178,6 +186,20 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       logger.info("Failed to persist adFilterEnabled:", error)
     );
   },
+  setSourceHealthSortingEnabled: (enabled) => {
+    set({ sourceHealthSortingEnabled: enabled });
+    // 來源健康排序開關點擊即持久化，不依賴設定頁「儲存設定」按鈕
+    SettingsManager.save({ sourceHealthSortingEnabled: enabled }).catch((error) =>
+      logger.info("Failed to persist sourceHealthSortingEnabled:", error)
+    );
+  },
+  setMovieHeavenStripEnabled: (enabled) => {
+    set({ movieHeavenStripEnabled: enabled });
+    // 電影天堂實驗模式開關點擊即持久化，不依賴設定頁「儲存設定」按鈕
+    SettingsManager.save({ movieHeavenStripEnabled: enabled }).catch((error) =>
+      logger.info("Failed to persist movieHeavenStripEnabled:", error)
+    );
+  },
   setAudioVolumeMode: (mode) => {
     const normalized = normalizeAudioVolumeMode(mode);
     set({ audioVolumeMode: normalized });
@@ -195,6 +217,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       remoteInputEnabled,
       adFilterEnabled,
       adFilterV3OptIn,
+      sourceHealthSortingEnabled,
+      movieHeavenStripEnabled,
       audioVolumeMode,
       videoSource,
     } = get();
@@ -225,6 +249,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       remoteInputEnabled,
       adFilterEnabled,
       adFilterV3OptIn,
+      sourceHealthSortingEnabled,
+      movieHeavenStripEnabled,
       audioVolumeMode: normalizeAudioVolumeMode(audioVolumeMode),
       videoSource,
     });

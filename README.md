@@ -2,13 +2,14 @@
 
 Personal fork of [orion-lib/OrionTV](https://github.com/orion-lib/OrionTV) 1.3.14 (MIT License, see upstream README below), modified for use with a self-hosted LunaTV/MoonTV backend on Android TV box and phone.
 
-Modifications (v2–v15) are documented in [docs/JOJO-MODIFICATIONS.md](docs/JOJO-MODIFICATIONS.md): ad-segment filtering, loudness normalization (native `AudioVolumeModule.kt`), TV 10-foot UI/focus handling, iOS-style phone UI, list virtualization, category fixes/expansion, automatic source failover, auto-update disabled. Package name stays `com.oriontv` for overwrite installs.
+Modifications (v2–v17) are documented in [docs/JOJO-MODIFICATIONS.md](docs/JOJO-MODIFICATIONS.md): ad-segment filtering, loudness normalization (native `AudioVolumeModule.kt`), TV 10-foot UI/focus handling, iOS-style phone UI, list virtualization, category fixes/expansion, automatic source failover, source health ranking, iptv-org public live channels + EPG, Certum trust anchors for ffzy SSL (xml/res), UI polish, auto-update disabled. Package name stays `com.oriontv` for overwrite installs.
 
 ## Build notes
 
 - `android/` is Expo prebuild output and gitignored, **except** the force-added native files: `android/app/src/main/java/com/oriontv/audiovolume/*.kt`, `android/app/src/main/java/com/oriontv/MainApplication.kt` (registers `AudioVolumePackage`), and `android/app/proguard-rules.pro`. After `expo prebuild`, restore these files if they were overwritten.
 - Binary assets (`assets/images/icon.png`, `assets/tv_icons/*.png`, `assets/fonts/SpaceMono-Regular.ttf`, `screenshot/*.png`) are not in this repo; take them from the upstream OrionTV 1.3.14 release.
 - No credentials are stored in this repo; configure your LunaTV server address/account in the app settings.
+
 
 ---
 

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
-import { View, Text, Pressable, StyleSheet, Platform } from "react-native";
+import { View, Text, Pressable, StyleSheet, Platform, AppState } from "react-native";
 import { useRouter } from "expo-router";
-import { Home, Tv, Heart, Search, Settings, LogOut, LucideIcon } from "lucide-react-native";
+import { Home, Tv, Heart, Search, Settings, LogOut, Play, LucideIcon } from "lucide-react-native";
 import { Colors } from "@/constants/Colors";
 import { useTvLayout } from "@/components/TvSafeArea";
 import { useNodeHandles, areHandlesEqual } from "@/hooks/useNodeHandles";
@@ -53,6 +53,72 @@ interface TvTopNavProps {
   /** Reports mounted native view handles so page content can explicitly point nextFocusUp back here. */
   onHandlesChange?: (handles: TvTopNavHandles) => void;
 }
+
+const formatCurrentTimeHHMM = (): string => {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+};
+
+interface TvClockProps {
+  fontSize: number;
+  lineHeight: number;
+}
+
+const TvClock = React.memo<TvClockProps>(({ fontSize, lineHeight }) => {
+  const [timeText, setTimeText] = useState<string>(() => formatCurrentTimeHHMM());
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let unmounted = false;
+
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const syncAndSchedule = () => {
+      if (unmounted) return;
+      const next = formatCurrentTimeHHMM();
+      setTimeText((prev) => (prev === next ? prev : next));
+
+      clearTimer();
+      const now = Date.now();
+      const msUntilNextMinute = 60000 - (now % 60000) + 50;
+      timer = setTimeout(syncAndSchedule, msUntilNextMinute);
+    };
+
+    syncAndSchedule();
+
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        syncAndSchedule();
+      } else if (nextState === "background" || nextState === "inactive") {
+        clearTimer();
+      }
+    });
+
+    return () => {
+      unmounted = true;
+      clearTimer();
+      subscription.remove();
+    };
+  }, []);
+
+  return (
+    <Text
+      numberOfLines={1}
+      accessible={false}
+      style={[styles.clockText, { fontSize, lineHeight }]}
+    >
+      {timeText}
+    </Text>
+  );
+});
+TvClock.displayName = "TvClock";
 
 interface NavButtonProps {
   item: NavItemConfig;
@@ -213,7 +279,13 @@ export const TvTopNav: React.FC<TvTopNavProps> = ({
     >
       <View style={styles.leftCluster}>
         <View style={styles.brand}>
-          <View style={styles.brandDot} />
+          <View style={styles.brandIcon}>
+            <Play
+              size={12}
+              color={Colors.dark.focusBorder}
+              fill={Colors.dark.focusBorder}
+            />
+          </View>
           <Text
             style={[
               styles.brandText,
@@ -311,6 +383,7 @@ export const TvTopNav: React.FC<TvTopNavProps> = ({
             }}
           </Pressable>
         ) : null}
+        <TvClock fontSize={typography.tag} lineHeight={typography.tagLineHeight} />
       </View>
     </View>
   );
@@ -341,11 +414,11 @@ const styles = StyleSheet.create({
     paddingRight: 2,
     flexShrink: 0,
   },
-  brandDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: Colors.dark.primary,
+  brandIcon: {
+    width: 14,
+    height: 14,
+    alignItems: "center",
+    justifyContent: "center",
     marginRight: 6,
   },
   brandText: {
@@ -430,6 +503,12 @@ const styles = StyleSheet.create({
   },
   logoutText: {
     fontWeight: "600",
+  },
+  clockText: {
+    color: Colors.dark.textMuted,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"],
+    flexShrink: 0,
   },
 });
 

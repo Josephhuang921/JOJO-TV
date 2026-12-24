@@ -18,6 +18,8 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Radio, X, Check, Maximize, Minimize, ChevronLeft, List } from "lucide-react-native";
 import LivePlayer, { LiveChannelOverlayInfo } from "@/components/LivePlayer";
 import { fetchAndParseM3u, getPlayableUrl, Channel } from "@/services/m3u";
+import { fetchIptvOrgChannels, IPTV_ORG_SOURCE_NOTICE } from "@/services/iptvOrg";
+import { EpgProgramme, fetchEpgForChannels, getNowNext } from "@/services/epg";
 import { ThemedView } from "@/components/ThemedView";
 import { StyledButton } from "@/components/StyledButton";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -34,9 +36,24 @@ import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { useNodeHandles, useSingleNodeHandle } from "@/hooks/useNodeHandles";
 
 const OVERLAY_DURATION_MS = 4000;
-const CHANNEL_ROW_ESTIMATED_HEIGHT = 60;
+const CHANNEL_ROW_ESTIMATED_HEIGHT = 68;
 const MOBILE_CONTROLS_HIDE_MS = 3000;
-const MOBILE_DRAWER_ROW_ESTIMATED_HEIGHT = 53;
+const MOBILE_DRAWER_ROW_ESTIMATED_HEIGHT = 64;
+const EPG_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+
+const buildGroupedChannels = (list: Channel[]) => {
+  const groups: Record<string, Channel[]> = {};
+  const groupNames: string[] = [];
+  for (const channel of list) {
+    const groupName = channel.group || "未分類";
+    if (!groups[groupName]) {
+      groups[groupName] = [];
+      groupNames.push(groupName);
+    }
+    groups[groupName].push(channel);
+  }
+  return { groups, groupNames };
+};
 
 const MobileRowSeparator = () => <View style={mobileLiveStyles.rowSeparator} />;
 
@@ -141,6 +158,7 @@ interface LiveChannelRowProps {
   channel: Channel;
   globalNumber: number; // 1-based
   isPlaying: boolean;
+  epgNowTitle?: string;
   hasTVPreferredFocus?: boolean;
   titleFontSize: number;
   titleLineHeight: number;
@@ -159,6 +177,7 @@ const LiveChannelRow: React.FC<LiveChannelRowProps> = ({
   channel,
   globalNumber,
   isPlaying,
+  epgNowTitle,
   hasTVPreferredFocus,
   titleFontSize,
   titleLineHeight,
@@ -221,18 +240,33 @@ const LiveChannelRow: React.FC<LiveChannelRowProps> = ({
             >
               {String(globalNumber).padStart(2, "0")}
             </Text>
-            <Text
-              numberOfLines={1}
-              ellipsizeMode="tail"
-              style={[
-                tvPanelStyles.channelName,
-                { fontSize: titleFontSize + 1, lineHeight: titleLineHeight + 2 },
-                isPlaying && tvPanelStyles.channelNamePlaying,
-                activeFocused && tvPanelStyles.channelNameFocused,
-              ]}
-            >
-              {channel.name || "未命名頻道"}
-            </Text>
+            <View style={tvPanelStyles.channelTextWrap}>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[
+                  tvPanelStyles.channelName,
+                  { fontSize: titleFontSize + 1, lineHeight: titleLineHeight + 2 },
+                  isPlaying && tvPanelStyles.channelNamePlaying,
+                  activeFocused && tvPanelStyles.channelNameFocused,
+                ]}
+              >
+                {channel.name || "未命名頻道"}
+              </Text>
+              {epgNowTitle ? (
+                <Text
+                  numberOfLines={1}
+                  ellipsizeMode="tail"
+                  style={[
+                    tvPanelStyles.channelEpg,
+                    { fontSize: Math.max(10, metaFontSize), lineHeight: Math.max(14, metaLineHeight) },
+                    activeFocused && tvPanelStyles.channelEpgFocused,
+                  ]}
+                >
+                  {epgNowTitle}
+                </Text>
+              ) : null}
+            </View>
             {isPlaying && (
               <View
                 style={[
@@ -278,7 +312,10 @@ function LiveScreenInner() {
 
   const [currentChannelIndex, setCurrentChannelIndex] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingIptv, setIsLoadingIptv] = useState(false);
+  const [iptvLoaded, setIptvLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [epgMap, setEpgMap] = useState<Map<string, EpgProgramme[]>>(() => new Map());
   const [isChannelListVisible, setIsChannelListVisible] = useState(false);
   const [overlayInfo, setOverlayInfo] = useState<LiveChannelOverlayInfo | null>(null);
 
@@ -300,6 +337,11 @@ function LiveScreenInner() {
   const channelListRef = useRef<FlatList<Channel>>(null);
   const mobileControlsTimer = useRef<NodeJS.Timeout | null>(null);
   const mobileDrawerListRef = useRef<FlatList<Channel>>(null);
+  const epgMapRef = useRef<Map<string, EpgProgramme[]>>(new Map());
+  const epgFetchedRef = useRef(false);
+  const epgInFlightRef = useRef(false);
+  const epgLastFailedAtRef = useRef(0);
+  const epgSessionGenRef = useRef(0);
 
   const isAutoFullscreen = isMobile && !isPortrait;
   const isMobileFullscreen = isMobile && (isAutoFullscreen || isManualFullscreen);
@@ -323,6 +365,7 @@ function LiveScreenInner() {
       const current = list[safeIndex];
       const prev = list.length > 1 ? list[(safeIndex - 1 + list.length) % list.length] : undefined;
       const next = list.length > 1 ? list[(safeIndex + 1) % list.length] : undefined;
+      const nowNext = getNowNext(epgMapRef.current.get(current.id), Date.now());
 
       setOverlayInfo({
         index: safeIndex + 1,
@@ -331,6 +374,8 @@ function LiveScreenInner() {
         group: current.group || "未分類",
         prevName: prev?.name,
         nextName: next?.name,
+        ...(nowNext.now?.title ? { epgNow: nowNext.now.title } : {}),
+        ...(nowNext.next?.title ? { epgNext: nowNext.next.title } : {}),
       });
 
       if (titleTimer.current) clearTimeout(titleTimer.current);
@@ -341,57 +386,145 @@ function LiveScreenInner() {
 
   useEffect(() => {
     return () => {
+      epgSessionGenRef.current += 1;
       if (titleTimer.current) clearTimeout(titleTimer.current);
     };
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    epgSessionGenRef.current += 1;
+    epgFetchedRef.current = false;
+    epgInFlightRef.current = false;
+    epgLastFailedAtRef.current = 0;
+    setIptvLoaded(false);
+
     const loadChannels = async () => {
-      if (!m3uUrl) {
+      let userChannels: Channel[] = [];
+      let userFailed = false;
+
+      if (m3uUrl) {
+        setIsLoading(true);
+        setLoadFailed(false);
+        const parsedChannels = await fetchAndParseM3u(m3uUrl);
+        if (cancelled) return;
+        userChannels = Array.isArray(parsedChannels) ? parsedChannels : [];
+        if (userChannels.length > 0) {
+          const { groups, groupNames } = buildGroupedChannels(userChannels);
+          setChannels(userChannels);
+          setGroupedChannels(groups);
+          setChannelGroups(groupNames);
+          setSelectedGroup(groupNames[0] || "");
+          setCurrentChannelIndex(0);
+          showOverlayForIndex(0, userChannels);
+          setIsLoading(false);
+        } else {
+          userFailed = true;
+          setLoadFailed(true);
+          setIsLoading(false);
+        }
+      } else {
         setChannels([]);
         setGroupedChannels({});
         setChannelGroups([]);
         setSelectedGroup("");
         setLoadFailed(false);
-        return;
       }
-      setIsLoading(true);
-      setLoadFailed(false);
-      const parsedChannels = await fetchAndParseM3u(m3uUrl);
-      const safeChannels = Array.isArray(parsedChannels) ? parsedChannels : [];
-      setChannels(safeChannels);
 
-      const groups: Record<string, Channel[]> = safeChannels.reduce((acc, channel) => {
-        const groupName = channel.group || "未分類";
-        if (!acc[groupName]) {
-          acc[groupName] = [];
+      // Async append public iptv-org groups after user groups without changing existing order or default playback
+      setIsLoadingIptv(true);
+      try {
+        const iptvChannels = await fetchIptvOrgChannels();
+        if (cancelled) return;
+        if (iptvChannels.length > 0) {
+          if (userChannels.length > 0) {
+            const merged = [...userChannels, ...iptvChannels];
+            const { groups, groupNames } = buildGroupedChannels(merged);
+            setChannels(merged);
+            setGroupedChannels(groups);
+            setChannelGroups(groupNames);
+          } else {
+            const { groups, groupNames } = buildGroupedChannels(iptvChannels);
+            setChannels(iptvChannels);
+            setGroupedChannels(groups);
+            setChannelGroups(groupNames);
+            setSelectedGroup(groupNames[0] || "");
+            setCurrentChannelIndex(0);
+            setLoadFailed(false);
+            showOverlayForIndex(0, iptvChannels);
+          }
+        } else if (userFailed) {
+          setChannels([]);
+          setGroupedChannels({});
+          setChannelGroups([]);
+          setSelectedGroup("");
         }
-        acc[groupName].push(channel);
-        return acc;
-      }, {} as Record<string, Channel[]>);
-
-      const groupNames = Object.keys(groups);
-      setGroupedChannels(groups);
-      setChannelGroups(groupNames);
-      setSelectedGroup(groupNames[0] || "");
-      setCurrentChannelIndex(0);
-
-      if (safeChannels.length > 0) {
-        showOverlayForIndex(0, safeChannels);
-      } else {
-        setLoadFailed(true);
+      } catch {
+        // Silent failure: public streams never impact user playlist
+      } finally {
+        if (!cancelled) {
+          setIsLoadingIptv(false);
+          setIptvLoaded(true);
+        }
       }
-      setIsLoading(false);
     };
     loadChannels();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [m3uUrl]);
 
   const currentChannel = channels[currentChannelIndex];
+  const hasPublicChannels = useMemo(
+    () => channels.some((c) => c.origin === "iptv-org"),
+    [channels]
+  );
+  const isInitialListLoading = isLoading || (channels.length === 0 && isLoadingIptv);
   const groupChannels = useMemo(
     () => (selectedGroup ? groupedChannels[selectedGroup] || [] : []),
     [groupedChannels, selectedGroup]
   );
+
+  // Lazy-load EPG once when channel list opens or current channel is from iptv-org
+  const shouldTriggerEpg =
+    channels.length > 0 &&
+    (isChannelListVisible || isMobileDrawerOpen || currentChannel?.origin === "iptv-org");
+
+  useEffect(() => {
+    if (!shouldTriggerEpg || epgFetchedRef.current || epgInFlightRef.current) return;
+    if (!iptvLoaded && currentChannel?.origin !== "iptv-org") return;
+    if (
+      epgLastFailedAtRef.current > 0 &&
+      Date.now() - epgLastFailedAtRef.current < EPG_RETRY_COOLDOWN_MS
+    ) {
+      return;
+    }
+    const sessionGen = epgSessionGenRef.current;
+    epgInFlightRef.current = true;
+    fetchEpgForChannels(channels)
+      .then((map) => {
+        if (epgSessionGenRef.current !== sessionGen) return;
+        if (map.size > 0) {
+          epgFetchedRef.current = true;
+          epgLastFailedAtRef.current = 0;
+          epgMapRef.current = map;
+          setEpgMap(map);
+        } else {
+          epgLastFailedAtRef.current = Date.now();
+        }
+      })
+      .catch(() => {
+        if (epgSessionGenRef.current === sessionGen) {
+          epgLastFailedAtRef.current = Date.now();
+        }
+      })
+      .finally(() => {
+        if (epgSessionGenRef.current === sessionGen) {
+          epgInFlightRef.current = false;
+        }
+      });
+  }, [shouldTriggerEpg, iptvLoaded, channels, currentChannel?.origin]);
 
   const openChannelList = useCallback(() => {
     const activeGroup = currentChannel?.group || "未分類";
@@ -553,10 +686,10 @@ function LiveScreenInner() {
   useTVEventHandler(isTV ? handleTVEvent : () => {});
 
   const renderEmptyState = () => {
-    if (!m3uUrl) {
+    if (!m3uUrl && channels.length === 0) {
       return {
         message: "尚未設定直播來源",
-        hint: "請先前往「設定」頁填入 m3uUrl 播放清單網址後再觀看直播。",
+        hint: "目前也無法取得公開頻道清單，請前往「設定」頁填入 m3uUrl 或稍後重試。",
         action: isTV ? (
           <>
             <StyledButton
@@ -621,7 +754,7 @@ function LiveScreenInner() {
         <LivePlayer
           streamUrl={selectedChannelUrl}
           overlayInfo={isChannelListVisible ? null : overlayInfo}
-          isLoadingList={isLoading}
+          isLoadingList={isInitialListLoading}
           emptyMessage={emptyState.message}
           emptyHint={emptyState.hint}
           emptyAction={emptyState.action}
@@ -642,7 +775,7 @@ function LiveScreenInner() {
                 <View style={tvPanelStyles.topNavBar}>
                   <TvTopNav
                     activeRoute="live"
-                    preferActiveFocus={!isLoading && (!m3uUrl || channels.length === 0)}
+                    preferActiveFocus={!isInitialListLoading && channels.length === 0}
                     downTargetHandle={navDownTarget}
                     rightSlotHandle={closeBtnHandle}
                     onHandlesChange={setNavHandles}
@@ -682,14 +815,14 @@ function LiveScreenInner() {
 
                 {/* Left semi-transparent vertical drawer (right side leaves video visible) */}
                 <View style={[tvPanelStyles.drawer, { width: drawerWidth }]}>
-                  {isLoading ? (
+                  {isInitialListLoading ? (
                     <View style={tvPanelStyles.center}>
                       <ActivityIndicator size="large" color={Colors.dark.primary} />
                       <Text style={[tvPanelStyles.stateText, { fontSize: tvLayout.typography.body }]}>
                         正在載入頻道清單...
                       </Text>
                     </View>
-                  ) : !m3uUrl || channels.length === 0 ? (
+                  ) : channels.length === 0 ? (
                     <View style={tvPanelStyles.center}>
                       <Text
                         style={[
@@ -756,6 +889,17 @@ function LiveScreenInner() {
                             );
                           }}
                         />
+                        {hasPublicChannels ? (
+                          <Text
+                            style={[
+                              tvPanelStyles.sourceNotice,
+                              { fontSize: Math.max(9, tvLayout.typography.hint - 2) },
+                            ]}
+                            numberOfLines={2}
+                          >
+                            {IPTV_ORG_SOURCE_NOTICE}
+                          </Text>
+                        ) : null}
                       </View>
 
                       {/* 右欄：單欄垂直條列式頻道選單 */}
@@ -789,6 +933,7 @@ function LiveScreenInner() {
                             const isPlaying = currentChannel?.id === item.id;
                             const globalIdx = channelIndexMap.get(item.id) ?? index;
                             const shouldFocus = index === preferredRowIndex;
+                            const epgNowTitle = getNowNext(epgMap.get(item.id)).now?.title;
                             const prevRowKey =
                               index > 0 ? `${groupChannels[index - 1].id}-${index - 1}` : undefined;
                             const nextRowKey =
@@ -801,6 +946,7 @@ function LiveScreenInner() {
                                 channel={item}
                                 globalNumber={globalIdx + 1}
                                 isPlaying={isPlaying}
+                                epgNowTitle={epgNowTitle}
                                 hasTVPreferredFocus={shouldFocus}
                                 titleFontSize={tvLayout.typography.cardTitle}
                                 titleLineHeight={tvLayout.typography.cardTitleLineHeight}
@@ -887,7 +1033,7 @@ function LiveScreenInner() {
             <LivePlayer
               streamUrl={selectedChannelUrl}
               channelTitle={isMobileFullscreen ? null : overlayInfo?.name || null}
-              isLoadingList={isLoading}
+              isLoadingList={isInitialListLoading}
               emptyMessage={emptyState.message}
               emptyHint={emptyState.hint}
               onPlaybackStatusUpdate={() => {}}
@@ -979,12 +1125,12 @@ function LiveScreenInner() {
               isMobileFullscreen && mobileLiveStyles.hidden,
             ]}
           >
-            {isLoading ? (
+            {isInitialListLoading ? (
               <View style={mobileLiveStyles.centerState}>
                 <ActivityIndicator size="large" color={IOSTheme.colors.accent} />
                 <Text style={mobileLiveStyles.stateSubtitle}>正在載入頻道清單...</Text>
               </View>
-            ) : !m3uUrl || channels.length === 0 ? (
+            ) : channels.length === 0 ? (
               <View style={mobileLiveStyles.emptyCard}>
                 <Radio size={36} color={IOSTheme.colors.tertiaryLabel} strokeWidth={1.6} />
                 <Text style={mobileLiveStyles.stateTitle}>{emptyState.message}</Text>
@@ -1039,6 +1185,9 @@ function LiveScreenInner() {
                 <Text style={mobileLiveStyles.sectionHeader}>
                   {selectedGroup || "全部頻道"}（{groupChannels.length} 台）
                 </Text>
+                {hasPublicChannels ? (
+                  <Text style={mobileLiveStyles.sourceNotice}>{IPTV_ORG_SOURCE_NOTICE}</Text>
+                ) : null}
 
                 {/* Grouped 頻道列表 */}
                 <View style={mobileLiveStyles.channelCard}>
@@ -1050,6 +1199,7 @@ function LiveScreenInner() {
                     renderItem={({ item, index }) => {
                       const isPlaying = currentChannel?.id === item.id;
                       const globalIdx = channelIndexMap.get(item.id) ?? index;
+                      const epgNowTitle = getNowNext(epgMap.get(item.id)).now?.title;
                       return (
                         <TouchableOpacity
                           style={[
@@ -1069,15 +1219,22 @@ function LiveScreenInner() {
                           >
                             {String(globalIdx + 1).padStart(2, "0")}
                           </Text>
-                          <Text
-                            style={[
-                              mobileLiveStyles.channelName,
-                              isPlaying && mobileLiveStyles.channelNameSelected,
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {item.name || "未命名頻道"}
-                          </Text>
+                          <View style={mobileLiveStyles.channelTextWrap}>
+                            <Text
+                              style={[
+                                mobileLiveStyles.channelName,
+                                isPlaying && mobileLiveStyles.channelNameSelected,
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {item.name || "未命名頻道"}
+                            </Text>
+                            {epgNowTitle ? (
+                              <Text style={mobileLiveStyles.channelEpg} numberOfLines={1}>
+                                {epgNowTitle}
+                              </Text>
+                            ) : null}
+                          </View>
                           {isPlaying && (
                             <Check size={20} color={IOSTheme.colors.accent} strokeWidth={2.4} />
                           )}
@@ -1188,6 +1345,7 @@ function LiveScreenInner() {
                   renderItem={({ item, index }) => {
                     const isPlaying = currentChannel?.id === item.id;
                     const globalIdx = channelIndexMap.get(item.id) ?? index;
+                    const epgNowTitle = getNowNext(epgMap.get(item.id)).now?.title;
                     return (
                       <TouchableOpacity
                         style={[
@@ -1210,15 +1368,22 @@ function LiveScreenInner() {
                         >
                           {String(globalIdx + 1).padStart(2, "0")}
                         </Text>
-                        <Text
-                          style={[
-                            mobileLiveStyles.drawerChannelName,
-                            isPlaying && mobileLiveStyles.channelNameSelected,
-                          ]}
-                          numberOfLines={1}
-                        >
-                          {item.name || "未命名頻道"}
-                        </Text>
+                        <View style={mobileLiveStyles.channelTextWrap}>
+                          <Text
+                            style={[
+                              mobileLiveStyles.drawerChannelName,
+                              isPlaying && mobileLiveStyles.channelNameSelected,
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {item.name || "未命名頻道"}
+                          </Text>
+                          {epgNowTitle ? (
+                            <Text style={mobileLiveStyles.channelEpg} numberOfLines={1}>
+                              {epgNowTitle}
+                            </Text>
+                          ) : null}
+                        </View>
                         {isPlaying && (
                           <Check size={18} color={IOSTheme.colors.accent} strokeWidth={2.4} />
                         )}
@@ -1499,8 +1664,24 @@ const tvPanelStyles = StyleSheet.create({
   channelName: {
     color: Colors.dark.text,
     fontWeight: "600",
+  },
+  channelTextWrap: {
     flex: 1,
     minWidth: 0,
+    justifyContent: "center",
+  },
+  channelEpg: {
+    color: Colors.dark.textMuted,
+    fontWeight: "400",
+    marginTop: 1,
+  },
+  channelEpgFocused: {
+    color: "rgba(255, 255, 255, 0.88)",
+  },
+  sourceNotice: {
+    color: Colors.dark.textMuted,
+    paddingHorizontal: 6,
+    paddingTop: 6,
   },
   channelNamePlaying: {
     color: Colors.dark.focusBorder,
@@ -1791,10 +1972,26 @@ const mobileLiveStyles = StyleSheet.create({
     gap: 10,
   },
   drawerChannelName: {
-    flex: 1,
     color: IOSTheme.colors.label,
     fontSize: 15,
     fontWeight: "500",
+  },
+  channelTextWrap: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: "center",
+  },
+  channelEpg: {
+    color: IOSTheme.colors.secondaryLabel,
+    fontSize: 12,
+    marginTop: 1,
+  },
+  sourceNotice: {
+    color: IOSTheme.colors.tertiaryLabel,
+    fontSize: 11,
+    paddingHorizontal: IOSTheme.spacing.horizontalPadding + 4,
+    marginTop: -4,
+    marginBottom: 6,
   },
   browserArea: {
     flex: 1,
@@ -1865,7 +2062,6 @@ const mobileLiveStyles = StyleSheet.create({
     color: IOSTheme.colors.accent,
   },
   channelName: {
-    flex: 1,
     color: IOSTheme.colors.label,
     fontSize: 16,
     fontWeight: "500",

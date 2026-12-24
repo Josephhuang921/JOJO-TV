@@ -647,7 +647,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   - `android/app/build.gradle`：`versionCode 11` → `12`。
   - 設定頁版本字樣全面更新為 `JOJO TV 改版 v12（基於 1.3.14）`（`app/settings.tsx`、`components/settings/UpdateSection.tsx` 及 `v4FocusAndStability.test.ts`、`v5RefStabilityAndRename.test.ts`），UI 無 `v11` 殘留。
   - 新增 `services/__tests__/audioVolume.test.ts`；擴充 `stores/__tests__/settingsStore.test.ts`。
-- **APK 資訊**：監督者建置後補。
+- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
 - **待真機驗證項**：
   1. 正片對話音量是否明顯加大且清晰自然（`standard` 約 +7 dB、`strong` 約 +11 dB 感知）。
   2. 片中插播廣告段是否被有效壓縮限幅、不比正片大聲。
@@ -701,7 +701,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   - `android/app/build.gradle`：`versionCode 12` → `13`。
   - 設定頁版本字樣全面更新為 `JOJO TV 改版 v13（基於 1.3.14）`（`app/settings.tsx`、`components/settings/UpdateSection.tsx` 及對應測試斷言），UI 無 `v12` 殘留。
   - 新增/擴充測試：Rule 4 三情境、master stats 彙總、timeout 常數 / 404 不重試 / 5xx 重試 / self-check 重試 / Accept header、`sourceAdFilter` 分級、`setAdFilterEnabled` 即時持久化、`adFilterStatus` 寫入與重置、`detailStore` 來源優先與關閉時原序。
-- **APK 資訊**：監督者建置後補。
+- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
 - **待真機驗證項**：
   1. 量子（`lzi`）來源開啟廣告過濾後，重開 App 確認開關仍為開啟，且播放時廣告段確實消失。
   2. 播放頁 Toast 提示顯示正確（`已去廣告 N 段` / `此來源未偵測到廣告段` / `此來源無法去廣告`＋原因），且同集不重複洗版。
@@ -872,3 +872,163 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 8. 退出播放／直播後是否正常釋放音效，不影響其他 App。
 
 - **APK 資訊（監督者補）**：agy 實作（Helium High）、監督者審 diff 並親自複跑 Jest 244/245（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors（2 個既有 import/first warnings）；Gradle assembleRelease BUILD SUCCESSFUL 6m02s。APK JOJO-TV-v15.apk 66,258,925 bytes、com.oriontv、versionCode 15、versionName 1.3.14、簽名 SHA-256 與 v14 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認大小相符）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v15.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v14-backup.patch（+untracked tar，改前）與 jojo-tv-v15.patch（+untracked tar）。
+
+
+---
+
+## v16（2026-12-23）動態響度壓制（Visualizer AGC ducking）
+
+### 背景與監督者實測證據（2026-12-23，兩部片同一廣告塊，ffmpeg loudnorm + 逐秒 RMS）
+- JOJO 真機回報 v15「廣告還是大聲」。靜態 MBC 模型（假設正片 `-30` / 廣告 `-12`）與真實電平不符，且靜態壓縮無法區分「持續大聲」與「瞬態峰值」。
+
+| 片段類型 | Integrated (LUFS) | 整體 RMS (dBFS) | 逐秒 RMS 中位 (dBFS) | 逐秒 RMS p10 (dBFS) | 峰值 (dBFS) | LRA |
+| --- | --- | --- | --- | --- | --- | --- |
+| 廣告塊（25.8s） | `-18.22` | `-20.8` | `-21.56` | `-23.28` | `-5.1` | `4.3` |
+| 正片對白窗（60s 多窗） | `-15.2 ~ -20.8` | — | `-24.4 ~ -29.4`（安靜 `-42.9`） | `-33.8 ~ -48.7` | `-1.2 ~ -5.9` | — |
+
+- 結論：廣告持續 RMS 比典型對白中位高約 `3–8 dB`、底噪（p10）高 `10–25 dB`（持續大聲、幾乎無停頓）；v16 改閉迴路動態壓制：量測實際輸出 RMS，廣告突入快速 ducking、回正片緩慢恢復。
+
+### 設計與控制器參數（單一真相來源：`services/agcController.ts` ↔ `AgcController.kt`）
+- 靜態 `DynamicsProcessing` 參數維持 v15 完全不變（`inputGain 0`、`threshold -38/-40`、`ratio 12/16`、`makeup +23/+29`、`limiter -3.5`）；AGC 透過 `dynamicsProcessing.setInputGainAllChannelsTo(gainDb)` 動態調整（`gainDb ∈ [-20, 0]`，只 ducking、永不超過 v15 靜態增益）。
+
+| 參數 | `standard` | `strong` | 說明 |
+| --- | --- | --- | --- |
+| `targetRmsDb` | `-16.0` | `-13.0` | 目標輸出 RMS（dBFS） |
+| `deadbandDb` | `1.0` | `1.0` | 死區，避免微幅震盪 |
+| `attackStepMaxDb` | `1.5` | `1.5` | 每 tick 最多降 `1.5 dB`（最快 `30 dB/s`） |
+| `releaseFastStepDb` | `0.15` | `0.15` | `smoothed < target - 4` 時快速恢復（`3 dB/s`） |
+| `releaseSlowStepDb` | `0.06` | `0.06` | `smoothed < target - 1` 時慢速恢復（`1.2 dB/s`） |
+| `silenceGateDb` | `-40.0` | `-40.0` | 靜音閘門（8-bit 量化底噪約 `-42 dB`），低於閘門凍結增益防泵浦 |
+| `gainMinDb` / `gainMaxDb` | `-20.0` / `0.0` | `-20.0` / `0.0` | 只 ducking |
+| `smoothAttackAlpha` / `smoothReleaseAlpha` | `0.6` / `0.08` | `0.6` / `0.08` | 快攻、慢放非對稱 EMA |
+| `tickIntervalMs` | `50` | `50` | 專用 `HandlerThread("AudioVolumeAgc")` 取樣間隔 |
+
+- **閉迴路增益差補償（重要實作修正）**：每 tick 更新 `gainDb` 後，同步修正 `smoothedRmsDb += (gainDb - prevGainDb)`。原因：若不補償，自身 ducking 步階會滯留在 `0.08` 慢放 EMA 中，導致 `-9 dB` 廣告過沖至 `-11.37 dB`（輸出 `-20.37 dB`，比目標低 `4.4 dB`）；補償後精確收斂於 `-6.00 dB`（輸出 `-15.00 dB`，即 target + deadband）。
+- **原生 Visualizer**：`captureSize` clamp 至 `<= 1024`（以實際 `visualizer.captureSize` 配置緩衝）、`setScalingMode(SCALING_MODE_AS_PLAYED)`（保留絕對電平；NORMALIZED 會把波形拉滿刻度、破壞 RMS 量測，監督者修正）；8-bit unsigned 波形中心 `128` 計算 RMS dBFS（`rms = 0` 視為 `-60`）；`gainDb` 變化 `>= 0.05 dB` 才呼叫 `setInputGainAllChannelsTo`；連續 `getWaveForm` 錯誤達 `20` 次時停止 AGC 並將 `inputGain` 歸零（不影響靜態 DP 與播放）。
+- **生命週期**：同模式重套用（換源/換集 `onLoad`）保留 `gainDb` 與平滑狀態（新 DP 直接套用 `initialInputGainDb`，session 未變保留 Visualizer，session 改變重掛）；切換 `standard <-> strong` 重置 `gainDb = 0`；`off` / `release` / `invalidate` / `onCatalystInstanceDestroy` 停止執行緒、釋放 Visualizer 並重置。
+
+### 權限行為與狀態字串
+- **啟動條件**：SDK ≥ 28、DP 成功、播放器真 `sessionId > 0`、`RECORD_AUDIO` 已授權（Manifest 已宣告，未修改）。
+- **JS 權限請求（`ensureAudioVolumePermission`）**：非 Android 回 `true`；Android 先 `check`，未授權則 `request`（繁中說明「僅量測播放響度以自動壓低廣告音量，不會錄音或上傳」）。設定頁點選 `standard`/`strong`（即使已選中同一檔）皆會先確認/補請求權限再重套用；`off` 不請求。
+
+| 狀態字串 | 意義 |
+| --- | --- |
+| `dynamics+agc@session` | 靜態 DP ＋ Visualizer 動態壓制皆已啟用 |
+| `dynamics@session\|agc-denied` | 靜態 DP 運作中，`RECORD_AUDIO` 未授權 |
+| `dynamics@session\|agc-unavailable` / `dynamics@global\|agc-unavailable` | 靜態 DP 運作中，AGC 不可用（全域混音或 Visualizer 啟動失敗） |
+| `loudness@session\|agc-unavailable` / `loudness@global\|agc-unavailable` | LE fallback 運作中，AGC 不可用 |
+| `off` / `error:...` | 與既有格式一致 |
+
+### 物理限制與注意事項
+1. **Visualizer 量測點為播放器 session 輸出**：部分機上盒 ROM 可能回報無效波形或受系統音量/輸出路由影響。
+2. **8-bit 波形量化**：底噪約 `-42 dB`，故 `silenceGateDb` 設為 `-40 dB`。
+3. **`SCALING_MODE_AS_PLAYED`**：保留絕對電平供 RMS 量測；部分 ROM 仍可能對 Visualizer 波形做額外縮放，真機以 logcat gain 變化驗證。
+4. **恢復時間特性（監督者修正）**：deadband `2.0 -> 1.0`、releaseFast `0.10 -> 0.15`（`3 dB/s`）、releaseSlow `0.025 -> 0.06`（`1.2 dB/s`）；模擬廣告 `-9 dB` 階躍 300ms 內 gain <= -4、1.5s 收斂輸出 `-15 dB`，回對白 `-17 dB` 後 4s 內 gain 回到 >= -1。
+5. **靜音即時凍結（監督者修正）**：即時量測 `<= -40 dB` 立即凍結增益（不等 smoothed 衰減），模擬 3s 靜音增益漂移 <= 0.5 dB。
+6. **TV Box 權限對話框**：需用遙控器方向鍵／確認鍵操作授權；未授權時自動退回 v15 靜態壓縮，不影響播放。
+
+### 待真機驗證清單（v16）
+1. 設定頁點選「標準」／「強」是否正確彈出 `RECORD_AUDIO` 權限框，遙控器可完成允許／拒絕。
+2. 播放中（正片／直播）進設定頁，確認狀態顯示 `dynamics+agc@session`（拒絕權限時顯示 `dynamics@session|agc-denied`）。
+3. 量子廣告突入時是否快速壓低且無過沖悶音；回正片對白時恢復是否自然（評估約 2-4s 恢復速度）。
+4. 對白停頓與安靜場景有無泵浦感或底噪起伏。
+5. 換集／換源／直播上下切台是否維持穩定無閃退、無 `getWaveForm` 連續錯誤停止。
+6. 退出播放／直播後 Visualizer 與 `HandlerThread` 是否正常釋放，不影響其他 App。
+7. 檢查 `logcat -s AudioVolumeModule` 確認 AGC 啟動／停止／gain 變化（>= 3dB 節流）日誌正常。
+
+- **APK 資訊（監督者補）**：agy 實作（Helium High）、監督者審 diff 並修正參數（deadband/release/靜音即時凍結/SCALING_MODE_AS_PLAYED）後親自複跑 Jest 256/257（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors（2 個既有 import/first warnings）；Gradle assembleRelease BUILD SUCCESSFUL 4m55s。APK JOJO-TV-v16.apk 66,268,986 bytes、com.oriontv、versionCode 16、versionName 1.3.14、簽名 SHA-256 與 v15 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認大小相符）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v16.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v15-backup.patch（+untracked tar，改前）與 jojo-tv-v16.patch（+untracked tar）。
+
+---
+
+## v17（2026-12-24）來源健康排序、iptv-org + EPG、Certum 根憑證與電影天堂實驗開關
+
+> 改前監督者已備份 v16（`jojo-tv-v16-backup.patch`）。本版未動 LunaTV 後端、未新增/刪除/更換既有 LunaTV 點播來源、未改分類 45/35、音量 AGC、廣告過濾 Rule 1-4 與 15% 安全閥、自動換源保留位置與返回焦點/捲動還原；亦未抄任何 WebHTV / mytv-android 的 GPL 程式碼。
+
+### 一、來源健康排序 + 直播 iptv-org & EPG
+
+#### 1. 來源健康排序（`services/sourceHealth.ts`、`stores/detailStore.ts`、`stores/playerStore.ts`、`components/settings/SourceHealthSection.tsx`）
+- **界線守住**：
+  - 僅調整同一部片來源間的自動優先序；不增刪更換 LunaTV 點播源。
+  - 手動選源（`setDetail`）永遠優先，既有 `detail: state.detail ?? finalResults[0] ?? null` 不變。
+  - 廣告過濾開啟時，`isAdFilterFriendlySource`（量子、非凡、ikun）層級永遠排在健康分之前，不會被健康分擠掉。
+  - `sourceHealthSortingEnabled` 預設 `true`，但冷啟動有效樣本 `< 3` 時分數為 `null`（中性 50），維持現行順序；設定頁可隨時關閉或重置統計。
+- **設計參數**：
+  - AsyncStorage key：`sourceHealth:v1`（上限 100 個來源，依 `updatedAt` 淘汰）。
+  - 半衰期衰減：`14` 天（`old * 0.5^(ageDays/14)`），延遲總和與樣本數同步衰減。
+  - 分數公式：`有效樣本 < 3` 回 `null`；否則 `70 * successRate + 30 * latencyFactor`（延遲 `<= 3000ms` 為 `1`、`>= 20000ms` 為 `0`，區間內 log 線性；無樣本為 `0.5`）。
+  - 排序分桶：`Math.round((score ?? 50) / 5)` 高到低，`detailStore` 搜尋列表不加解析度鍵；`getNextAvailableSource` 依「可去廣告層級 > 健康分桶 > 解析度 > 原序」排序。
+  - 記錄時機：`playerStore.handlePlaybackStatusUpdate` 首次 `isPlaying`（以 `playbackAttemptId` 去重）記成功與啟動延遲；`handleVideoError` 在本機廣告過濾清單 fallback early-return 之後、換源之前記失敗（`ssl` / `network` / `other`）；watchdog 不重複記錄。所有寫入皆 fire-and-forget，失敗靜默不阻塞播放。
+
+#### 2. 直播 iptv-org 額外分組 + EPG 節目表（`services/m3u.ts`、`services/iptvOrg.ts`、`services/epg.ts`、`components/LivePlayer.tsx`、`app/live.tsx`）
+- **授權與界線守住**：
+  - iptv-org 資料為 **Unlicense（公共領域）**，於直播頁分組欄/列表標註「公開頻道：iptv-org（Unlicense）」。
+  - `app/live.tsx` 先照現行邏輯載入使用者 `m3uUrl` 清單（預設播第一台、順序不變）；iptv-org 非同步附加在現有分組之後（`公開頻道·台灣`、`公開頻道·中文`，後者以 URL 去重並上限 300 台，各 10 秒逾時、失敗回空不影響現有直播）。若使用者未設 `m3uUrl` 或清單為空/失敗，才以 iptv-org 作為清單並播放第一台。
+  - 單一公開串流壞掉僅影響該頻道；EPG 抓取/解析失敗完全靜默，顯示無節目表不報錯。
+  - TV 頻道列與手機抽屜未新增任何 focusable 元素，TV `nextFocus*` 結構保持不變。
+- **EPG 來源取捨與對應率**：
+  - 來源：`https://epg.pw/xmltv/epg_TW.xml`（公開 XMLTV、繁體中文、實測約 329 頻道 / 5 萬節目 / 19MB）。
+  - 取捨原因：iptv-org 官方預建 guide 已停發，kanya guide 對台灣台對應率為 0，故採用 epg.pw。
+  - 台灣台對應採「`tvg-id` 去 `@feed` 後綴查 27 條人工 alias 表，再以正規化頻道名（去解析度後綴、小寫、去空白）比對 `display-name`」；採線性 `indexOf` 掃描避免大檔 regex 回溯卡頓。
+  - 時間窗 `now - 6h` 至 `now + 24h`、每頻道上限 60 筆；20 秒逾時；記憶體 + AsyncStorage 快取（`epgCache:v1`，TTL 6 小時，僅存對應到的節目 JSON）。
+  - 懶載入：開啟頻道列表或目前播放頻道屬 iptv-org 時才觸發抓取（單次）。TV 切台 overlay 新增可選「現在：… / 接著：…」，頻道列在頻道名下方顯示單行省略的目前節目名（無資料不顯示不跳動；已同步調整 `CHANNEL_ROW_ESTIMATED_HEIGHT = 68` 與 `MOBILE_DRAWER_ROW_ESTIMATED_HEIGHT = 64`）。
+
+### 二、ffzy SSL（Certum 根憑證內嵌）
+- **背景與查證**：`vip.ffzy-online2.com` 憑證鏈為 `DV TLS G2 R39 -> Certum Trusted Root CA (cross-signed by Trusted Network CA) -> Certum Trusted Network CA`。本機 `/etc/ssl/certs/` 兩張憑證指紋已核對一致：
+  - `Certum_Trusted_Network_CA.pem`（SHA-256 `5C:58:46:8D:55:F5:8E:49:7E:74:39:82:D2:B5:00:10:B6:D1:65:37:4A:CF:83:A7:D4:A3:2D:B7:68:C4:40:8E`）
+  - `Certum_Trusted_Root_CA.pem`（SHA-256 `FE:76:96:57:38:55:77:3E:37:A9:5E:7A:D4:D9:CC:96:C3:01:57:C1:5D:31:76:5B:A9:B1:57:04:E1:AE:78:FD`）
+- **做法**：不使用 trust-all 或 hostname bypass；將上述兩張憑證複製至 `android/app/src/main/res/raw/` 與 `xml/res/raw/`（同步 `copy-config`），新增 `network_security_config.xml`（`base-config cleartextTrafficPermitted="true"` 維持 HTTP 與本機 `127.0.0.1:12346` 廣告代理，trust-anchors 包含 `system` + 兩張 `@raw/certum_*`），並於兩份 `AndroidManifest.xml` `<application>` 加上 `android:networkSecurityConfig="@xml/network_security_config"`（保留 `usesCleartextTraffic="true"`，`app.json` 已指向不更動）。
+
+### 三、電影天堂實驗開關（預設關）
+- **背景**：LunaTV 本機 API 需登入（401），未取得電影天堂 m3u8 樣本、無穩定特徵可加 Rule 5，故提供獨立實驗開關讓 JOJO 真機驗證移除 `#EXT-X-DISCONTINUITY` 標記於 ExoPlayer 的實際效果。
+- **界線守住**：
+  - 預設關閉（`movieHeavenStripEnabled?: boolean`，預設 `false`）。
+  - 僅在 `adFilterEnabled && movieHeavenStripEnabled && isMovieHeavenSource(detail.source_name)`（电影天堂/電影天堂）同時成立時啟用，不影響其他來源與既有 Rule 1-4 / 15% 安全閥；直播清單仍受 live guard 保護不處理。
+  - 實作：`services/m3u8AdFilter.ts` 新增純函式 `stripDiscontinuityTags` 與 `FilterStats.discontinuityStripped`（master 遞迴彙總）；`services/adFilterService.ts` 傳遞選項並在 `stripped > 0` 時視為 `filtered` 供本機清單使用；`components/settings/AdFilterSection.tsx` 新增第二個開關列「電影天堂實驗模式（預設關）」；`app/play.tsx` Toast 在 `discontinuityStripped > 0` 時優先顯示「實驗模式：已移除 N 個分段標記」。
+
+### 四、UI 改版（TV 視覺細節強化）
+
+- **`app/detail.tsx`（TV 海報模糊背景＋漸層融合）**：
+  - 於 `<TvSafeArea>` 最底層加入絕對定位 `View`（`pointerEvents="none"`、`accessible={false}`、`importantForAccessibility="no-hide-descendants"`），內含既有 `detail.poster` 之 `<Image>`（`blurRadius={24}`、`resizeMode="cover"`、`opacity: 0.35`、`fadeDuration={0}`）並疊加 `expo-linear-gradient` `<LinearGradient>` 從上層淡遮罩（`rgba(18, 20, 23, 0.22)`）漸變融合至 `#121417`（`Colors.dark.background`），確保文字與按鈕可讀。
+  - 無 `detail.poster` 或 `onError` 載入失敗時以 `posterBgFailed` state 停止渲染背景層，維持原 `#121417` 底色；未新增網路請求邏輯，亦未更動 `backBtnRef`、`primaryActionRef`、`nextFocus*` 與按鈕行為。
+  - **效能考量**：`blurRadius` 於低階 Android TV 機上盒具合成成本，僅在詳情頁渲染單張靜態海報背景，不套用動畫或列表元件。
+- **`components/PlayerControls.tsx`（雙層標題、進度條與按鈕分群）**：
+  - 標題改為兩層：第一層大字片名（`numberOfLines={1}`、`ellipsizeMode="tail"`）；第二層膠囊 badge 列（集名、第 `N/M` 集、來源名、以及淡綠 `已去廣告 N 段` badge）。去廣告段數以 `usePlayerStore` 原始值 selector 讀取（比對 `episodeIndex` 避免殘留上一集數據，並避免 Zustand v5 新物件重繪迴圈），無資料時不顯示該 badge；來源名優先取 `resources` 找不到再 fallback `detail.source_name`。
+  - 進度條主色選用品牌綠 `#34D399`（`Colors.dark.focusBorder`），與全 App 焦點外框與選中態視覺一致，並加上 14×14 圓點 thumb（白邊＋淡綠陰影，`pointerEvents="none"`）；拖曳與遙控 seek 行為與 `focusable={false}` 未改。
+  - 底部按鈕順序與行為完全不變，於「片尾」與「選集」之間加入非聚焦垂直分隔線（播放控制群 vs 功能群）。未修改 `app/play.tsx` 傳參介面。
+- **`components/VideoCard.tv.tsx`（移除隨機淡入延遲與缺圖佔位）**：
+  - 移除 `Math.random() * 140` 隨機淡入延遲，改為固定 `duration: 240`、無延遲。
+  - 新增 `imageError` state（隨 `posterUri` 變更重置）與 `useMemo`/`useCallback` 穩定化 `posterUri`、`posterSource`、`handleImageError`；缺圖或載入失敗時渲染深色底（`Colors.dark.surface`）＋片名文字佔位（最多 3 行省略）；成功載入維持原樣，保留 `React.memo`、穩定 props 與無 inline ref。
+- **`components/TvTopNav.tsx`（獨立時鐘與品牌播放圖示）**：
+  - 右側新增獨立 `TvClock` 元件（`React.memo`、`useEffect` 每 30 秒檢查、`prev === next` 僅在分鐘變化時更新 state、`tabular-nums` 等寬數字、不可聚焦 `Text`），不觸發整列 `TvTopNav` 重繪。
+  - 原 `brandDot` 圓點換為綠色（`#34D399`）lucide `Play` 實心圖示（`size={12}`，容器 `14×14`），不擠壓導覽列；保留完整 5 路由、函式 `style` 與明確 `nextFocus*` 焦點鏈。
+- **待真機驗證（UI 改版）**：
+  1. 低階 Android TV 機上盒進入詳情頁時，`blurRadius={24}` 海報背景的進入流暢度與文字對比可讀性，以及缺圖/斷網時是否正確退回 `#121417` 純色背景。
+  2. 播放控制列兩層標題與膠囊 badge（含去廣告淡綠 badge）在長片名與多 badge 下的換行/省略，以及 `#34D399` 進度條與 14×14 thumb 在 `960×540` / `1920×1080` 的視覺對齊與按鈕分群間距。
+  3. 列表滑動與捲動還原時 `VideoCard.tv` 無隨機延遲的視覺一致性，以及缺圖/壞圖深色片名佔位呈現。
+  4. `TvTopNav` 右側 `HH:MM` 時鐘在 `960×540` 小螢幕與登出鈕/`rightLabel` 並存時是否不擠版、跨分鐘自動更新且不干擾遙控焦點。
+
+### Neon 審查修復
+1. **`app/live.tsx` EPG 競態修復**：以 `epgSessionGenRef` 取代 effect cleanup 取消，EPG 請求啟動後不因 `shouldTriggerEpg` / `currentChannel.origin` 變動而中止（僅 unmount 或 `m3uUrl` 變更時遞增 generation 失效）；加入 `epgInFlightRef` 防重入；僅成功拿到非空 map 後標記 `epgFetchedRef = true`；失敗/空結果清除 in-flight 並設 5 分鐘 cooldown（`EPG_RETRY_COOLDOWN_MS`），避免連續失敗反覆抓 19MB。
+2. **`services/epg.ts` 快取 `coveredNames` 子集檢查**：快取 payload 記錄 `coveredNames`（已解析的正規化候選名稱集合）；命中快取時若本次 `channels` 含未覆蓋的候選名稱，或為缺少 `coveredNames` 的舊格式快取，視為未命中重抓（保留 `inFlightFetch` 合併保護）。
+3. **`services/sourceHealth.ts` 競態與時間回跳保護**：(a) `recordSourceSuccess` / `recordSourceFailure` 在 `cachedMap === null` 時 `await loadSourceHealth()` 後改讀最新 `cachedMap`，避免併發紀錄互相覆蓋；(b) 新增 `cacheEpoch`，`resetSourceHealth` 遞增、`loadSourceHealth` 寫回 `cachedMap` 前驗證 epoch 未變（`finally` 亦比對 `loadPromise === promise`）；(c) `updatedAt`、`lastSuccessAt`、`lastFailureAt` 採 `Math.max(..., now)` 防止系統時間回跳導致時間戳倒退。
+4. **`stores/detailStore.ts` 冷啟動首輪排序**：`processAndSetResults` 在 `set` 前 `await loadSourceHealth().catch(() => {})`（已載入時立即 resolve，並補 `signal.aborted` 檢查），確保冷啟動首輪搜尋結果即讀到持久化健康資料。
+5. **`services/epg.ts` 自閉合標籤處理**：`<channel>`、`<programme>`、`<display-name>`、`<title>` 掃描加入邊界 `/` 判斷與 `isSelfClosingTag`，遇到 `/>` 結尾立即跳過不吞噬後續標籤。
+6. **`services/epg.ts` 屬性 RegExp 快取與分批非同步解析**：`getXmlAttr` 預編譯靜態 RegExp（`id` / `channel` / `start` / `stop` 等快取）；新增 `parseXmltvProgrammesAsync`（每 2000 筆 `<programme>` `await setTimeout(0)` 讓出主執行緒）供 `fetchEpgForChannels` 使用，並保留同步版 `parseXmltvProgrammes` 供測試與相容（共用核心掃描邏輯確保結果一致）。
+7. **`services/epg.ts` 時間窗與正規化單一鍵去重**：`EPG_WINDOW_PAST_MS` 由 6 小時改為 `0`（改保留 `stop > now`，涵蓋進行中長片、排除已結束節目），`EPG_WINDOW_FUTURE_MS` 由 24 小時縮為 12 小時；解析與快取 `programmesByName` 以正規化名稱單一鍵去重，避免 alias 名與頻道名重複儲存。
+8. **`services/epg.ts` `getNowNext` 零配置線性掃描**：移除 `slice().sort()`，改為線性掃描取得 `now`（`start <= now < stop` 中最早開始）與 `next`（`start > now` 中最小 `start`；若重疊則略過早於 `nowProg.stop` 者），零陣列配置並支援未排序輸入。
+9. **UI 採納修復（`PlayerControls.tsx`、`detail.tsx`、`VideoCard.tv.tsx`、`TvTopNav.tsx`）**：`PlayerControls` 的 `progressRatio` 加 `Number.isFinite` 防 NaN/undefined、seeking 時時間文字同步顯示 `progressRatio * durationMillis`、`timeText` 加 `tabular-nums`、集數 badge 加 `currentEpisodeIndex >= 0` 防呆；`detail.tsx` 與 `VideoCard.tv.tsx` 改記錄 `failedPosterUri` 比對目前 URI 取代 boolean+`useEffect` 重置消除競態閃爍，`detail.tsx` 前景海報空/失敗 URI 改顯示片名佔位、背景海報加 `resizeMethod="resize"`（維持 `blurRadius={24}`）；`TvTopNav` `TvClock` 改對齊下一分鐘整點（+50ms）的 `setTimeout` 遞迴排程並於 `AppState` 回到 `active` 時立即同步（不採用：store selector 改寫、淡入時長調整、`blurRadius` 降值）。
+
+### 版本與文件
+- `android/app/build.gradle`：`versionCode 16 → 17`（維持 `versionName "1.3.14"`、`com.oriontv`、debug keystore 簽名）。
+- 設定頁版本字樣更新為 `JOJO TV 改版 v17（基於 1.3.14）`（`app/settings.tsx`、`components/settings/UpdateSection.tsx` 及測試斷言）。
+- `AGENTS.md` 更新直播源授權原則註記。
+
+### 待真機驗證清單（v17）
+1. **來源健康排序**：累積 3 次以上成功/失敗後，確認同片來源順序依健康分調整、冷啟動維持原序、廣告過濾開啟時量子等友好源不被擠掉、手動選源不被覆寫、設定頁列表最多顯示 10 筆與「重置統計」按鈕遙控可達且生效。
+2. **iptv-org 額外分組**：有設 `m3uUrl` 時既有分組/預設第一台不變，`公開頻道·台灣` 與 `公開頻道·中文` 附在後方；未設 `m3uUrl` 時可直接播公開頻道而不被空狀態擋住；底部來源註明顯示正確。
+3. **EPG 顯示**：開啟直播列表或切換至 iptv-org 頻道後，確認台視/中視/華視/民視/TVBS/東森/三立等主要台灣台是否顯示目前節目名，切台 overlay 是否顯示「現在 / 接著」；無 EPG 頻道與網路異常時不報錯不跳版。
+4. **ffzy SSL**：於 Android TV 真機播放 `vip.ffzy-online2.com` 等 Certum 鏈來源，確認不再出現 `CertPathValidatorException` / `SSLHandshakeException`；同時確認既有 HTTP 來源與 `127.0.0.1:12346` 廣告代理不受影響。
+5. **電影天堂實驗開關**：確認預設關閉；開啟廣告過濾與實驗開關後播放電影天堂來源，觀察是否顯示「實驗模式：已移除 N 個分段標記」以及 ExoPlayer 實際是否跳過廣告或產生卡頓/跳段。
+6. **TV 焦點鏈與手機版面**：設定頁 `adfilter -> 電影天堂實驗 -> sourceHealth -> audioVolume` 上下方向鍵順暢、無跳格或死按鈕；手機版面顯示正常。
+
+- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
