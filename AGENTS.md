@@ -16,6 +16,7 @@ Pressable 靜態 style 按鈕全死、inline ref 無限迴圈、焦點鏈斷裂�
 ## 建置與交付
 - arm 本機建置（aarch64，qemu 模擬 NDK，約 25 分鐘）：android/ 下 `./gradlew assembleRelease -PreactNativeArchitectures=armeabi-v7a,arm64-v8a`，PATH 需含 ~/.local node、ANDROID_HOME=~/Android/sdk、JAVA_HOME=java-17、EXPO_TV=1。
 - 簽名：debug keystore（android/app/debug.keystore），**必須同簽名**才能覆蓋安裝不丟設定；versionCode 每版 bump。
+- prebuild --clean 後靠 `yarn copy-config`（`scripts/copy-config.sh`）還原自訂原生檔；`versionCode` 在 `app.json` 遞增。
 - APK 檔名：`JOJO-TV-v<N>.apk`。
 - 交付：上傳 Google Drive「TV APK」資料夾（`rclone copy <apk> "gdrive:TV APK/"` 並驗證大小），同時放 ~/oriontv-adfilter/download/ 供 Tailscale 下載（service oriontv-download:8096）。
 - 驗收：Jest 全過、ESLint 改動檔 0 errors、typecheck 0 新增；真機未驗證項明說。

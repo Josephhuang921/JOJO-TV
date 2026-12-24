@@ -6,7 +6,7 @@ Modifications (v2–v17) are documented in [docs/JOJO-MODIFICATIONS.md](docs/JOJ
 
 ## Build notes
 
-- `android/` is Expo prebuild output and gitignored, **except** the force-added native files: `android/app/src/main/java/com/oriontv/audiovolume/*.kt`, `android/app/src/main/java/com/oriontv/MainApplication.kt` (registers `AudioVolumePackage`), and `android/app/proguard-rules.pro`. After `expo prebuild`, restore these files if they were overwritten.
+- `android/` is Expo prebuild output and gitignored. The source of truth for custom native files is the `xml/` overlay (`AndroidManifest.xml`, `res/xml` + `res/raw` Certum certs, `java/com/oriontv/audiovolume/*.kt`, `proguard-rules.pro`); `yarn prebuild` (`expo prebuild --clean && yarn copy-config`, i.e. `scripts/copy-config.sh`) restores them automatically, registers `AudioVolumePackage` in `MainApplication.kt`, fixes `hermesCommand` for aarch64, and verifies `versionCode` against `app.json` (bump it there). The force-included copies under `android/` in this repo are for reference only.
 - Binary assets (`assets/images/icon.png`, `assets/tv_icons/*.png`, `assets/fonts/SpaceMono-Regular.ttf`, `screenshot/*.png`) are not in this repo; take them from the upstream OrionTV 1.3.14 release.
 - No credentials are stored in this repo; configure your LunaTV server address/account in the app settings.
 

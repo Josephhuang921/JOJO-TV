@@ -1032,3 +1032,39 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 6. **TV 焦點鏈與手機版面**：設定頁 `adfilter -> 電影天堂實驗 -> sourceHealth -> audioVolume` 上下方向鍵順暢、無跳格或死按鈕；手機版面顯示正常。
 
 - **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
+
+---
+
+## copy-config 路徑修正（2026-12-24）
+
+### 根因
+- 舊 `package.json` script `"copy-config": "cp -r xml/* android/app/src/*"` 靠 shell glob 展開僥倖落地：實際展開成 `cp -r xml/AndroidManifest.xml xml/res android/app/src/debug android/app/src/main`，最後一個參數 `android/app/src/main` 被當成目的目錄才碰巧寫進 `main/`。
+- 副作用：同時把 `android/app/src/debug` 複製進 `android/app/src/main/debug/` 造成污染。
+- 隱患：若 `android/app/src/` 底下新增排序在 `main` 之後的目錄（如 `release`），全部檔案就會整個錯位。
+
+### 新 script（`scripts/copy-config.sh`）
+- `package.json` 的 `copy-config` 改為 `sh scripts/copy-config.sh`（POSIX `sh`、`set -eu`，自動切換至 script 上層專案根目錄）。
+- 明確 `mkdir -p` 與逐檔指定目的路徑複製（禁用 glob 當 destination），冪等 patch `MainApplication.kt`（找不到 anchor 行或已部分異常直接印 stderr 並 `exit 1`）與 `android/app/build.gradle` 的 `hermesCommand` `%OS-BIN%` → `linux64-bin` 佔位符。
+- 結尾驗證：逐一 `test -f` 檢查 8 個落地檔、`AndroidManifest.xml` 含 `networkSecurityConfig`、`MainApplication.kt` 含 `AudioVolumePackage`（含 import 與 `packages.add`）、`android/app/build.gradle` 不含 `%OS-BIN%` 且含 `sdks/hermesc/linux64-bin/hermesc`、以及 `android/app/build.gradle` 與 `app.json` 的 `versionCode` 一致，任一不符皆 `exit 1`。
+
+### `prebuild --clean` 遺失清單與自動化方式
+1. `android/app/src/main/java/com/oriontv/audiovolume/`（`AudioVolumeModule.kt`、`AudioVolumePackage.kt`、`AgcController.kt`）：已建立逐字相同的 overlay 副本於 `xml/java/com/oriontv/audiovolume/`，由 `scripts/copy-config.sh` 複製還原。
+2. `MainApplication.kt` 註冊 `AudioVolumePackage`（`import com.oriontv.audiovolume.AudioVolumePackage` 與 `getPackages()` 內 `packages.add(AudioVolumePackage())`）：由 `scripts/copy-config.sh` 冪等 patch（以 `import expo.modules.ReactNativeHostWrapper` 為 import anchor；`getPackages()` 同時支援兩種形狀——形狀 A 為 prebuild 裸產物的單行 `return PackageList(this).packages`〔保留原縮排展開為三行 `val packages` / `packages.add(AudioVolumePackage())` / `return packages`〕，形狀 B 為舊手工改過的 `val packages = PackageList(this).packages`〔在其後保留原縮排插入 `packages.add(AudioVolumePackage())`〕；若已含 `AudioVolumePackage` 則跳過，找不到 anchor 則報錯 `exit 1`，`awk` 單次處理確保不重複插入）。
+3. `android/app/proguard-rules.pro` 自訂 keep 規則（`reanimated` + `expo-av` `VideoView`/`PlayerData` 反射）：已建立逐字相同的 overlay 副本於 `xml/proguard-rules.pro`，由 `scripts/copy-config.sh` 複製還原。
+4. `versionCode` 17 原僅寫在 `android/app/build.gradle`：已於 `app.json` 的 `expo.android` 新增 `"versionCode": 17`，並由 `scripts/copy-config.sh` 比對 `build.gradle` 與 `app.json` 是否一致。
+5. `xml/AndroidManifest.xml` 補回 `WAKE_LOCK`：`app.json` `expo.android.permissions` 已宣告 `android.permission.WAKE_LOCK`，但原本 `xml/AndroidManifest.xml` 缺漏，覆寫 prebuild manifest 時會遺失（v17 出貨 manifest 因此缺 `WAKE_LOCK`），現已補上 `<uses-permission android:name="android.permission.WAKE_LOCK"/>`。另註：prebuild 裸 manifest 另有一個 data-generated 的 `intent-filter` 其 action/category 遭雙重前綴（`android.intent.action.android.intent.action.VIEW`）已損壞，`xml/AndroidManifest.xml` 已有正確的 `oriontv` intent-filter 故不搬入；`usesCleartextTraffic` 與 `networkSecurityConfig` 裸產物亦缺少，仍靠 `xml/AndroidManifest.xml` 覆寫。
+6. `android/app/build.gradle` 的 `hermesCommand` 佔位符：舊檔係手工改為 `linux64-bin`，`prebuild` 裸產物含 `%OS-BIN%`，在 aarch64 上 RN gradle plugin 無法辨識 OS 導致 `:app:createBundleReleaseJsAndAssets` 失敗；現由 `scripts/copy-config.sh` 冪等替換 `%OS-BIN%` → `linux64-bin` 並驗證結果不含 `%OS-BIN%` 且含 `sdks/hermesc/linux64-bin/hermesc`。
+
+### 維護注意事項（含監督者 `expo prebuild --clean` 實測結果）
+- **`versionCode` 遞增位置**：之後改版必須在 `app.json`（`expo.android.versionCode`）遞增；`android/app/build.gradle` 由 `expo prebuild` 產生，`scripts/copy-config.sh` 會核對兩邊一致。
+- **`debug.keystore`（已實測確認）**：監督者實測 `prebuild` 重生的 `android/app/debug.keystore` 與原檔 md5 相同（`4d3dbe5438b4d52b2707d5c039d09afb`）、SHA-256 指紋 `FA:C6:17:45:...` 相同，確為 RN 模板標準 debug key，`prebuild` 後不需還原。改前備份 `~/oriontv-adfilter/backups/android-pre-copyconfig-fix-20261224.tar.gz` 仍保留作保險。
+- **`MainActivity.kt`（已實測確認）**：監督者 diff 確認與 `prebuild` 裸產物逐字相同，確為模板預設、不需 overlay。
+- **`settings.gradle` `rootProject.name`**：由 `app.json` 的 `name` 產生，`prebuild` 後由 `'OrionTV'` 變為 `'JOJO TV'`，僅專案名、無功能影響。
+- **`android/app/build.gradle` `hermesCommand`**：`prebuild` 產出 `%OS-BIN%` 佔位符，RN gradle plugin 在 aarch64 上無法辨識 OS（錯誤：`OS not recognized. Please set project.react.hermesCommand...`），導致 `:app:createBundleReleaseJsAndAssets` 失敗（監督者實跑 `assembleRelease` 結果 `BUILD FAILED 3m22s`）；舊 `android/` 係手工改為 `linux64-bin`。現已由 `scripts/copy-config.sh` 自動替換並驗證。
+
+### 驗證結果（監督者實測）
+- 實跑 `expo prebuild --clean` + `yarn copy-config`（連跑兩次冪等，第二次 `MainApplication`/`hermesCommand` 皆 skip），落地檔齊全、無 `main/debug` 污染；重生 `android/` 與改前備份 diff 僅剩 `WAKE_LOCK` 補回、`settings.gradle` `rootProject.name`、`hermesCommand` 已自動修回 `linux64-bin`。
+- Jest 290/291（唯一既有 `ThemedText` 快照）、`tsc` 34 既有 0 新增。
+- `assembleRelease` `BUILD SUCCESSFUL 8m35s`（`armeabi-v7a` + `arm64-v8a`）；APK 66,300,094 bytes、`com.oriontv`、`versionCode 17`、`versionName 1.3.14`、簽名 SHA-256 `fac61745…` 與 v16/v17 相同；`aapt2` 確認 Manifest 含 `WAKE_LOCK`、`usesCleartextTraffic`、`networkSecurityConfig`，resources 含 `raw/certum_trusted_network_ca`、`raw/certum_trusted_root_ca`、`xml/network_security_config`。
+- 版號不遞增理由：純路徑/自動化修正 + 補回 `app.json` 已宣告的 `WAKE_LOCK`，無功能變更；同版號 17 覆蓋 `JOJO-TV-v17.apk` 上傳 Drive「TV APK」與 `download/`（監督者執行）。
+- 待真機驗證：覆蓋安裝後 ffzy Certum 鏈來源播放、廣告代理與 HTTP 來源不受影響（與 v17 清單第 4 項相同，本次重建未改變該行為）。
