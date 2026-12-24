@@ -24,6 +24,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
@@ -95,6 +96,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   )
 
   private val lock = Any()
+  private val commandSeq = AtomicLong(0L)
   @Volatile private var dynamicsProcessing: DynamicsProcessing? = null
   private var loudnessEnhancer: LoudnessEnhancer? = null
   private var activeAudioSessionId: Int? = null
@@ -115,23 +117,34 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
 
   @ReactMethod
   fun applyMode(mode: String?, promise: Promise) {
+    val mySeq = commandSeq.incrementAndGet()
     try {
       val normalized = mode?.trim()?.lowercase(Locale.US)
       val targetParams = when (normalized) {
         MODE_OFF -> {
-          synchronized(lock) {
-            releaseInternal()
+          val status = synchronized(lock) {
+            if (commandSeq.get() != mySeq) {
+              STATUS_STALE
+            } else {
+              releaseInternal()
+              MODE_OFF
+            }
           }
-          promise.resolve("off")
+          promise.resolve(status)
           return
         }
         MODE_STANDARD -> STANDARD_PARAMS
         MODE_STRONG -> STRONG_PARAMS
         else -> {
-          synchronized(lock) {
-            releaseInternal()
+          val status = synchronized(lock) {
+            if (commandSeq.get() != mySeq) {
+              STATUS_STALE
+            } else {
+              releaseInternal()
+              "error:invalid_mode"
+            }
           }
-          promise.resolve("error:invalid_mode")
+          promise.resolve(status)
           return
         }
       }
@@ -139,9 +152,16 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       // Resolve player audio session ID outside `lock` to avoid lock-order deadlock with UI thread.
       val targetSessionId = resolvePlayerAudioSessionId()
       val status = synchronized(lock) {
-        applyActiveParamsLocked(normalized, targetParams, targetSessionId)
+        if (commandSeq.get() != mySeq) {
+          Log.i(TAG, "applyMode ignored stale seq=$mySeq current=${commandSeq.get()} mode=$normalized")
+          STATUS_STALE
+        } else {
+          applyActiveParamsLocked(normalized, targetParams, targetSessionId)
+        }
       }
-      Log.i(TAG, "applyMode mode=$normalized sessionId=$targetSessionId status=$status")
+      if (status != STATUS_STALE) {
+        Log.i(TAG, "applyMode mode=$normalized sessionId=$targetSessionId status=$status")
+      }
       promise.resolve(status)
     } catch (t: Throwable) {
       Log.w(TAG, "applyMode failed for mode=$mode", t)
@@ -151,11 +171,18 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
 
   @ReactMethod
   fun release(promise: Promise) {
+    val mySeq = commandSeq.incrementAndGet()
     try {
-      synchronized(lock) {
-        releaseInternal()
+      val status = synchronized(lock) {
+        if (commandSeq.get() != mySeq) {
+          Log.i(TAG, "release ignored stale seq=$mySeq current=${commandSeq.get()}")
+          STATUS_STALE
+        } else {
+          releaseInternal()
+          MODE_OFF
+        }
       }
-      promise.resolve("off")
+      promise.resolve(status)
     } catch (t: Throwable) {
       Log.w(TAG, "release failed", t)
       promise.resolve(formatError(t))
@@ -163,6 +190,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   override fun invalidate() {
+    commandSeq.incrementAndGet()
     synchronized(lock) {
       releaseInternal()
     }
@@ -171,6 +199,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
 
   @Suppress("OVERRIDE_DEPRECATION")
   override fun onCatalystInstanceDestroy() {
+    commandSeq.incrementAndGet()
     synchronized(lock) {
       releaseInternal()
     }
@@ -228,6 +257,9 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
         }
 
         if (canKeepVisualizer) {
+          // Episode/source switch on same session: preserve gainDb (no sudden jump),
+          // clear stale RMS history, and enable gentle ramp recovery.
+          agcController?.onSourceChange()
           return "$STATUS_DYNAMICS_AGC$suffix"
         }
 
@@ -326,7 +358,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       }
 
       val controller = if (reuseController && agcController != null && agcController?.mode == mode) {
-        agcController!!
+        agcController!!.also { it.onSourceChange() }
       } else {
         AgcController(mode).also { agcController = it }
       }
@@ -746,6 +778,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
     private const val STATUS_DYNAMICS = "dynamics"
     private const val STATUS_DYNAMICS_AGC = "dynamics+agc"
     private const val STATUS_LOUDNESS = "loudness"
+    private const val STATUS_STALE = "stale"
     private const val SESSION_SUFFIX_PLAYER = "@session"
     private const val SESSION_SUFFIX_GLOBAL = "@global"
     private const val AGC_SUFFIX_DENIED = "|agc-denied"

@@ -26,13 +26,3 @@ web/**
 .roomodes
 yarn-errors.log
 coverage/
-# JOJO TV: secrets & build outputs
-.env
-.env.*
-*.keystore
-*.apk
-*.aab
-# android/ is gitignored (Expo prebuild output); the AudioVolume native module
-# files under android/app/src/main/java/com/oriontv/ and proguard-rules.pro
-# are force-added so the build is reproducible. After `expo prebuild`, restore
-# them if overwritten (see README).

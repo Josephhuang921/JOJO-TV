@@ -1,7 +1,10 @@
 import { useCallback, RefObject, useMemo, useRef, useEffect } from "react";
 import { Video, ResizeMode, AVPlaybackStatus } from "expo-av";
 import Toast from "react-native-toast-message";
-import usePlayerStore from "@/stores/playerStore";
+import usePlayerStore, {
+  PlaybackStatusMeta,
+  selectPlayableEpisodeUrl,
+} from "@/stores/playerStore";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { adFilterService } from "@/services/adFilterService";
 import { applyAudioVolumeMode } from "@/services/audioVolume";
@@ -11,18 +14,20 @@ import { classifyPlaybackError, getPlaybackErrorUserMessage } from "@/utils/play
 interface UseVideoHandlersProps {
   videoRef: RefObject<Video>;
   playableUrl: string | undefined;
+  playbackAttemptId: number;
   initialPosition: number;
   introEndTime?: number;
   playbackRate: number;
-  handlePlaybackStatusUpdate: (status: any) => void;
+  handlePlaybackStatusUpdate: (status: AVPlaybackStatus, meta?: PlaybackStatusMeta) => void;
   deviceType: string;
   detail?: { poster?: string };
-  onFirstFrame?: () => void;
+  onFirstFrame?: (attemptId: number, uri: string | null) => void;
 }
 
 export const useVideoHandlers = ({
   videoRef,
   playableUrl,
+  playbackAttemptId,
   initialPosition,
   introEndTime,
   playbackRate,
@@ -32,7 +37,7 @@ export const useVideoHandlers = ({
   onFirstFrame,
 }: UseVideoHandlersProps) => {
   const normalizedUri = normalizePlayableUri(playableUrl);
-  const seekedUriRef = useRef<string | null>(null);
+  const seekedKeyRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -42,21 +47,46 @@ export const useVideoHandlers = ({
     };
   }, []);
 
+  const attemptUriKey = normalizedUri ? `${playbackAttemptId}|${normalizedUri}` : null;
+
   useEffect(() => {
-    if (seekedUriRef.current && seekedUriRef.current !== normalizedUri) {
-      seekedUriRef.current = null;
+    if (seekedKeyRef.current && seekedKeyRef.current !== attemptUriKey) {
+      seekedKeyRef.current = null;
     }
-  }, [normalizedUri]);
+  }, [attemptUriKey]);
+
+  const isCallbackCurrent = useCallback(
+    (expectedAttemptId: number, expectedUri: string | null): boolean => {
+      if (!isMountedRef.current || !expectedUri) {
+        return false;
+      }
+      const state = usePlayerStore.getState();
+      if (state.playbackAttemptId !== expectedAttemptId) {
+        return false;
+      }
+      const activeUri = normalizePlayableUri(selectPlayableEpisodeUrl(state));
+      return activeUri === expectedUri;
+    },
+    []
+  );
 
   const onLoad = useCallback(
     async (status?: AVPlaybackStatus) => {
+      if (!isCallbackCurrent(playbackAttemptId, normalizedUri)) {
+        return;
+      }
+      if (status?.isLoaded && typeof status.uri === "string" && status.uri.trim()) {
+        if (normalizePlayableUri(status.uri) !== normalizedUri) {
+          return;
+        }
+      }
       console.info(`[PERF] Video onLoad - video ready to play`);
 
       // Re-apply after player load so native effects attach to the player's real audio session ID.
       const audioVolumeMode = useSettingsStore.getState().audioVolumeMode;
       applyAudioVolumeMode(audioVolumeMode)
         .then((result) => {
-          if (isMountedRef.current) {
+          if (isMountedRef.current && result !== "stale") {
             useSettingsStore.getState().setAudioVolumeEffectStatus(result);
           }
           console.info(`[AudioVolume] onLoad applied mode=${audioVolumeMode}, result=${result}`);
@@ -64,13 +94,13 @@ export const useVideoHandlers = ({
         .catch(() => {});
 
       try {
-        // Seek at most once per playable URI, strictly after onLoad, with bounded duration check.
-        if (normalizedUri && seekedUriRef.current !== normalizedUri) {
+        // Seek at most once per playable attempt+URI, strictly after onLoad, with bounded duration check.
+        if (attemptUriKey && seekedKeyRef.current !== attemptUriKey) {
           const durationMs = status && status.isLoaded ? status.durationMillis : undefined;
           const rawJump = initialPosition || introEndTime || 0;
           const safeJump = clampInitialSeekPosition(rawJump, durationMs);
           if (safeJump > 0) {
-            seekedUriRef.current = normalizedUri;
+            seekedKeyRef.current = attemptUriKey;
             console.info(`[PERF] Setting bounded initial position to ${safeJump}ms`);
             try {
               await videoRef.current?.setPositionAsync(safeJump);
@@ -78,35 +108,47 @@ export const useVideoHandlers = ({
               console.warn(`[AUTOPLAY] Initial seek failed, continuing playback:`, seekErr);
             }
           } else {
-            seekedUriRef.current = normalizedUri;
+            seekedKeyRef.current = attemptUriKey;
           }
         }
 
+        if (!isCallbackCurrent(playbackAttemptId, normalizedUri)) {
+          return;
+        }
         // Ensure playback starts even on TV boxes that ignore initial shouldPlay edge cases.
         await videoRef.current?.playAsync();
       } catch (error) {
         console.warn(`[AUTOPLAY] Failed to auto-play after onLoad:`, error);
       } finally {
-        usePlayerStore.setState({ isLoading: false, playbackError: null });
+        // Never let a stale onLoad overwrite a newer attempt or dismiss an active error screen
+        if (
+          isCallbackCurrent(playbackAttemptId, normalizedUri) &&
+          !usePlayerStore.getState().playbackError
+        ) {
+          usePlayerStore.setState({ isLoading: false });
+        }
       }
     },
-    [videoRef, normalizedUri, initialPosition, introEndTime]
+    [videoRef, normalizedUri, playbackAttemptId, attemptUriKey, initialPosition, introEndTime, isCallbackCurrent]
   );
 
   const onLoadStart = useCallback(() => {
-    if (!normalizedUri) return;
+    if (!isCallbackCurrent(playbackAttemptId, normalizedUri)) return;
+    if (usePlayerStore.getState().playbackError) return;
     console.info(`[PERF] Video onLoadStart - starting to load video`);
     usePlayerStore.setState({ isLoading: true });
-  }, [normalizedUri]);
+  }, [normalizedUri, playbackAttemptId, isCallbackCurrent]);
 
   const onReadyForDisplay = useCallback(() => {
-    usePlayerStore.setState({ isLoading: false, playbackError: null });
-    onFirstFrame?.();
-  }, [onFirstFrame]);
+    if (!isCallbackCurrent(playbackAttemptId, normalizedUri)) return;
+    if (usePlayerStore.getState().playbackError) return;
+    usePlayerStore.setState({ isLoading: false });
+    onFirstFrame?.(playbackAttemptId, normalizedUri);
+  }, [onFirstFrame, playbackAttemptId, normalizedUri, isCallbackCurrent]);
 
   const onError = useCallback(
     (error: any) => {
-      if (!normalizedUri) return;
+      if (!normalizedUri || !isCallbackCurrent(playbackAttemptId, normalizedUri)) return;
 
       console.error(`[ERROR] Video playback error:`, error);
 
@@ -117,20 +159,39 @@ export const useVideoHandlers = ({
         adFilterService.isLocalFilteredUrl(normalizedUri)
       ) {
         console.warn(`[ADFILTER_FALLBACK] Playback error on local filtered playlist`);
-        usePlayerStore.getState().handleVideoError("other", normalizedUri, classified.rawMessage);
+        usePlayerStore
+          .getState()
+          .handleVideoError("other", normalizedUri, classified.rawMessage, {
+            attemptId: playbackAttemptId,
+            expectedUrl: normalizedUri,
+          });
         return;
       }
 
       Toast.show({
         type: "error",
-        text1: getPlaybackErrorUserMessage(classified.type),
+        text1: getPlaybackErrorUserMessage(classified.type, classified.subType),
         text2: "請稍候",
       });
       usePlayerStore
         .getState()
-        .handleVideoError(classified.type, normalizedUri, classified.rawMessage);
+        .handleVideoError(classified.type, normalizedUri, classified.rawMessage, {
+          attemptId: playbackAttemptId,
+          expectedUrl: normalizedUri,
+        });
     },
-    [normalizedUri]
+    [normalizedUri, playbackAttemptId, isCallbackCurrent]
+  );
+
+  const onPlaybackStatusUpdate = useCallback(
+    (status: AVPlaybackStatus) => {
+      if (!isCallbackCurrent(playbackAttemptId, normalizedUri)) return;
+      handlePlaybackStatusUpdate(status, {
+        attemptId: playbackAttemptId,
+        expectedUri: normalizedUri ?? undefined,
+      });
+    },
+    [handlePlaybackStatusUpdate, playbackAttemptId, normalizedUri, isCallbackCurrent]
   );
 
   // Stable source & optional posterSource objects so unrelated renders never reload ExoPlayer.
@@ -150,7 +211,7 @@ export const useVideoHandlers = ({
       ...(posterSourceObject ? { posterSource: posterSourceObject } : {}),
       resizeMode: ResizeMode.CONTAIN,
       rate: playbackRate,
-      onPlaybackStatusUpdate: handlePlaybackStatusUpdate,
+      onPlaybackStatusUpdate,
       onLoad,
       onLoadStart,
       onReadyForDisplay,
@@ -162,7 +223,7 @@ export const useVideoHandlers = ({
       sourceObject,
       posterSourceObject,
       playbackRate,
-      handlePlaybackStatusUpdate,
+      onPlaybackStatusUpdate,
       onLoad,
       onLoadStart,
       onReadyForDisplay,
@@ -176,6 +237,7 @@ export const useVideoHandlers = ({
     onLoadStart,
     onReadyForDisplay,
     onError,
+    onPlaybackStatusUpdate,
     videoProps,
   };
 };

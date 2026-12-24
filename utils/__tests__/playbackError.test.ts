@@ -1,8 +1,10 @@
 import {
   ALL_SOURCES_FAILED_MESSAGE,
+  MAX_ERROR_CAUSE_DEPTH,
   PLAYBACK_ERROR_DETAIL_MAX_LENGTH,
   PLAYBACK_ERROR_RAW_MAX_LENGTH,
   classifyPlaybackError,
+  extractFullErrorMessage,
   extractRawErrorMessage,
   formatPlaybackDiagnosticMessage,
   getPlaybackErrorUserMessage,
@@ -97,5 +99,107 @@ describe("playbackError utility", () => {
     expect(getPlaybackErrorUserMessage("network")).toBe("此來源連線失敗，正在自動換源");
     expect(getPlaybackErrorUserMessage("other")).toBe("此來源播放失敗，正在自動換源");
     expect(ALL_SOURCES_FAILED_MESSAGE).toBe("所有來源都無法播放，請手動選源或返回");
+  });
+
+  describe("v18 hardening: full-message classification, cause cycle/depth guard, HTTP subtypes, expanded redaction", () => {
+    it("classifies using un-truncated full message even when keyword appears past 300 chars, while truncating rawMessage", () => {
+      const prefix = "ExoPlaybackException: " + "a".repeat(350) + " Caused by: ";
+      const sslLong = prefix + "javax.net.ssl.SSLHandshakeException: Handshake failed";
+      const resSsl = classifyPlaybackError(sslLong);
+      expect(resSsl.type).toBe("ssl");
+      expect(resSsl.subType).toBe("ssl");
+      expect(resSsl.rawMessage.length).toBe(PLAYBACK_ERROR_RAW_MAX_LENGTH);
+
+      const httpLong = prefix + "HttpDataSourceException: Response code: 403 Forbidden";
+      const resHttp = classifyPlaybackError(httpLong);
+      expect(resHttp.type).toBe("network");
+      expect(resHttp.subType).toBe("http_403");
+      expect(resHttp.httpStatus).toBe(403);
+      expect(resHttp.rawMessage.length).toBe(PLAYBACK_ERROR_RAW_MAX_LENGTH);
+    });
+
+    it("walks nested cause chains safely with seen-set cycle guard and depth limit", () => {
+      // Circular cause reference (self-loop & mutual loop)
+      const selfLoop: any = { message: "Outer failure" };
+      selfLoop.cause = selfLoop;
+      expect(extractFullErrorMessage(selfLoop)).toBe("Outer failure");
+
+      const a: any = { message: "Node A" };
+      const b: any = { message: "Node B: UnknownHostException", cause: a };
+      a.cause = b;
+      const resCycle = classifyPlaybackError(a);
+      expect(resCycle.type).toBe("network");
+      expect(resCycle.subType).toBe("network");
+
+      // Deep cause chain beyond MAX_ERROR_CAUSE_DEPTH stops cleanly without throwing
+      let deep: any = { message: "Leaf SSLHandshakeException" };
+      for (let i = 0; i < MAX_ERROR_CAUSE_DEPTH + 5; i++) {
+        deep = { message: `Layer ${i}`, cause: deep };
+      }
+      const deepText = extractFullErrorMessage(deep);
+      expect(deepText).toContain(`Layer ${MAX_ERROR_CAUSE_DEPTH + 4}`);
+      expect(deepText).not.toContain("Leaf SSLHandshakeException");
+    });
+
+    it("sub-classifies HTTP 401/403/404/429/4xx/5xx from text and structured error fields", () => {
+      expect(classifyPlaybackError("HttpDataSourceException: Response code: 401")).toMatchObject({
+        type: "network",
+        subType: "http_401",
+        httpStatus: 401,
+      });
+      expect(classifyPlaybackError({ statusCode: 403, message: "Forbidden" })).toMatchObject({
+        type: "network",
+        subType: "http_403",
+        httpStatus: 403,
+      });
+      expect(classifyPlaybackError("HTTP/1.1 404 Not Found")).toMatchObject({
+        type: "network",
+        subType: "http_404",
+        httpStatus: 404,
+      });
+      expect(classifyPlaybackError({ cause: { responseCode: 429, message: "Rate limited" } })).toMatchObject({
+        type: "network",
+        subType: "http_429",
+        httpStatus: 429,
+      });
+      expect(classifyPlaybackError("HTTP status: 410 Gone")).toMatchObject({
+        type: "network",
+        subType: "http_4xx",
+        httpStatus: 410,
+      });
+      expect(classifyPlaybackError("HttpDataSourceException: Response code 502")).toMatchObject({
+        type: "network",
+        subType: "http_5xx",
+        httpStatus: 502,
+      });
+
+      expect(getPlaybackErrorUserMessage("network", "http_401")).toContain("權限");
+      expect(getPlaybackErrorUserMessage("network", "http_403")).toContain("權限");
+      expect(getPlaybackErrorUserMessage("network", "http_404")).toContain("404");
+      expect(getPlaybackErrorUserMessage("network", "http_429")).toContain("頻繁");
+      expect(getPlaybackErrorUserMessage("network", "http_5xx")).toContain("伺服器");
+    });
+
+    it("redacts expanded signing parameters (case-insensitive) and auth headers in diagnostic detail", () => {
+      const raw =
+        "Failed query ?id=123&Sign=ABC999&SIGNATURE=ZZZ&Token=TOK1&Auth=AUTH2&KEY=K3&Expires=1799999&Policy=POL4&X-Amz-Signature=AMZ5&hdnts=HDN6 Authorization: Bearer SECRET_JWT";
+      const sanitized = sanitizePlaybackErrorDetail(raw, 400);
+      expect(sanitized).toBeDefined();
+      expect(sanitized).toContain("id=123");
+      expect(sanitized).toContain("Sign=[redacted]");
+      expect(sanitized).toContain("SIGNATURE=[redacted]");
+      expect(sanitized).toContain("Token=[redacted]");
+      expect(sanitized).toContain("Auth=[redacted]");
+      expect(sanitized).toContain("KEY=[redacted]");
+      expect(sanitized).toContain("Expires=[redacted]");
+      expect(sanitized).toContain("Policy=[redacted]");
+      expect(sanitized).toContain("X-Amz-Signature=[redacted]");
+      expect(sanitized).toContain("hdnts=[redacted]");
+      expect(sanitized).toContain("Authorization: [redacted]");
+
+      for (const secret of ["ABC999", "ZZZ", "TOK1", "AUTH2", "K3", "1799999", "POL4", "AMZ5", "HDN6", "SECRET_JWT"]) {
+        expect(sanitized).not.toContain(secret);
+      }
+    });
   });
 });

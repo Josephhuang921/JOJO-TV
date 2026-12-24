@@ -33,7 +33,11 @@ import {
   PlaybackWatchdogController,
   resolvePlayBackAction,
 } from "@/utils/playbackWatchdog";
-import { parseSafeNonNegativeInt, shouldShowVideoLoadingOverlay } from "@/utils/playbackHelpers";
+import {
+  normalizePlayableUri,
+  parseSafeNonNegativeInt,
+  shouldShowVideoLoadingOverlay,
+} from "@/utils/playbackHelpers";
 import Logger from "@/utils/Logger";
 
 const logger = Logger.withTag("PlayScreen");
@@ -127,6 +131,7 @@ const formatAdFilterFallbackReason = (reason?: string): string => {
   if (reason === "timeout") return "解析逾時";
   if (reason === "self_check_failed") return "本機清單驗證失敗";
   if (reason === "validation_failed") return "清單格式驗證失敗";
+  if (reason === "size_limit") return "清單檔案過大";
   if (reason === "live") return "直播串流不支援";
   return "暫時無法處理";
 };
@@ -157,35 +162,38 @@ function PlayScreenInner() {
       ? parseSafeNonNegativeInt(positionStr, 0)
       : undefined;
 
-  const { detail, loading: detailLoading, error: detailError } = useDetailStore();
+  const detail = useDetailStore((s) => s.detail);
+  const detailLoading = useDetailStore((s) => s.loading);
+  const detailError = useDetailStore((s) => s.error);
   const source = sourceStr || detail?.source;
   const id = videoId || (detail?.id != null ? detail.id.toString() : undefined);
   const title = videoTitle || detail?.title;
 
-  const {
-    isLoading,
-    isResolvingAdFilter,
-    resolvedEpisodeUrl,
-    currentEpisodeIndex,
-    playbackError,
-    playbackAttemptId,
-    status,
-    showControls,
-    showEpisodeModal,
-    showSourceModal,
-    showSpeedModal,
-    initialPosition,
-    introEndTime,
-    playbackRate,
-    setVideoRef,
-    handlePlaybackStatusUpdate,
-    setShowControls,
-    setShowEpisodeModal,
-    setShowSourceModal,
-    setShowSpeedModal,
-    reset,
-    loadVideo,
-  } = usePlayerStore();
+  const isLoading = usePlayerStore((s) => s.isLoading);
+  const isResolvingAdFilter = usePlayerStore((s) => s.isResolvingAdFilter);
+  const resolvedEpisodeUrl = usePlayerStore((s) => s.resolvedEpisodeUrl);
+  const currentEpisodeIndex = usePlayerStore((s) => s.currentEpisodeIndex);
+  const playbackError = usePlayerStore((s) => s.playbackError);
+  const playbackAttemptId = usePlayerStore((s) => s.playbackAttemptId);
+  const status = usePlayerStore((s) => s.status);
+  const isSeeking = usePlayerStore((s) => s.isSeeking);
+  const seekSeq = usePlayerStore((s) => s.seekSeq);
+  const lastSeekTargetMs = usePlayerStore((s) => s.lastSeekTargetMs);
+  const showControls = usePlayerStore((s) => s.showControls);
+  const showEpisodeModal = usePlayerStore((s) => s.showEpisodeModal);
+  const showSourceModal = usePlayerStore((s) => s.showSourceModal);
+  const showSpeedModal = usePlayerStore((s) => s.showSpeedModal);
+  const initialPosition = usePlayerStore((s) => s.initialPosition);
+  const introEndTime = usePlayerStore((s) => s.introEndTime);
+  const playbackRate = usePlayerStore((s) => s.playbackRate);
+  const setVideoRef = usePlayerStore((s) => s.setVideoRef);
+  const handlePlaybackStatusUpdate = usePlayerStore((s) => s.handlePlaybackStatusUpdate);
+  const setShowControls = usePlayerStore((s) => s.setShowControls);
+  const setShowEpisodeModal = usePlayerStore((s) => s.setShowEpisodeModal);
+  const setShowSourceModal = usePlayerStore((s) => s.setShowSourceModal);
+  const setShowSpeedModal = usePlayerStore((s) => s.setShowSpeedModal);
+  const reset = usePlayerStore((s) => s.reset);
+  const loadVideo = usePlayerStore((s) => s.loadVideo);
   // Primitive string selector — guaranteed Object.is stable under Zustand v5 useSyncExternalStore.
   const playableUrl = usePlayerStore(selectPlayableEpisodeUrl);
   const episodesCount = usePlayerStore((s) => s.episodes.length);
@@ -243,7 +251,7 @@ function PlayScreenInner() {
     let cancelled = false;
     applyAudioVolumeMode(audioVolumeMode)
       .then((result) => {
-        if (!cancelled) {
+        if (!cancelled && result !== "stale") {
           useSettingsStore.getState().setAudioVolumeEffectStatus(result);
         }
         logger.info(`[AudioVolume] Applied mode=${audioVolumeMode}, result=${result}`);
@@ -276,20 +284,38 @@ function PlayScreenInner() {
     setHasStartedPlayback(false);
   }, [playbackAttemptId, playableUrl]);
 
-  // Also flip hasStartedPlayback when Expo status reports isPlaying.
+  // Also flip hasStartedPlayback when Expo status reports isPlaying for the active attempt & URI.
   useEffect(() => {
-    if (status?.isLoaded && status.isPlaying) {
-      setHasStartedPlayback(true);
+    if (!status?.isLoaded || !status.isPlaying || playbackError) {
+      return;
     }
-  }, [status]);
+    if (
+      typeof status.uri === "string" &&
+      status.uri.trim() &&
+      playableUrl &&
+      normalizePlayableUri(status.uri) !== normalizePlayableUri(playableUrl)
+    ) {
+      return;
+    }
+    setHasStartedPlayback(true);
+  }, [status, playbackError, playableUrl, playbackAttemptId]);
 
-  const handleFirstFrame = useCallback(() => {
+  const handleFirstFrame = useCallback((attemptId: number, uri: string | null) => {
+    const store = usePlayerStore.getState();
+    if (store.playbackAttemptId !== attemptId || store.playbackError) {
+      return;
+    }
+    const activeUri = normalizePlayableUri(selectPlayableEpisodeUrl(store));
+    if (uri && activeUri && uri !== activeUri) {
+      return;
+    }
     setHasStartedPlayback(true);
   }, []);
 
   const { videoProps } = useVideoHandlers({
     videoRef,
     playableUrl,
+    playbackAttemptId,
     initialPosition,
     introEndTime,
     playbackRate,
@@ -302,16 +328,25 @@ function PlayScreenInner() {
   const tvRemoteHandler = useTVRemoteHandler();
   const dynamicStyles = useMemo(() => createResponsiveStyles(deviceType), [deviceType]);
 
+  // Keep title in a ref so display-only title updates never reset playback or watchdog.
+  const titleRef = useRef(title);
+  titleRef.current = title;
+
   useEffect(() => {
     const perfStart = performance.now();
-    logger.info(`[PERF] PlayScreen useEffect START - source: ${source}, id: ${id}, title: ${title}`);
+    const resolvedTitle = titleRef.current || useDetailStore.getState().detail?.title;
+    logger.info(
+      `[PERF] PlayScreen useEffect START - source: ${source}, id: ${id}, title: ${resolvedTitle}`
+    );
 
     setVideoRef(videoRef);
-    if (source && id && title) {
+    if (source && id && resolvedTitle) {
       logger.info(`[PERF] Calling loadVideo with episodeIndex: ${episodeIndex}, position: ${position}`);
-      loadVideo({ source, id, episodeIndex, position, title });
+      loadVideo({ source, id, episodeIndex, position, title: resolvedTitle });
     } else {
-      logger.info(`[PERF] Missing required params - source: ${!!source}, id: ${!!id}, title: ${!!title}`);
+      logger.info(
+        `[PERF] Missing required params - source: ${!!source}, id: ${!!id}, title: ${!!resolvedTitle}`
+      );
     }
 
     const perfEnd = performance.now();
@@ -322,7 +357,7 @@ function PlayScreenInner() {
       usePlayerStore.getState()._savePlayRecord({}, { immediate: true });
       reset();
     };
-  }, [episodeIndex, source, position, setVideoRef, reset, loadVideo, id, title]);
+  }, [episodeIndex, source, position, setVideoRef, reset, loadVideo, id]);
 
   const onScreenPress = useCallback(() => {
     if (deviceType === "tv") {
@@ -490,30 +525,54 @@ function PlayScreenInner() {
   ]);
 
   useEffect(() => {
-    watchdogRef.current?.onPlaybackStatus(status);
-  }, [status, playbackAttemptId]);
+    if (!status) return;
+    if (
+      status.isLoaded &&
+      typeof status.uri === "string" &&
+      status.uri.trim() &&
+      playableUrl &&
+      normalizePlayableUri(status.uri) !== normalizePlayableUri(playableUrl)
+    ) {
+      return;
+    }
+    watchdogRef.current?.onPlaybackStatus({
+      ...status,
+      isSeeking,
+    });
+  }, [status, isSeeking, playbackAttemptId, playableUrl]);
+
+  useEffect(() => {
+    if (seekSeq > 0) {
+      watchdogRef.current?.notifySeek(lastSeekTargetMs);
+    }
+  }, [seekSeq, lastSeekTargetMs]);
 
   const handleRetryLoad = useCallback(() => {
     lastWatchdogKeyRef.current = null;
     setHasStartedPlayback(false);
     usePlayerStore.getState().setPlaybackError(null);
-    if (source && id && title) {
+    const resolvedTitle = titleRef.current || useDetailStore.getState().detail?.title;
+    if (source && id && resolvedTitle) {
       loadVideo({
         source,
         id,
         episodeIndex: currentEpisodeIndex >= 0 ? currentEpisodeIndex : episodeIndex,
         position,
-        title,
+        title: resolvedTitle,
       });
     }
-  }, [source, id, title, currentEpisodeIndex, episodeIndex, position, loadVideo]);
+  }, [source, id, currentEpisodeIndex, episodeIndex, position, loadVideo]);
 
   const handleSwitchSource = useCallback(() => {
     const store = usePlayerStore.getState();
     if (useDetailStore.getState().detail) {
       const failedUrl =
         store.resolvedEpisodeUrl || store.episodes[store.currentEpisodeIndex]?.url || "";
-      store.handleVideoError("other", failedUrl);
+      // Error-page manual switch must not pollute or duplicate sourceHealth failure stats
+      store.handleVideoError("other", failedUrl, undefined, {
+        skipHealthFailure: true,
+        isManualSwitch: true,
+      });
     } else {
       handleRetryLoad();
     }

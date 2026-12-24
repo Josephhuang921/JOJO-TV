@@ -145,8 +145,16 @@ interface CacheItem {
 const CACHE_EXPIRE_TIME = 5 * 60 * 1000; // 5分钟过期
 const MAX_CACHE_SIZE = 10; // 最大缓存容量
 
-const getCacheKey = (category: Category) => {
-  return `${category.type || 'unknown'}-${category.title}-${category.tag || ''}`;
+export const getHomeCacheKey = (category: Category, apiBaseUrl?: string | null): string => {
+  const normalizedBase = typeof apiBaseUrl === "string" ? apiBaseUrl.trim().replace(/\/+$/, "") : "";
+  return `${normalizedBase}|${category.type || "unknown"}-${category.title}-${category.tag || ""}`;
+};
+
+const normalizeCategory = (category: Category): Category => {
+  if (category.tags && category.tags.length > 0 && !category.tag) {
+    return { ...category, tag: category.tags[0] };
+  }
+  return category;
 };
 
 const isValidCache = (cacheItem: CacheItem) => {
@@ -231,7 +239,18 @@ const useHomeStore = create<HomeState>((set, get) => {
     const { silent = false } = options;
     const startGeneration = requestGeneration;
     const { apiBaseUrl } = useSettingsStore.getState();
-    await useAuthStore.getState().checkLoginStatus(apiBaseUrl);
+
+    // Unconfigured server: stop loading cleanly so UI shows config prompt instead of spinning forever
+    if (!apiBaseUrl || !apiBaseUrl.trim()) {
+      set({ loading: false, loadingMore: false });
+      return;
+    }
+
+    try {
+      await useAuthStore.getState().checkLoginStatus(apiBaseUrl);
+    } catch {
+      // Allow downstream request/error handling to run without wedging loading state
+    }
 
     // Discard if category switched or cache cleared while checking login status
     if (startGeneration !== requestGeneration) {
@@ -239,7 +258,7 @@ const useHomeStore = create<HomeState>((set, get) => {
     }
 
     const { selectedCategory, contentData } = get();
-    const cacheKey = getCacheKey(selectedCategory);
+    const cacheKey = getHomeCacheKey(selectedCategory, apiBaseUrl);
 
     // 最近播放不缓存，始终实时获取；silent 刷新时不清空列表以保留捲動與焦點
     if (selectedCategory.type === 'record') {
@@ -322,6 +341,7 @@ const useHomeStore = create<HomeState>((set, get) => {
 
     const loadGen = requestGeneration;
     const loadToken = ++activeLoadToken;
+    const requestApiBaseUrl = useSettingsStore.getState().apiBaseUrl;
     isLoadMoreInFlight = true;
     if (!silent && pageStart > 0) {
       set({ loadingMore: true });
@@ -369,20 +389,31 @@ const useHomeStore = create<HomeState>((set, get) => {
           pageStart
         );
 
-        // Discard stale responses after category switch / new initial load
-        if (loadGen !== requestGeneration || loadToken !== activeLoadToken) {
+        // Discard stale responses after category switch / new initial load / server change
+        if (
+          loadGen !== requestGeneration ||
+          loadToken !== activeLoadToken ||
+          useSettingsStore.getState().apiBaseUrl !== requestApiBaseUrl
+        ) {
           return;
         }
 
         const resultList = Array.isArray(result?.list) ? result.list : [];
         const rawReturnedCount = resultList.length;
-        const newItems = resultList.map((item) => ({
-          ...item,
-          id: item.title,
-          source: "douban",
-        })) as RowItem[];
+        const newItems = resultList.map((item) => {
+          const rawId = (item as { id?: string | number | null }).id;
+          const resolvedId =
+            rawId !== undefined && rawId !== null && String(rawId).trim() !== ""
+              ? String(rawId)
+              : item.title;
+          return {
+            ...item,
+            id: resolvedId,
+            source: "douban",
+          };
+        }) as RowItem[];
 
-        const cacheKey = getCacheKey(selectedCategory);
+        const cacheKey = getHomeCacheKey(selectedCategory, requestApiBaseUrl);
         const nextHasMore =
           typeof result?.hasMore === "boolean"
             ? result.hasMore
@@ -505,26 +536,37 @@ const useHomeStore = create<HomeState>((set, get) => {
   },
 
   selectCategory: (category: Category) => {
+    const resolvedCategory = normalizeCategory(category);
     const currentCategory = get().selectedCategory;
-    const cacheKey = getCacheKey(category);
+    const { apiBaseUrl } = useSettingsStore.getState();
+    const cacheKey = getHomeCacheKey(resolvedCategory, apiBaseUrl);
 
-    if (currentCategory.title !== category.title || currentCategory.tag !== category.tag) {
+    if (
+      currentCategory.title !== resolvedCategory.title ||
+      currentCategory.tag !== resolvedCategory.tag
+    ) {
       // Invalidate any in-flight load/preload from the previous category
       requestGeneration += 1;
       activeLoadToken += 1;
       isLoadMoreInFlight = false;
       const gen = requestGeneration;
 
+      const hasServer = Boolean(apiBaseUrl && apiBaseUrl.trim());
       set({
-        selectedCategory: category,
+        selectedCategory: resolvedCategory,
         contentData: [],
         pageStart: 0,
         hasMore: true,
+        loading: hasServer,
         loadingMore: false,
-        error: null
+        error: null,
       });
 
-      if (category.type === 'record') {
+      if (!hasServer) {
+        return;
+      }
+
+      if (resolvedCategory.type === "record") {
         get().fetchInitialData();
         return;
       }
@@ -537,7 +579,7 @@ const useHomeStore = create<HomeState>((set, get) => {
           hasMore: cachedData.hasMore,
           loading: false,
           loadingMore: false,
-          error: null
+          error: null,
         });
         if (shouldPreloadMore(cachedData.data.length, cachedData.hasMore, HOME_PRELOAD_TARGET)) {
           startPreload(gen);
@@ -549,6 +591,15 @@ const useHomeStore = create<HomeState>((set, get) => {
         }
         get().fetchInitialData();
       }
+      return;
+    }
+
+    // Re-pressing the already-selected category/tag retries when in error or empty state
+    const { loading, error, contentData } = get();
+    if (!loading && (Boolean(error) || contentData.length === 0)) {
+      if (!apiBaseUrl || !apiBaseUrl.trim()) return;
+      set({ error: null });
+      get().fetchInitialData();
     }
   },
 

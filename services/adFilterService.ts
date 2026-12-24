@@ -7,9 +7,12 @@ const logger = Logger.withTag("AdFilterService");
 export const ADFILTER_ROUTE_PREFIX = "/adfilter/";
 export const DEFAULT_RESOLVE_TIMEOUT_MS = 12000;
 export const DEFAULT_SELF_CHECK_TIMEOUT_MS = 3000;
+export const MAX_PLAYLIST_FETCH_BYTES = 4 * 1024 * 1024; // 4 MB safety limit
+export const FETCH_MAX_RETRIES = 2;
+export const FETCH_RETRY_BASE_DELAY_MS = 200;
+export const FETCH_RETRY_MAX_DELAY_MS = 1000;
 const MAX_CACHE_ENTRIES = 40;
-const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const FETCH_MAX_RETRIES = 1;
+const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes (sliding)
 const SELF_CHECK_MAX_RETRIES = 1;
 
 export class HttpStatusError extends Error {
@@ -22,7 +25,144 @@ export class HttpStatusError extends Error {
   }
 }
 
+export class PlaylistSizeLimitError extends Error {
+  public readonly bytesRead: number;
+  public readonly maxBytes: number;
+
+  constructor(bytesRead: number, maxBytes: number) {
+    super(`Playlist exceeded size limit (${bytesRead} > ${maxBytes} bytes)`);
+    this.name = "PlaylistSizeLimitError";
+    this.bytesRead = bytesRead;
+    this.maxBytes = maxBytes;
+  }
+}
+
+export function computeRetryBackoffMs(
+  attempt: number,
+  baseDelayMs = FETCH_RETRY_BASE_DELAY_MS,
+  maxDelayMs = FETCH_RETRY_MAX_DELAY_MS
+): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const safeBase = Math.max(0, baseDelayMs);
+  const safeMax = Math.max(safeBase, maxDelayMs);
+  return Math.min(safeMax, safeBase * Math.pow(2, safeAttempt));
+}
+
+const getUtf8ByteLength = (str: string): number => {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(str).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+};
+
+/**
+ * Read an HTTP response body as UTF-8 text while enforcing a hard byte limit.
+ * Streams via ReadableStream reader when available, cancelling and aborting immediately on overflow.
+ */
+export async function readResponseTextWithLimit(
+  resp: {
+    headers?: { get?: (name: string) => string | null };
+    body?: { getReader?: () => { read: () => Promise<{ done: boolean; value?: Uint8Array | string }>; cancel?: () => Promise<unknown> } } | null;
+    text: () => Promise<string>;
+  },
+  maxBytes = MAX_PLAYLIST_FETCH_BYTES,
+  controller?: AbortController | null
+): Promise<string> {
+  const contentLengthRaw = resp.headers?.get?.("content-length");
+  if (contentLengthRaw) {
+    const declaredLen = parseInt(contentLengthRaw, 10);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      try {
+        controller?.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      throw new PlaylistSizeLimitError(declaredLen, maxBytes);
+    }
+  }
+
+  const reader = resp.body && typeof resp.body.getReader === "function" ? resp.body.getReader() : null;
+  if (reader) {
+    const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+    const chunks: string[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value === undefined || value === null) continue;
+        if (typeof value === "string") {
+          totalBytes += getUtf8ByteLength(value);
+          if (totalBytes > maxBytes) {
+            reader.cancel?.().catch(() => {});
+            try {
+              controller?.abort();
+            } catch {
+              // Ignore abort errors
+            }
+            throw new PlaylistSizeLimitError(totalBytes, maxBytes);
+          }
+          chunks.push(value);
+        } else {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            reader.cancel?.().catch(() => {});
+            try {
+              controller?.abort();
+            } catch {
+              // Ignore abort errors
+            }
+            throw new PlaylistSizeLimitError(totalBytes, maxBytes);
+          }
+          if (decoder) {
+            chunks.push(decoder.decode(value, { stream: true }));
+          } else {
+            let s = "";
+            for (let i = 0; i < value.length; i++) {
+              s += String.fromCharCode(value[i]);
+            }
+            chunks.push(s);
+          }
+        }
+      }
+      if (decoder) {
+        const tail = decoder.decode();
+        if (tail) chunks.push(tail);
+      }
+      return chunks.join("");
+    } catch (err) {
+      if (err instanceof PlaylistSizeLimitError) {
+        throw err;
+      }
+      reader.cancel?.().catch(() => {});
+      throw err;
+    }
+  }
+
+  const text = await resp.text();
+  const bytes = getUtf8ByteLength(text);
+  if (bytes > maxBytes) {
+    throw new PlaylistSizeLimitError(bytes, maxBytes);
+  }
+  return text;
+}
+
 const isRetryableFetchError = (error: unknown): boolean => {
+  if (error instanceof PlaylistSizeLimitError) {
+    return false;
+  }
   if (error instanceof HttpStatusError) {
     return error.status >= 500;
   }
@@ -32,6 +172,9 @@ const isRetryableFetchError = (error: unknown): boolean => {
 const classifyFallbackReason = (error: unknown, timedOut: boolean): string => {
   if (timedOut) {
     return "timeout";
+  }
+  if (error instanceof PlaylistSizeLimitError) {
+    return "size_limit";
   }
   if (error instanceof HttpStatusError) {
     return error.status === 404 ? "http_404" : `http_${error.status}`;
@@ -49,12 +192,33 @@ const classifyFallbackReason = (error: unknown, timedOut: boolean): string => {
   return "error";
 };
 
+const sleepWithAbort = (delayMs: number, signal?: AbortSignal): Promise<void> => {
+  if (delayMs <= 0 || signal?.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+};
+
 export interface ResolvePlayableUrlOptions {
   enabled?: boolean;
   stripDiscontinuity?: boolean;
   timeoutMs?: number;
   selfCheck?: (localUrl: string, timeoutMs: number) => Promise<boolean>;
   selfCheckTimeoutMs?: number;
+  maxFetchBytes?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
 }
 
 export interface ResolvePlayableUrlResult {
@@ -116,6 +280,7 @@ interface StoredPlaylist {
   token: string;
   body: string;
   createdAt: number;
+  lastAccessedAt: number;
 }
 
 const randomHex = (length: number): string => {
@@ -145,6 +310,7 @@ export const constantTimeEqual = (a: string, b: string): boolean => {
 
 export class AdFilterPlaylistStore {
   private entries = new Map<string, StoredPlaylist>();
+  private pinnedIds = new Set<string>();
   private counter = 0;
   private maxEntries: number;
   private ttlMs: number;
@@ -159,17 +325,28 @@ export class AdFilterPlaylistStore {
     this.counter += 1;
     const id = `${this.counter.toString(36)}-${randomHex(8)}`;
     const token = randomHex(32);
+    const now = Date.now();
 
     while (this.entries.size >= this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (!oldestKey) break;
-      this.entries.delete(oldestKey);
+      let evictKey: string | null = null;
+      for (const candidateKey of this.entries.keys()) {
+        if (!this.pinnedIds.has(candidateKey)) {
+          evictKey = candidateKey;
+          break;
+        }
+      }
+      if (!evictKey) {
+        // All entries are currently pinned for active playback; do not evict them
+        break;
+      }
+      this.entries.delete(evictKey);
     }
 
     this.entries.set(id, {
       token,
       body,
-      createdAt: Date.now(),
+      createdAt: now,
+      lastAccessedAt: now,
     });
     return { id, token };
   }
@@ -178,20 +355,59 @@ export class AdFilterPlaylistStore {
     if (!id || !token) return null;
     const entry = this.entries.get(id);
     if (!entry) return null;
-    if (Date.now() - entry.createdAt > this.ttlMs) {
+    const now = Date.now();
+    if (!this.pinnedIds.has(id) && now - entry.lastAccessedAt > this.ttlMs) {
       this.entries.delete(id);
       return null;
     }
     if (!constantTimeEqual(entry.token, token)) {
       return null;
     }
+    // Sliding TTL refresh + LRU touch (move to MRU end of Map)
+    entry.lastAccessedAt = now;
+    this.entries.delete(id);
+    this.entries.set(id, entry);
     return entry.body;
+  }
+
+  public delete(id: string): void {
+    this.pinnedIds.delete(id);
+    this.entries.delete(id);
+  }
+
+  public pin(ids: string | string[]): void {
+    const list = Array.isArray(ids) ? ids : [ids];
+    for (const id of list) {
+      if (id && this.entries.has(id)) {
+        this.pinnedIds.add(id);
+        const entry = this.entries.get(id)!;
+        entry.lastAccessedAt = Date.now();
+      }
+    }
+  }
+
+  public unpin(ids: string | string[]): void {
+    const list = Array.isArray(ids) ? ids : [ids];
+    for (const id of list) {
+      this.pinnedIds.delete(id);
+    }
+  }
+
+  public unpinAll(): void {
+    this.pinnedIds.clear();
+  }
+
+  public isPinned(id: string): boolean {
+    return this.pinnedIds.has(id);
   }
 
   public prune() {
     const now = Date.now();
     for (const [id, entry] of this.entries.entries()) {
-      if (now - entry.createdAt > this.ttlMs) {
+      if (this.pinnedIds.has(id)) {
+        continue;
+      }
+      if (now - entry.lastAccessedAt > this.ttlMs) {
         this.entries.delete(id);
       }
     }
@@ -199,6 +415,7 @@ export class AdFilterPlaylistStore {
 
   public clear() {
     this.entries.clear();
+    this.pinnedIds.clear();
   }
 
   public size(): number {
@@ -228,6 +445,8 @@ export const parseAdFilterRequestPath = (
 class AdFilterService {
   private store = new AdFilterPlaylistStore();
   private routeRegistered = false;
+  private urlToRegisteredIds = new Map<string, string[]>();
+  private activePinnedUrl: string | null = null;
 
   public ensureRouteRegistered() {
     if (this.routeRegistered) return;
@@ -287,6 +506,40 @@ class AdFilterService {
     return /^http:\/\/127\.0\.0\.1:\d+\/adfilter\//.test(url || "");
   }
 
+  /**
+   * Pin the currently playing local playlist (and its child playlists for master streams)
+   * so it is never evicted or expired while playback is active. Pass null to unpin.
+   */
+  public setActivePlaybackUrl(localUrl: string | null | undefined): void {
+    if (this.activePinnedUrl === (localUrl || null)) {
+      return;
+    }
+    this.store.unpinAll();
+    this.activePinnedUrl = null;
+
+    if (!localUrl || !this.isLocalFilteredUrl(localUrl)) {
+      return;
+    }
+
+    const ids = this.urlToRegisteredIds.get(localUrl);
+    if (ids && ids.length > 0) {
+      this.store.pin(ids);
+      this.activePinnedUrl = localUrl;
+      return;
+    }
+
+    const pathOnly = localUrl.replace(/^http:\/\/127\.0\.0\.1:\d+/, "");
+    const parsed = parseAdFilterRequestPath(pathOnly);
+    if (parsed) {
+      this.store.pin(parsed.id);
+      this.activePinnedUrl = localUrl;
+    }
+  }
+
+  public getCacheSize(): number {
+    return this.store.size();
+  }
+
   public async resolvePlayableUrl(
     originalUrl: string,
     options: ResolvePlayableUrlOptions = {}
@@ -295,6 +548,10 @@ class AdFilterService {
     const timeoutMs = options.timeoutMs ?? DEFAULT_RESOLVE_TIMEOUT_MS;
     const selfCheckTimeoutMs = options.selfCheckTimeoutMs ?? DEFAULT_SELF_CHECK_TIMEOUT_MS;
     const selfCheckFn = options.selfCheck ?? defaultSelfCheckLocalPlaylist;
+    const maxFetchBytes = options.maxFetchBytes ?? MAX_PLAYLIST_FETCH_BYTES;
+    const maxRetries = options.maxRetries ?? FETCH_MAX_RETRIES;
+    const retryBaseDelayMs = options.retryBaseDelayMs ?? FETCH_RETRY_BASE_DELAY_MS;
+    const retryMaxDelayMs = options.retryMaxDelayMs ?? FETCH_RETRY_MAX_DELAY_MS;
 
     if (!enabled || !isM3u8Url(originalUrl) || this.isLocalFilteredUrl(originalUrl)) {
       return { url: originalUrl, filtered: false, reason: "skipped" };
@@ -304,10 +561,19 @@ class AdFilterService {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     let timedOut = false;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const registeredIds: string[] = [];
+
+    const rollbackRegistered = () => {
+      for (const id of registeredIds) {
+        this.store.delete(id);
+      }
+      registeredIds.length = 0;
+    };
 
     const timeoutPromise = new Promise<ResolvePlayableUrlResult>((resolve) => {
       timeoutId = setTimeout(() => {
         timedOut = true;
+        rollbackRegistered();
         try {
           controller?.abort();
         } catch {
@@ -324,6 +590,7 @@ class AdFilterService {
         const baseLocalUrl = await sharedTcpHttpServer.startLocal("adfilter");
 
         if (timedOut) {
+          rollbackRegistered();
           return { url: originalUrl, filtered: false, reason: "timeout" };
         }
 
@@ -339,32 +606,40 @@ class AdFilterService {
           if (!resp.ok) {
             throw new HttpStatusError(resp.status);
           }
-          const text = await resp.text();
+          const text = await readResponseTextWithLimit(resp as any, maxFetchBytes, controller);
           const finalUrl = resp.url && isHttpUrl(resp.url) ? resp.url : url;
           return { finalUrl, text };
         };
 
         const fetchText = async (url: string): Promise<{ finalUrl: string; text: string }> => {
           let lastError: unknown;
-          for (let attempt = 0; attempt <= FETCH_MAX_RETRIES; attempt++) {
+          for (let attempt = 0; attempt <= maxRetries; attempt++) {
             try {
               return await fetchTextOnce(url);
             } catch (error) {
               lastError = error;
-              const hasBudget = Date.now() < deadline;
+              const remainingMs = deadline - Date.now();
               if (
-                attempt >= FETCH_MAX_RETRIES ||
+                attempt >= maxRetries ||
                 timedOut ||
-                !hasBudget ||
+                remainingMs <= 0 ||
                 !isRetryableFetchError(error)
               ) {
                 throw error;
               }
+              const backoffMs = Math.min(
+                computeRetryBackoffMs(attempt, retryBaseDelayMs, retryMaxDelayMs),
+                remainingMs
+              );
               logger.warn(
-                `Ad filter fetch retry (${attempt + 1}/${FETCH_MAX_RETRIES}) for error: ${
+                `Ad filter fetch retry (${attempt + 1}/${maxRetries}) in ${backoffMs}ms for error: ${
                   error instanceof Error ? error.message : String(error)
                 }`
               );
+              await sleepWithAbort(backoffMs, controller?.signal);
+              if (timedOut || Date.now() >= deadline) {
+                throw error;
+              }
             }
           }
           throw lastError;
@@ -376,16 +651,22 @@ class AdFilterService {
           stripDiscontinuity: Boolean(options.stripDiscontinuity),
           maxDepth: 3,
           registerPlaylist: (body: string) => {
+            if (timedOut) {
+              throw new Error("Ad filter resolve timed out before register");
+            }
             const { id, token } = this.store.put(body);
+            registeredIds.push(id);
             return `${baseLocalUrl}${ADFILTER_ROUTE_PREFIX}${id}/${token}.m3u8`;
           },
         });
 
         if (timedOut) {
+          rollbackRegistered();
           return { url: originalUrl, filtered: false, reason: "timeout" };
         }
 
         if (!result.filtered) {
+          rollbackRegistered();
           if (result.reason === "validation_failed") {
             logger.warn("Ad filter playlist validation failed, falling back to original URL");
             return {
@@ -425,13 +706,16 @@ class AdFilterService {
           }
         }
         if (timedOut) {
+          rollbackRegistered();
           return { url: originalUrl, filtered: false, reason: "timeout" };
         }
         if (!ranAnySelfCheck) {
+          rollbackRegistered();
           logger.warn("Ad filter self-check skipped due to exhausted timeout budget");
           return { url: originalUrl, filtered: false, reason: "timeout" };
         }
         if (!selfCheckOk) {
+          rollbackRegistered();
           logger.warn("Ad filter local playlist self-check failed, falling back to original URL");
           return {
             url: originalUrl,
@@ -439,6 +723,17 @@ class AdFilterService {
             stats: result.stats,
             reason: "self_check_failed",
           };
+        }
+
+        // Remember all registered playlist IDs (master + children) for active playback pinning
+        if (registeredIds.length > 0) {
+          this.urlToRegisteredIds.set(result.url, [...registeredIds]);
+          if (this.urlToRegisteredIds.size > MAX_CACHE_ENTRIES * 2) {
+            const oldestKey = this.urlToRegisteredIds.keys().next().value;
+            if (oldestKey && oldestKey !== this.activePinnedUrl) {
+              this.urlToRegisteredIds.delete(oldestKey);
+            }
+          }
         }
 
         logger.info(
@@ -456,6 +751,7 @@ class AdFilterService {
           reason: result.reason,
         };
       } catch (error) {
+        rollbackRegistered();
         const reason = classifyFallbackReason(error, timedOut);
         logger.warn(
           `Ad filter failed, falling back to original URL: reason=${reason} detail=${
@@ -477,6 +773,8 @@ class AdFilterService {
 
   public clearCache() {
     this.store.clear();
+    this.urlToRegisteredIds.clear();
+    this.activePinnedUrl = null;
   }
 }
 

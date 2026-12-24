@@ -27,6 +27,7 @@ import { Search, Settings, LogOut, Heart } from "lucide-react-native";
 import { StyledButton } from "@/components/StyledButton";
 import useHomeStore, { RowItem, Category } from "@/stores/homeStore";
 import useAuthStore from "@/stores/authStore";
+import { useSettingsStore } from "@/stores/settingsStore";
 import CustomScrollView, {
   CUSTOM_SCROLL_FOOTER_HEIGHT,
   CustomScrollViewRenderItemInfo,
@@ -46,6 +47,8 @@ import {
   POSTER_PREFETCH_BATCH_SIZE,
   collectPrefetchablePosterUrls,
   getHomeItemDedupKey,
+  resolveActiveTag,
+  selectUpcomingPosterSlice,
 } from "@/utils/homePagination";
 
 const MOBILE_LOAD_MORE_THRESHOLD = 700;
@@ -125,6 +128,7 @@ const GENERIC_TAGS = new Set(["热门", "最新", "经典", "豆瓣高分", "冷
 const toDisplayLabel = (label: string): string => TRADITIONAL_LABELS[label] || label;
 
 interface TvCategoryItemProps {
+  category: Category;
   label: string;
   isSelected: boolean;
   fontSize: number;
@@ -135,10 +139,11 @@ interface TvCategoryItemProps {
   nextFocusLeft?: number;
   nextFocusRight?: number;
   registerNode?: (node: any) => void;
-  onPress: () => void;
+  onSelect: (category: Category) => void;
 }
 
-const TvCategoryItem: React.FC<TvCategoryItemProps> = ({
+const TvCategoryItem = React.memo<TvCategoryItemProps>(({
+  category,
   label,
   isSelected,
   fontSize,
@@ -149,9 +154,13 @@ const TvCategoryItem: React.FC<TvCategoryItemProps> = ({
   nextFocusLeft,
   nextFocusRight,
   registerNode,
-  onPress,
+  onSelect,
 }) => {
   const [isFocused, setIsFocused] = useState(false);
+
+  const handleFocus = useCallback(() => setIsFocused(true), []);
+  const handleBlur = useCallback(() => setIsFocused(false), []);
+  const handlePress = useCallback(() => onSelect(category), [onSelect, category]);
 
   return (
     <Pressable
@@ -163,9 +172,9 @@ const TvCategoryItem: React.FC<TvCategoryItemProps> = ({
       nextFocusLeft={nextFocusLeft}
       nextFocusRight={nextFocusRight}
       android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
-      onFocus={() => setIsFocused(true)}
-      onBlur={() => setIsFocused(false)}
-      onPress={onPress}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
+      onPress={handlePress}
       style={({ focused }) => [
         tvStyles.categoryItem,
         isSelected && tvStyles.categoryItemSelected,
@@ -189,9 +198,12 @@ const TvCategoryItem: React.FC<TvCategoryItemProps> = ({
       </Text>
     </Pressable>
   );
-};
+});
+TvCategoryItem.displayName = "TvCategoryItem";
 
 interface TvTagChipProps {
+  tag: string;
+  index: number;
   label: string;
   isSelected: boolean;
   fontSize: number;
@@ -202,11 +214,13 @@ interface TvTagChipProps {
   nextFocusLeft?: number;
   nextFocusRight?: number;
   registerNode?: (node: any) => void;
-  onPress: () => void;
-  onFocus?: () => void;
+  onSelect: (tag: string) => void;
+  onFocusIndex?: (index: number) => void;
 }
 
-const TvTagChip: React.FC<TvTagChipProps> = ({
+const TvTagChip = React.memo<TvTagChipProps>(({
+  tag,
+  index,
   label,
   isSelected,
   fontSize,
@@ -217,10 +231,18 @@ const TvTagChip: React.FC<TvTagChipProps> = ({
   nextFocusLeft,
   nextFocusRight,
   registerNode,
-  onPress,
-  onFocus,
+  onSelect,
+  onFocusIndex,
 }) => {
   const [isFocused, setIsFocused] = useState(false);
+
+  const handleFocus = useCallback(() => {
+    setIsFocused(true);
+    onFocusIndex?.(index);
+  }, [onFocusIndex, index]);
+
+  const handleBlur = useCallback(() => setIsFocused(false), []);
+  const handlePress = useCallback(() => onSelect(tag), [onSelect, tag]);
 
   return (
     <Pressable
@@ -232,12 +254,9 @@ const TvTagChip: React.FC<TvTagChipProps> = ({
       nextFocusLeft={nextFocusLeft}
       nextFocusRight={nextFocusRight}
       android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
-      onFocus={() => {
-        setIsFocused(true);
-        onFocus?.();
-      }}
-      onBlur={() => setIsFocused(false)}
-      onPress={onPress}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
+      onPress={handlePress}
       style={({ focused }) => [
         tvStyles.tagChip,
         isSelected && tvStyles.tagChipSelected,
@@ -259,21 +278,95 @@ const TvTagChip: React.FC<TvTagChipProps> = ({
       </Text>
     </Pressable>
   );
-};
+});
+TvTagChip.displayName = "TvTagChip";
+
+interface MobileCategoryChipProps {
+  category: Category;
+  label: string;
+  isSelected: boolean;
+  onSelect: (category: Category) => void;
+}
+
+const MOBILE_CATEGORY_HIT_SLOP = { top: 4, bottom: 4, left: 2, right: 2 } as const;
+const MOBILE_TAG_HIT_SLOP = { top: 6, bottom: 6, left: 2, right: 2 } as const;
+
+const MobileCategoryChip = React.memo<MobileCategoryChipProps>(({ category, label, isSelected, onSelect }) => {
+  const handlePress = useCallback(() => onSelect(category), [onSelect, category]);
+  return (
+    <TouchableOpacity
+      style={[mobileStyles.categoryPill, isSelected && mobileStyles.categoryPillSelected]}
+      onPress={handlePress}
+      activeOpacity={0.75}
+      hitSlop={MOBILE_CATEGORY_HIT_SLOP}
+      accessibilityRole="button"
+      accessibilityState={{ selected: isSelected }}
+    >
+      <Text
+        style={[
+          mobileStyles.categoryPillText,
+          isSelected && mobileStyles.categoryPillTextSelected,
+        ]}
+        numberOfLines={1}
+      >
+        {label}
+      </Text>
+    </TouchableOpacity>
+  );
+});
+MobileCategoryChip.displayName = "MobileCategoryChip";
+
+interface MobileTagChipProps {
+  tag: string;
+  label: string;
+  isSelected: boolean;
+  onSelect: (tag: string) => void;
+}
+
+const MobileTagChip = React.memo<MobileTagChipProps>(({ tag, label, isSelected, onSelect }) => {
+  const handlePress = useCallback(() => onSelect(tag), [onSelect, tag]);
+  return (
+    <TouchableOpacity
+      style={[mobileStyles.tagPill, isSelected && mobileStyles.tagPillSelected]}
+      onPress={handlePress}
+      activeOpacity={0.75}
+      hitSlop={MOBILE_TAG_HIT_SLOP}
+      accessibilityRole="button"
+      accessibilityState={{ selected: isSelected }}
+    >
+      <Text
+        style={[
+          mobileStyles.tagPillText,
+          isSelected && mobileStyles.tagPillTextSelected,
+        ]}
+        numberOfLines={1}
+      >
+        {label}
+      </Text>
+    </TouchableOpacity>
+  );
+});
+MobileTagChip.displayName = "MobileTagChip";
 
 function HomeScreenInner() {
   const router = useRouter();
   const colorScheme = "dark";
-  const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [focusRestoreSignal, setFocusRestoreSignal] = useState(0);
   const [navHandles, setNavHandles] = useState<TvTopNavHandles>({});
   const { handles: categoryHandles, refFor: categoryRefFor } = useNodeHandles<string>();
   const { handles: tagHandles, refFor: tagRefFor } = useNodeHandles<string>();
   const [firstCardHandle, setFirstCardHandle] = useState<number | undefined>(undefined);
   const handleFirstCardHandle = useCallback((h: number | undefined) => {
-    if (h === undefined) return;
     setFirstCardHandle((prev) => (prev === h ? prev : h));
   }, []);
+  const [visibleWindowEndIndex, setVisibleWindowEndIndex] = useState(0);
+  const handleWindowChange = useCallback(
+    ({ endRow, columns }: { startRow: number; endRow: number; columns: number }) => {
+      const nextEnd = Math.max(0, endRow * columns);
+      setVisibleWindowEndIndex((prev) => (prev === nextEnd ? prev : nextEnd));
+    },
+    []
+  );
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const tagListRef = useRef<FlatList<string>>(null);
   const mobileTagListRef = useRef<FlatList<string>>(null);
@@ -288,49 +381,103 @@ function HomeScreenInner() {
   const commonStyles = getCommonResponsiveStyles(responsiveConfig);
   const { deviceType, spacing } = responsiveConfig;
   const tvLayout = useTvLayout();
-  const [emptyRetryHandle, emptyRetryRef] = useSingleNodeHandle({ enabled: deviceType === "tv" });
+  const [statusActionHandle, statusActionRef] = useSingleNodeHandle({ enabled: deviceType === "tv" });
 
-  const {
-    categories,
-    selectedCategory,
-    contentData,
-    loading,
-    loadingMore,
-    error,
-    fetchInitialData,
-    loadMoreData,
-    selectCategory,
-    refreshPlayRecords,
-    clearError,
-  } = useHomeStore();
-  const { isLoggedIn, logout } = useAuthStore();
+  const categories = useHomeStore((s) => s.categories);
+  const selectedCategory = useHomeStore((s) => s.selectedCategory);
+  const contentData = useHomeStore((s) => s.contentData);
+  const loading = useHomeStore((s) => s.loading);
+  const loadingMore = useHomeStore((s) => s.loadingMore);
+  const hasMore = useHomeStore((s) => s.hasMore);
+  const error = useHomeStore((s) => s.error);
+  const fetchInitialData = useHomeStore((s) => s.fetchInitialData);
+  const loadMoreData = useHomeStore((s) => s.loadMoreData);
+  const selectCategory = useHomeStore((s) => s.selectCategory);
+  const refreshPlayRecords = useHomeStore((s) => s.refreshPlayRecords);
+  const clearError = useHomeStore((s) => s.clearError);
+  const isLoggedIn = useAuthStore((s) => s.isLoggedIn);
+  const logout = useAuthStore((s) => s.logout);
   const apiConfigStatus = useApiConfig();
 
+  const activeTagKey = resolveActiveTag(selectedCategory);
   const homeRestoreKey = selectedCategory
-    ? `home:${selectedCategory.type || "unknown"}:${selectedCategory.title}:${selectedCategory.tag || ""}`
+    ? `home:${selectedCategory.type || "unknown"}:${selectedCategory.title}:${activeTagKey || ""}`
     : "home:default";
+
+  const shouldShowApiConfig = apiConfigStatus.needsConfiguration;
+  const isApiConfigError = Boolean(
+    !shouldShowApiConfig && apiConfigStatus.error && !apiConfigStatus.isValid
+  );
+  const isContainerTransition = Boolean(selectedCategory?.tags && !selectedCategory?.tag);
+  const isContentLoading = Boolean(
+    !shouldShowApiConfig &&
+      !apiConfigStatus.isValidating &&
+      !isApiConfigError &&
+      (loading || isContainerTransition)
+  );
+  const isContentError = Boolean(
+    !shouldShowApiConfig &&
+      !apiConfigStatus.isValidating &&
+      !isApiConfigError &&
+      !isContentLoading &&
+      error
+  );
+  const isEmptyState = Boolean(
+    !shouldShowApiConfig &&
+      !apiConfigStatus.isValidating &&
+      !isApiConfigError &&
+      !isContentLoading &&
+      !isContentError &&
+      contentData.length === 0
+  );
+  const hasRenderableCards = Boolean(
+    !shouldShowApiConfig &&
+      !apiConfigStatus.isValidating &&
+      !isApiConfigError &&
+      !isContentLoading &&
+      !isContentError &&
+      contentData.length > 0
+  );
+  const hasStatusAction = Boolean(
+    shouldShowApiConfig || isApiConfigError || isContentError || isEmptyState
+  );
+
+  // Clear stale firstCardHandle whenever cards are unmounted (empty / loading / error / config prompt)
+  useEffect(() => {
+    if (!hasRenderableCards) {
+      setFirstCardHandle(undefined);
+    }
+  }, [hasRenderableCards]);
+
   const savedHomeFocusKey = useListStateStore.getState().getListState(homeRestoreKey).focusedKey;
   const hasValidSavedHomeFocus = Boolean(
     savedHomeFocusKey &&
-      !loading &&
-      !error &&
+      hasRenderableCards &&
       contentData.some((item) => getHomeItemDedupKey(item) === savedHomeFocusKey)
   );
   const hasTagBar = Boolean(selectedCategory?.tags && selectedCategory.tags.length > 0);
   const selectedCategoryIndex = categories.findIndex((c) => c.title === selectedCategory?.title);
   const preferredCategoryIndex = selectedCategoryIndex >= 0 ? selectedCategoryIndex : 0;
+  const activeTagIndex =
+    selectedCategory?.tags && activeTagKey ? selectedCategory.tags.indexOf(activeTagKey) : -1;
+  const preferredTagIndex = activeTagIndex >= 0 ? activeTagIndex : 0;
+
   // Exactly one initial hasTVPreferredFocus target per render:
   //   1. Saved poster card (only when actually rendered & valid)
-  //   2. First tag chip (when tag bar is visible)
-  //   3. Selected category item (when sidebar has items)
-  //   4. Top nav active tab (fallback when no categories)
-  const initialFocusTarget: "card" | "tag" | "category" | "nav" = hasValidSavedHomeFocus
-    ? "card"
-    : hasTagBar
-    ? "tag"
-    : categories.length > 0
-    ? "category"
-    : "nav";
+  //   2. Retry / Go-to-Settings action button on error or unconfigured server
+  //   3. Active tag chip (when tag bar is visible)
+  //   4. Selected category item (when sidebar has items)
+  //   5. Top nav active tab (fallback when no categories)
+  const initialFocusTarget: "card" | "statusAction" | "tag" | "category" | "nav" =
+    hasValidSavedHomeFocus
+      ? "card"
+      : shouldShowApiConfig || isApiConfigError || isContentError
+      ? "statusAction"
+      : hasTagBar
+      ? "tag"
+      : categories.length > 0
+      ? "category"
+      : "nav";
 
   useFocusEffect(
     useCallback(() => {
@@ -371,7 +518,6 @@ function HomeScreenInner() {
 
     if (selectedCategory.tags && !selectedCategory.tag) {
       const defaultTag = selectedCategory.tags[0];
-      setSelectedTag(defaultTag);
       selectCategory({ ...selectedCategory, tag: defaultTag });
       return;
     }
@@ -410,49 +556,111 @@ function HomeScreenInner() {
     }
   }, [loading, fadeAnim]);
 
-  // 有限預抓新 append 項目的海報（每批上限 20、僅 http/https、吞錯誤）
+  // 有限預抓即將顯示項目的海報（依目前視窗尾端或遊標推進，每批上限 20、不跳項、去重、吞錯誤）
   const prefetchedCategoryKeyRef = useRef<string>("");
-  const prefetchedIndexRef = useRef<number>(0);
+  const prefetchedCursorRef = useRef<number>(0);
+  const prefetchedUrlsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (prefetchedCategoryKeyRef.current !== homeRestoreKey) {
       prefetchedCategoryKeyRef.current = homeRestoreKey;
-      prefetchedIndexRef.current = 0;
+      prefetchedCursorRef.current = 0;
+      prefetchedUrlsRef.current.clear();
+      setVisibleWindowEndIndex(0);
     }
     if (loading || error || contentData.length === 0) return;
-    if (contentData.length <= prefetchedIndexRef.current) return;
 
-    const newItems = contentData.slice(prefetchedIndexRef.current);
-    prefetchedIndexRef.current = contentData.length;
+    // Reset cursor if list shrank (e.g. record deleted or category reloaded smaller)
+    if (contentData.length < prefetchedCursorRef.current) {
+      prefetchedCursorRef.current = 0;
+    }
 
     if (typeof Image?.prefetch !== "function") return;
-    const rawUrls = newItems
+
+    const upcomingCursor =
+      visibleWindowEndIndex > 0 && visibleWindowEndIndex < contentData.length
+        ? visibleWindowEndIndex
+        : prefetchedCursorRef.current;
+
+    const slice = selectUpcomingPosterSlice(
+      contentData,
+      upcomingCursor,
+      POSTER_PREFETCH_BATCH_SIZE
+    );
+    if (slice.items.length === 0) return;
+
+    if (upcomingCursor === prefetchedCursorRef.current) {
+      prefetchedCursorRef.current = slice.endIndex;
+    }
+
+    const rawUrls = slice.items
       .map((item) =>
         typeof item?.poster === "string" && item.poster.trim()
           ? api.getImageProxyUrl(item.poster)
           : ""
       )
-      .filter(Boolean);
+      .filter((url) => Boolean(url) && !prefetchedUrlsRef.current.has(url));
+
     const urlsToPrefetch = collectPrefetchablePosterUrls(rawUrls, POSTER_PREFETCH_BATCH_SIZE);
     for (const url of urlsToPrefetch) {
+      if (prefetchedUrlsRef.current.size > 400) {
+        prefetchedUrlsRef.current.clear();
+      }
+      prefetchedUrlsRef.current.add(url);
       try {
         Promise.resolve(Image.prefetch(url)).catch(() => {});
       } catch {
         // Fire-and-forget: swallow prefetch failures
       }
     }
-  }, [homeRestoreKey, contentData, loading, error]);
+  }, [homeRestoreKey, contentData, loading, error, visibleWindowEndIndex]);
 
-  const handleCategorySelect = (category: Category) => {
-    setSelectedTag(null);
-    selectCategory(category);
-  };
+  const handleCategorySelect = useCallback(
+    (category: Category) => {
+      if (isApiConfigError) {
+        useSettingsStore.getState().fetchServerConfig();
+      }
+      if (selectedCategory && selectedCategory.title === category.title) {
+        const sameCategory =
+          category.tags && selectedCategory.tag
+            ? { ...category, tag: selectedCategory.tag }
+            : category;
+        selectCategory(sameCategory);
+        return;
+      }
+      selectCategory(category);
+    },
+    [selectedCategory, isApiConfigError, selectCategory]
+  );
 
-  const handleTagSelect = (tag: string) => {
-    setSelectedTag(tag);
-    if (selectedCategory) {
+  const handleTagSelect = useCallback(
+    (tag: string) => {
+      if (!selectedCategory) return;
+      if (isApiConfigError) {
+        useSettingsStore.getState().fetchServerConfig();
+      }
       selectCategory({ ...selectedCategory, tag });
+    },
+    [selectedCategory, isApiConfigError, selectCategory]
+  );
+
+  const handleRetry = useCallback(() => {
+    if (isApiConfigError) {
+      useSettingsStore.getState().fetchServerConfig();
     }
-  };
+    fetchInitialData();
+  }, [isApiConfigError, fetchInitialData]);
+
+  const handleGoSettings = useCallback(() => {
+    router.push("/settings");
+  }, [router]);
+
+  const handleTvTagFocusIndex = useCallback((index: number) => {
+    tagListRef.current?.scrollToIndex({
+      index,
+      animated: true,
+      viewPosition: 0.5,
+    });
+  }, []);
 
   const resolveCardTypeName = useCallback(
     (item: RowItem): string | undefined => {
@@ -471,21 +679,6 @@ function HomeScreenInner() {
     },
     [selectedCategory]
   );
-
-  const shouldShowApiConfig = apiConfigStatus.needsConfiguration && selectedCategory && !selectedCategory.tags;
-  const isContainerTransition = Boolean(selectedCategory?.tags && !selectedCategory?.tag);
-  const isEmptyState =
-    !shouldShowApiConfig &&
-    !apiConfigStatus.isValidating &&
-    !(apiConfigStatus.error && !apiConfigStatus.isValid) &&
-    !loading &&
-    !error &&
-    !isContainerTransition &&
-    contentData.length === 0;
-
-  const activeTagKey = selectedTag || selectedCategory?.tag || selectedCategory?.tags?.[0];
-  const activeTagIndex =
-    selectedCategory?.tags && activeTagKey ? selectedCategory.tags.indexOf(activeTagKey) : -1;
 
   const updateMobileTagScrollHint = useCallback(() => {
     const contentW = mobileTagContentWidthRef.current;
@@ -574,7 +767,11 @@ function HomeScreenInner() {
   const activeTagHandle = activeTagKey ? tagHandles[activeTagKey] : undefined;
   const firstTagHandle = selectedCategory?.tags?.[0] ? tagHandles[selectedCategory.tags[0]] : undefined;
   const navHomeHandle = navHandles.home ?? navHandles.active;
-  const contentTarget = isEmptyState ? emptyRetryHandle : firstCardHandle;
+  const contentTarget = hasRenderableCards
+    ? firstCardHandle
+    : hasStatusAction
+    ? statusActionHandle
+    : undefined;
   const navDownTarget = hasTagBar
     ? activeTagHandle ?? firstTagHandle ?? contentTarget ?? selectedCategoryHandle
     : contentTarget ?? selectedCategoryHandle;
@@ -660,12 +857,32 @@ function HomeScreenInner() {
             style={{
               padding: spacing,
               textAlign: "center",
+              marginBottom: 16,
               color: isMobileLayout ? IOSTheme.colors.secondaryLabel : undefined,
               fontSize: isMobileLayout ? IOSTheme.typography.subhead.fontSize : undefined,
             }}
           >
             {getApiConfigErrorMessage(apiConfigStatus)}
           </ThemedText>
+          {isMobileLayout ? (
+            <TouchableOpacity
+              style={mobileStyles.retryPill}
+              activeOpacity={0.8}
+              onPress={handleGoSettings}
+            >
+              <Text style={mobileStyles.retryPillText}>前往設定</Text>
+            </TouchableOpacity>
+          ) : (
+            <StyledButton
+              ref={isTVLayout ? statusActionRef : undefined}
+              text="前往設定"
+              variant="primary"
+              hasTVPreferredFocus={isTVLayout && initialFocusTarget === "statusAction"}
+              nextFocusUp={isTVLayout ? gridTopTarget : undefined}
+              nextFocusLeft={isTVLayout ? selectedCategoryHandle : undefined}
+              onPress={handleGoSettings}
+            />
+          )}
         </View>
       );
     }
@@ -687,7 +904,7 @@ function HomeScreenInner() {
         </View>
       );
     }
-    if (apiConfigStatus.error && !apiConfigStatus.isValid) {
+    if (isApiConfigError) {
       return (
         <View style={[commonStyles.center, { flex: 1, paddingHorizontal: isMobileLayout ? 24 : 0 }]}>
           <ThemedText
@@ -706,24 +923,32 @@ function HomeScreenInner() {
             <TouchableOpacity
               style={mobileStyles.retryPill}
               activeOpacity={0.8}
-              onPress={() => fetchInitialData()}
+              onPress={handleRetry}
             >
               <Text style={mobileStyles.retryPillText}>重試</Text>
             </TouchableOpacity>
           ) : (
-            <StyledButton text="重試" variant="primary" onPress={() => fetchInitialData()} />
+            <StyledButton
+              ref={isTVLayout ? statusActionRef : undefined}
+              text="重試"
+              variant="primary"
+              hasTVPreferredFocus={isTVLayout && initialFocusTarget === "statusAction"}
+              nextFocusUp={isTVLayout ? gridTopTarget : undefined}
+              nextFocusLeft={isTVLayout ? selectedCategoryHandle : undefined}
+              onPress={handleRetry}
+            />
           )}
         </View>
       );
     }
-    if (loading || isContainerTransition) {
+    if (isContentLoading) {
       return (
         <View style={[commonStyles.center, { flex: 1 }]}>
           <ActivityIndicator size="large" color={accentColor} />
         </View>
       );
     }
-    if (error) {
+    if (isContentError) {
       return (
         <View style={[commonStyles.center, { flex: 1, paddingHorizontal: isMobileLayout ? 24 : 0 }]}>
           <ThemedText
@@ -742,12 +967,20 @@ function HomeScreenInner() {
             <TouchableOpacity
               style={mobileStyles.retryPill}
               activeOpacity={0.8}
-              onPress={() => fetchInitialData()}
+              onPress={handleRetry}
             >
               <Text style={mobileStyles.retryPillText}>重試</Text>
             </TouchableOpacity>
           ) : (
-            <StyledButton text="重試" variant="primary" onPress={() => fetchInitialData()} />
+            <StyledButton
+              ref={isTVLayout ? statusActionRef : undefined}
+              text="重試"
+              variant="primary"
+              hasTVPreferredFocus={isTVLayout && initialFocusTarget === "statusAction"}
+              nextFocusUp={isTVLayout ? gridTopTarget : undefined}
+              nextFocusLeft={isTVLayout ? selectedCategoryHandle : undefined}
+              onPress={handleRetry}
+            />
           )}
         </View>
       );
@@ -771,18 +1004,18 @@ function HomeScreenInner() {
             <TouchableOpacity
               style={mobileStyles.retryPill}
               activeOpacity={0.8}
-              onPress={() => fetchInitialData()}
+              onPress={handleRetry}
             >
               <Text style={mobileStyles.retryPillText}>重試</Text>
             </TouchableOpacity>
           ) : (
             <StyledButton
-              ref={isTVLayout ? emptyRetryRef : undefined}
+              ref={isTVLayout ? statusActionRef : undefined}
               text="重試"
               variant="primary"
               nextFocusUp={isTVLayout ? gridTopTarget : undefined}
               nextFocusLeft={isTVLayout ? selectedCategoryHandle : undefined}
-              onPress={() => fetchInitialData()}
+              onPress={handleRetry}
             />
           )}
         </View>
@@ -813,8 +1046,10 @@ function HomeScreenInner() {
           contentPaddingBottom={isTVLayout ? tvLayout.spacing.gridPaddingBottom : undefined}
           loading={loading}
           loadingMore={loadingMore}
+          hasMore={hasMore}
           error={error}
           onEndReached={loadMoreData}
+          onWindowChange={handleWindowChange}
           loadMoreThreshold={loadMoreThreshold}
           emptyMessage={selectedCategory?.tags ? "請選擇一個子分類" : "此分類目前沒有內容"}
           ListFooterComponent={renderFooter}
@@ -871,6 +1106,7 @@ function HomeScreenInner() {
                 const rightTarget = hasTagBar ? activeTagHandle ?? firstTagHandle : contentTarget;
                 return (
                   <TvCategoryItem
+                    category={item}
                     label={toDisplayLabel(item.title)}
                     isSelected={isSelected}
                     fontSize={tvLayout.typography.category}
@@ -881,7 +1117,7 @@ function HomeScreenInner() {
                     nextFocusLeft={selfHandle}
                     nextFocusRight={rightTarget}
                     registerNode={categoryRefFor(item.title)}
-                    onPress={() => handleCategorySelect(item)}
+                    onSelect={handleCategorySelect}
                   />
                 );
               }}
@@ -908,31 +1144,29 @@ function HomeScreenInner() {
                   ]}
                   onScrollToIndexFailed={handleTvTagScrollToIndexFailed}
                   renderItem={({ item, index }) => {
-                    const isSelected = (selectedTag || selectedCategory.tag) === item;
+                    const isSelected = activeTagKey === item;
                     const tagsList = selectedCategory.tags || [];
                     const prevTagHandle = index > 0 ? tagHandles[tagsList[index - 1]] : selectedCategoryHandle;
                     const nextTagHandle =
                       index < tagsList.length - 1 ? tagHandles[tagsList[index + 1]] : tagHandles[item];
                     return (
                       <TvTagChip
+                        tag={item}
+                        index={index}
                         label={toDisplayLabel(item)}
                         isSelected={isSelected}
                         fontSize={tvLayout.typography.tag}
                         lineHeight={tvLayout.typography.tagLineHeight}
-                        hasTVPreferredFocus={initialFocusTarget === "tag" && index === 0}
+                        hasTVPreferredFocus={
+                          initialFocusTarget === "tag" && index === preferredTagIndex
+                        }
                         nextFocusUp={navHomeHandle}
                         nextFocusDown={contentTarget}
                         nextFocusLeft={prevTagHandle}
                         nextFocusRight={nextTagHandle}
                         registerNode={tagRefFor(item)}
-                        onPress={() => handleTagSelect(item)}
-                        onFocus={() => {
-                          tagListRef.current?.scrollToIndex({
-                            index,
-                            animated: true,
-                            viewPosition: 0.5,
-                          });
-                        }}
+                        onSelect={handleTagSelect}
+                        onFocusIndex={handleTvTagFocusIndex}
                       />
                     );
                   }}
@@ -984,29 +1218,14 @@ function HomeScreenInner() {
               showsHorizontalScrollIndicator={false}
               keyExtractor={(item) => item.title}
               contentContainerStyle={mobileStyles.chipsContent}
-              renderItem={({ item }) => {
-                const isSelected = selectedCategory?.title === item.title;
-                return (
-                  <TouchableOpacity
-                    style={[mobileStyles.categoryPill, isSelected && mobileStyles.categoryPillSelected]}
-                    onPress={() => handleCategorySelect(item)}
-                    activeOpacity={0.75}
-                    hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: isSelected }}
-                  >
-                    <Text
-                      style={[
-                        mobileStyles.categoryPillText,
-                        isSelected && mobileStyles.categoryPillTextSelected,
-                      ]}
-                      numberOfLines={1}
-                    >
-                      {toDisplayLabel(item.title)}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              }}
+              renderItem={({ item }) => (
+                <MobileCategoryChip
+                  category={item}
+                  label={toDisplayLabel(item.title)}
+                  isSelected={selectedCategory?.title === item.title}
+                  onSelect={handleCategorySelect}
+                />
+              )}
             />
           </View>
 
@@ -1029,29 +1248,14 @@ function HomeScreenInner() {
                 scrollEventThrottle={16}
                 onScrollToIndexFailed={handleMobileTagScrollToIndexFailed}
                 contentContainerStyle={mobileStyles.chipsContent}
-                renderItem={({ item }) => {
-                  const isSelected = (selectedTag || selectedCategory.tag) === item;
-                  return (
-                    <TouchableOpacity
-                      style={[mobileStyles.tagPill, isSelected && mobileStyles.tagPillSelected]}
-                      onPress={() => handleTagSelect(item)}
-                      activeOpacity={0.75}
-                      hitSlop={{ top: 6, bottom: 6, left: 2, right: 2 }}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: isSelected }}
-                    >
-                      <Text
-                        style={[
-                          mobileStyles.tagPillText,
-                          isSelected && mobileStyles.tagPillTextSelected,
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {toDisplayLabel(item)}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                }}
+                renderItem={({ item }) => (
+                  <MobileTagChip
+                    tag={item}
+                    label={toDisplayLabel(item)}
+                    isSelected={activeTagKey === item}
+                    onSelect={handleTagSelect}
+                  />
+                )}
               />
               {showMobileTagScrollHint && (
                 <View style={mobileStyles.tagScrollHint} pointerEvents="none">
@@ -1211,7 +1415,7 @@ function HomeScreenInner() {
               <StyledButton
                 text={toDisplayLabel(item)}
                 onPress={() => handleTagSelect(item)}
-                isSelected={selectedTag === item}
+                isSelected={activeTagKey === item}
                 style={dynamicStyles.categoryButton}
                 textStyle={dynamicStyles.categoryText}
                 variant="ghost"

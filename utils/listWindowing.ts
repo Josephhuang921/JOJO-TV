@@ -5,6 +5,8 @@ export interface RenderWindowParams {
   totalRows: number;
   overscanRows: number;
   focusedRow?: number | null;
+  /** Maximum rows to expand from the visible window before re-anchoring around focusedRow. */
+  maxFocusExpansionRows?: number;
 }
 
 export interface RenderWindow {
@@ -15,6 +17,9 @@ export interface RenderWindow {
 }
 
 export const INITIAL_FALLBACK_ROWS = 12;
+export const DEFAULT_MAX_FOCUS_EXPANSION_ROWS = 16;
+export const MAX_PENDING_RESTORE_ATTEMPTS = 8;
+export const MAX_PENDING_RESTORE_AGE_MS = 5000;
 
 /**
  * Pure window calculation for manually windowed vertical grids.
@@ -23,6 +28,9 @@ export const INITIAL_FALLBACK_ROWS = 12;
  * - Always clamps to [0, totalRows].
  * - Covers visible rows ± overscanRows.
  * - Guarantees focusedRow (when provided and valid) is inside [startRow, endRow).
+ * - Bounds focusedRow expansion radius: if focusedRow is farther than maxFocusExpansionRows
+ *   from the visible window, re-anchors the window around focusedRow instead of creating
+ *   an unboundedly large window.
  * - Handles invalid geometry safely (rowPitch <= 0, viewportHeight <= 0, totalRows <= 0).
  */
 export function computeRenderWindow(params: RenderWindowParams): RenderWindow {
@@ -33,6 +41,7 @@ export function computeRenderWindow(params: RenderWindowParams): RenderWindow {
     totalRows,
     overscanRows,
     focusedRow,
+    maxFocusExpansionRows,
   } = params;
 
   const safeTotalRows =
@@ -46,6 +55,13 @@ export function computeRenderWindow(params: RenderWindowParams): RenderWindow {
     Number.isFinite(overscanRows) && overscanRows > 0
       ? Math.floor(overscanRows)
       : 0;
+
+  const safeMaxFocusExpansion =
+    typeof maxFocusExpansionRows === "number" &&
+    Number.isFinite(maxFocusExpansionRows) &&
+    maxFocusExpansionRows >= 0
+      ? Math.floor(maxFocusExpansionRows)
+      : DEFAULT_MAX_FOCUS_EXPANSION_ROWS;
 
   const hasValidFocusedRow =
     typeof focusedRow === "number" &&
@@ -84,6 +100,7 @@ export function computeRenderWindow(params: RenderWindowParams): RenderWindow {
   const lastVisibleRowExclusive = Math.ceil(
     (safeScrollOffset + viewportHeight) / rowPitch
   );
+  const visibleRowCount = Math.max(1, lastVisibleRowExclusive - firstVisibleRow);
 
   let startRow = Math.max(0, firstVisibleRow - safeOverscan);
   let endRow = Math.min(
@@ -99,13 +116,23 @@ export function computeRenderWindow(params: RenderWindowParams): RenderWindow {
     endRow = Math.min(safeTotalRows, startRow + 1);
   }
 
-  // Always guarantee focusedRow is inside [startRow, endRow).
+  // Always guarantee focusedRow is inside [startRow, endRow),
+  // but cap expansion radius so extreme focusedRow never produces a huge window.
   if (clampedFocusedRow !== undefined) {
     if (clampedFocusedRow < startRow) {
-      startRow = clampedFocusedRow;
-    }
-    if (clampedFocusedRow >= endRow) {
-      endRow = Math.min(safeTotalRows, clampedFocusedRow + 1);
+      if (startRow - clampedFocusedRow <= safeMaxFocusExpansion) {
+        startRow = clampedFocusedRow;
+      } else {
+        startRow = Math.max(0, clampedFocusedRow - safeOverscan);
+        endRow = Math.min(safeTotalRows, clampedFocusedRow + visibleRowCount + safeOverscan);
+      }
+    } else if (clampedFocusedRow >= endRow) {
+      if (clampedFocusedRow - (endRow - 1) <= safeMaxFocusExpansion) {
+        endRow = Math.min(safeTotalRows, clampedFocusedRow + 1);
+      } else {
+        startRow = Math.max(0, clampedFocusedRow - safeOverscan);
+        endRow = Math.min(safeTotalRows, clampedFocusedRow + visibleRowCount + safeOverscan);
+      }
     }
   }
 
@@ -128,4 +155,81 @@ export function clampRenderWindow(
   const rawEnd = Math.max(startRow + 1, Math.floor(window.endRow));
   const endRow = Math.min(safeTotalRows, rawEnd);
   return { startRow, endRow };
+}
+
+/**
+ * Determine whether a pending scroll/focus restore should be abandoned because
+ * it exceeded maximum retry attempts or maximum wait duration.
+ */
+export function shouldAbandonPendingRestore(
+  attempts: number,
+  createdAt: number,
+  now: number,
+  maxAttempts: number = MAX_PENDING_RESTORE_ATTEMPTS,
+  maxAgeMs: number = MAX_PENDING_RESTORE_AGE_MS
+): boolean {
+  if (!Number.isFinite(attempts) || attempts >= maxAttempts) {
+    return true;
+  }
+  if (!Number.isFinite(createdAt) || createdAt <= 0 || !Number.isFinite(now)) {
+    return true;
+  }
+  return now - createdAt >= maxAgeMs;
+}
+
+/**
+ * Return true only when ScrollView's scrollable range (contentHeight - viewportHeight)
+ * can actually reach targetOffset. Prevents prematurely clearing pending scroll restore
+ * before subsequent pages/spacers have expanded contentHeight.
+ */
+export function canReachScrollOffset(
+  contentHeight: number,
+  viewportHeight: number,
+  targetOffset: number,
+  tolerancePx: number = 1
+): boolean {
+  if (!Number.isFinite(targetOffset) || targetOffset <= 0) {
+    return true;
+  }
+  if (
+    !Number.isFinite(contentHeight) ||
+    contentHeight <= 0 ||
+    !Number.isFinite(viewportHeight) ||
+    viewportHeight <= 0
+  ) {
+    return false;
+  }
+  const maxScrollable = Math.max(0, contentHeight - viewportHeight);
+  return maxScrollable + tolerancePx >= targetOffset;
+}
+
+/**
+ * Decide whether pending scroll offset restoration should be cleared now:
+ * - Clear if targetOffset <= 0 or ScrollView can now reach targetOffset.
+ * - Clear if pending restore exceeded attempt/age limits (avoid getting stuck).
+ * - Keep pending otherwise so upcoming appends can complete the scroll restore.
+ */
+export function shouldClearPendingScrollOffset(params: {
+  contentHeight: number;
+  viewportHeight: number;
+  targetOffset: number;
+  attempts: number;
+  createdAt: number;
+  now: number;
+  maxAttempts?: number;
+  maxAgeMs?: number;
+}): boolean {
+  if (!Number.isFinite(params.targetOffset) || params.targetOffset <= 0) {
+    return true;
+  }
+  if (canReachScrollOffset(params.contentHeight, params.viewportHeight, params.targetOffset)) {
+    return true;
+  }
+  return shouldAbandonPendingRestore(
+    params.attempts,
+    params.createdAt,
+    params.now,
+    params.maxAttempts,
+    params.maxAgeMs
+  );
 }

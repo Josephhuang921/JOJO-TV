@@ -11,10 +11,42 @@ export const EPG_SOURCE_URL = "https://epg.pw/xmltv/epg_TW.xml";
 export const EPG_CACHE_KEY = "epgCache:v1";
 export const EPG_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const EPG_FETCH_TIMEOUT_MS = 20000; // 20 seconds
+export const EPG_MAX_BYTES = 30 * 1024 * 1024; // 30 MB stream safety limit
 export const EPG_MAX_PROGRAMMES_PER_CHANNEL = 60;
 export const EPG_WINDOW_PAST_MS = 0; // keep ongoing/future programmes (stop > now)
 export const EPG_WINDOW_FUTURE_MS = 12 * 60 * 60 * 1000; // now + 12h
 export const EPG_PARSE_YIELD_INTERVAL = 2000;
+export const EPG_RETRY_BASE_DELAY_MS = 30 * 1000; // 30s initial failure backoff
+export const EPG_RETRY_MAX_DELAY_MS = 5 * 60 * 1000; // 5min max backoff
+export const EPG_MAX_CONSECUTIVE_RETRIES = 6;
+
+/**
+ * Exponential backoff delay for failed EPG fetches (30s, 60s, 120s, 240s, capped at 5min).
+ */
+export function computeEpgRetryDelayMs(
+  failureCount: number,
+  baseMs: number = EPG_RETRY_BASE_DELAY_MS,
+  maxMs: number = EPG_RETRY_MAX_DELAY_MS
+): number {
+  const safeFailures =
+    Number.isFinite(failureCount) && failureCount > 0 ? Math.floor(failureCount) : 1;
+  const exp = Math.min(20, safeFailures - 1);
+  return Math.min(maxMs, baseMs * Math.pow(2, exp));
+}
+
+/**
+ * Return true when an EPG fetch timestamp has expired past its TTL (6h default).
+ */
+export function isEpgExpired(
+  fetchedAt: number,
+  now: number = Date.now(),
+  ttlMs: number = EPG_CACHE_TTL_MS
+): boolean {
+  if (!Number.isFinite(fetchedAt) || fetchedAt <= 0 || !Number.isFinite(now)) {
+    return true;
+  }
+  return now - fetchedAt >= ttlMs;
+}
 
 export const TVG_ID_EPG_ALIASES: Record<string, string[]> = {
   AXNAsia: ["AXN"],
@@ -258,30 +290,46 @@ function buildNormalizedToCanonical(wantedDisplayNames: Set<string>): Map<string
   return normalizedToCanonical;
 }
 
+function findFirstTagIndex(xmlText: string, openToken: string): number {
+  let pos = 0;
+  while (pos < xmlText.length) {
+    const idx = xmlText.indexOf(openToken, pos);
+    if (idx === -1) return -1;
+    const end = idx + openToken.length;
+    if (isTagBoundaryChar(xmlText[end])) {
+      return idx;
+    }
+    pos = end;
+  }
+  return -1;
+}
+
 function scanXmltvChannels(
   xmlText: string,
   wantedDisplayNames: Set<string>,
-  normalizedToCanonical: Map<string, string>
+  normalizedToCanonical: Map<string, string>,
+  scanLimit: number = xmlText.length
 ): Map<string, string[]> {
   const xmltvIdToWanted = new Map<string, string[]>();
+  const limit = Math.min(scanLimit, xmlText.length);
   let pos = 0;
   const chClose = "</channel>";
-  while (pos < xmlText.length) {
+  while (pos < limit) {
     const openIdx = xmlText.indexOf("<channel", pos);
-    if (openIdx === -1) break;
+    if (openIdx === -1 || openIdx >= limit) break;
     const openEnd = openIdx + 8;
     if (!isTagBoundaryChar(xmlText[openEnd])) {
       pos = openEnd;
       continue;
     }
     const gtIdx = xmlText.indexOf(">", openEnd);
-    if (gtIdx === -1) break;
+    if (gtIdx === -1 || gtIdx >= limit) break;
     if (isSelfClosingTag(xmlText, openEnd, gtIdx)) {
       pos = gtIdx + 1;
       continue;
     }
     const closeIdx = xmlText.indexOf(chClose, gtIdx + 1);
-    if (closeIdx === -1) break;
+    if (closeIdx === -1 || closeIdx >= limit) break;
 
     const attrs = xmlText.slice(openEnd, gtIdx);
     const channelId = getXmlAttr(attrs, "id");
@@ -370,12 +418,18 @@ export function parseXmltvProgrammes(
   if (!xmlText || !wantedDisplayNames || wantedDisplayNames.size === 0) {
     return result;
   }
-  if (xmlText.indexOf("<channel") === -1 || xmlText.indexOf("<programme") === -1) {
+  const firstProgrammeIdx = findFirstTagIndex(xmlText, "<programme");
+  if (firstProgrammeIdx === -1 || xmlText.indexOf("<channel") === -1) {
     return result;
   }
 
   const normalizedToCanonical = buildNormalizedToCanonical(wantedDisplayNames);
-  const xmltvIdToWanted = scanXmltvChannels(xmlText, wantedDisplayNames, normalizedToCanonical);
+  const xmltvIdToWanted = scanXmltvChannels(
+    xmlText,
+    wantedDisplayNames,
+    normalizedToCanonical,
+    firstProgrammeIdx
+  );
   if (xmltvIdToWanted.size === 0) {
     return result;
   }
@@ -383,7 +437,7 @@ export function parseXmltvProgrammes(
   const windowStart = now - EPG_WINDOW_PAST_MS;
   const windowEnd = now + EPG_WINDOW_FUTURE_MS;
   const progClose = "</programme>";
-  let pos = 0;
+  let pos = firstProgrammeIdx;
 
   while (pos < xmlText.length) {
     const openIdx = xmlText.indexOf("<programme", pos);
@@ -433,12 +487,18 @@ export async function parseXmltvProgrammesAsync(
   if (!xmlText || !wantedDisplayNames || wantedDisplayNames.size === 0) {
     return result;
   }
-  if (xmlText.indexOf("<channel") === -1 || xmlText.indexOf("<programme") === -1) {
+  const firstProgrammeIdx = findFirstTagIndex(xmlText, "<programme");
+  if (firstProgrammeIdx === -1 || xmlText.indexOf("<channel") === -1) {
     return result;
   }
 
   const normalizedToCanonical = buildNormalizedToCanonical(wantedDisplayNames);
-  const xmltvIdToWanted = scanXmltvChannels(xmlText, wantedDisplayNames, normalizedToCanonical);
+  const xmltvIdToWanted = scanXmltvChannels(
+    xmlText,
+    wantedDisplayNames,
+    normalizedToCanonical,
+    firstProgrammeIdx
+  );
   if (xmltvIdToWanted.size === 0) {
     return result;
   }
@@ -447,7 +507,7 @@ export async function parseXmltvProgrammesAsync(
   const windowEnd = now + EPG_WINDOW_FUTURE_MS;
   const progClose = "</programme>";
   const safeYieldInterval = yieldInterval > 0 ? yieldInterval : EPG_PARSE_YIELD_INTERVAL;
-  let pos = 0;
+  let pos = firstProgrammeIdx;
   let scanned = 0;
 
   while (pos < xmlText.length) {
@@ -586,13 +646,20 @@ function mapProgrammesToChannels(
 
 // ==================== Cache & Fetch Wrapper ====================
 
+interface InFlightEpgRequest {
+  promise: Promise<Map<string, EpgProgramme[]>>;
+  coveredNames: Set<string>;
+}
+
 let memoryCache: EpgCachePayload | null = null;
-let inFlightFetch: Promise<Map<string, EpgProgramme[]>> | null = null;
+const activeInFlightRequests: InFlightEpgRequest[] = [];
 
 function isCacheFresh(payload: EpgCachePayload | null, now: number): payload is EpgCachePayload {
   if (
     !payload ||
     typeof payload.fetchedAt !== "number" ||
+    !Number.isFinite(payload.fetchedAt) ||
+    payload.fetchedAt <= 0 ||
     !payload.programmesByName ||
     typeof payload.programmesByName !== "object" ||
     !Array.isArray(payload.coveredNames)
@@ -602,8 +669,7 @@ function isCacheFresh(payload: EpgCachePayload | null, now: number): payload is 
   return now - payload.fetchedAt < EPG_CACHE_TTL_MS && now >= payload.fetchedAt - 60_000;
 }
 
-function cacheCoversChannels(payload: EpgCachePayload, channels: Channel[]): boolean {
-  const coveredSet = new Set(payload.coveredNames);
+function setCoversChannels(coveredSet: Set<string>, channels: Channel[]): boolean {
   for (const ch of channels) {
     for (const cand of getChannelEpgCandidates(ch)) {
       const norm = normalizeChannelName(cand);
@@ -613,6 +679,10 @@ function cacheCoversChannels(payload: EpgCachePayload, channels: Channel[]): boo
     }
   }
   return true;
+}
+
+function cacheCoversChannels(payload: EpgCachePayload, channels: Channel[]): boolean {
+  return setCoversChannels(new Set(payload.coveredNames), channels);
 }
 
 function collectNormalizedNames(names: Iterable<string>): string[] {
@@ -645,22 +715,76 @@ function mapToNormalizedRecord(map: Map<string, EpgProgramme[]>): Record<string,
   return rec;
 }
 
+function isValidProgrammeItem(item: unknown): item is EpgProgramme {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const p = item as Record<string, unknown>;
+  return (
+    typeof p.title === "string" &&
+    p.title.length > 0 &&
+    typeof p.start === "number" &&
+    Number.isFinite(p.start) &&
+    typeof p.stop === "number" &&
+    Number.isFinite(p.stop) &&
+    p.stop > p.start
+  );
+}
+
+/**
+ * Read and sanitize cached EPG payload entry-by-entry so a single corrupt channel
+ * or programme entry is skipped instead of invalidating the entire cache.
+ */
 async function readCacheFromStorage(): Promise<EpgCachePayload | null> {
   try {
     const raw = await AsyncStorage.getItem(EPG_CACHE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as EpgCachePayload;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (
       !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
       typeof parsed.fetchedAt !== "number" ||
+      !Number.isFinite(parsed.fetchedAt) ||
+      parsed.fetchedAt <= 0 ||
       !parsed.programmesByName ||
       typeof parsed.programmesByName !== "object" ||
-      !Array.isArray(parsed.coveredNames) ||
-      parsed.coveredNames.some((n) => typeof n !== "string")
+      Array.isArray(parsed.programmesByName) ||
+      !Array.isArray(parsed.coveredNames)
     ) {
       return null;
     }
-    return parsed;
+
+    const sanitizedCoveredNames: string[] = [];
+    const seenCovered = new Set<string>();
+    for (const entry of parsed.coveredNames) {
+      if (typeof entry === "string" && entry.length > 0 && !seenCovered.has(entry)) {
+        seenCovered.add(entry);
+        sanitizedCoveredNames.push(entry);
+      }
+    }
+
+    const sanitizedProgrammes: Record<string, EpgProgramme[]> = {};
+    for (const [key, list] of Object.entries(parsed.programmesByName as Record<string, unknown>)) {
+      if (!key || !Array.isArray(list)) continue;
+      const validList: EpgProgramme[] = [];
+      for (const item of list) {
+        if (isValidProgrammeItem(item)) {
+          validList.push({
+            title: item.title,
+            start: item.start,
+            stop: item.stop,
+          });
+        }
+      }
+      if (validList.length > 0) {
+        sanitizedProgrammes[key] = validList;
+      }
+    }
+
+    return {
+      fetchedAt: parsed.fetchedAt,
+      coveredNames: sanitizedCoveredNames,
+      programmesByName: sanitizedProgrammes,
+    };
   } catch {
     return null;
   }
@@ -674,16 +798,112 @@ function writeCacheToStorageSilent(payload: EpgCachePayload): void {
   }
 }
 
+function estimateUtf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+async function readEpgResponseWithLimit(
+  resp: Response,
+  maxBytes: number,
+  controller: AbortController | null
+): Promise<string | null> {
+  const contentLengthHeader = resp.headers?.get?.("content-length");
+  if (contentLengthHeader) {
+    const declaredBytes = parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+      try {
+        controller?.abort();
+      } catch {
+        // Ignore abort errors
+      }
+      return null;
+    }
+  }
+
+  const body = (resp as unknown as {
+    body?: {
+      getReader?: () => {
+        read: () => Promise<{ done: boolean; value?: Uint8Array }>;
+        cancel?: () => Promise<unknown>;
+      };
+    };
+  }).body;
+
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+    let totalBytes = 0;
+    let text = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          try {
+            await reader.cancel?.();
+          } catch {
+            // Ignore cancel errors
+          }
+          try {
+            controller?.abort();
+          } catch {
+            // Ignore abort errors
+          }
+          return null;
+        }
+        if (decoder) {
+          text += decoder.decode(value, { stream: true });
+        } else {
+          text += String.fromCharCode(...Array.from(value));
+        }
+      }
+      if (decoder) {
+        text += decoder.decode();
+      }
+      return text;
+    } catch {
+      try {
+        await reader.cancel?.();
+      } catch {
+        // Ignore cancel errors
+      }
+      return null;
+    }
+  }
+
+  const text = await resp.text();
+  if (!text || estimateUtf8ByteLength(text) > maxBytes) {
+    return null;
+  }
+  return text;
+}
+
 export interface FetchEpgOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  maxBytes?: number;
   now?: number;
   forceRefresh?: boolean;
 }
 
 /**
  * Fetch and parse XMLTV EPG data for the given channels, with 6h memory + AsyncStorage cache.
- * Never throws: returns an empty Map on network/parse/timeout errors.
+ * Never throws: returns an empty Map on network/parse/timeout/size-limit errors.
  */
 export async function fetchEpgForChannels(
   channels: Channel[],
@@ -710,13 +930,20 @@ export async function fetchEpgForChannels(
     }
   }
 
-  if (inFlightFetch) {
-    const fetchedMap = await inFlightFetch;
-    return mapProgrammesToChannels(channels, fetchedMap);
+  // Only coalesce onto an in-flight fetch whose coveredNames superset covers ALL requested channels
+  if (!forceRefresh) {
+    const coveringInFlight = activeInFlightRequests.find((req) =>
+      setCoversChannels(req.coveredNames, channels)
+    );
+    if (coveringInFlight) {
+      const fetchedMap = await coveringInFlight.promise;
+      return mapProgrammesToChannels(channels, fetchedMap);
+    }
   }
 
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? EPG_FETCH_TIMEOUT_MS;
+  const maxBytes = options.maxBytes ?? EPG_MAX_BYTES;
 
   const wantedDisplayNames = new Set<string>();
   for (const aliases of Object.values(TVG_ID_EPG_ALIASES)) {
@@ -727,8 +954,15 @@ export async function fetchEpgForChannels(
       wantedDisplayNames.add(cand);
     }
   }
+  const normalizedWanted = collectNormalizedNames(wantedDisplayNames);
+  const coveredSet = new Set(normalizedWanted);
 
-  inFlightFetch = (async (): Promise<Map<string, EpgProgramme[]>> => {
+  const requestEntry: InFlightEpgRequest = {
+    coveredNames: coveredSet,
+    promise: Promise.resolve(new Map()),
+  };
+
+  requestEntry.promise = (async (): Promise<Map<string, EpgProgramme[]>> => {
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
     try {
@@ -747,17 +981,31 @@ export async function fetchEpgForChannels(
       if (!resp || !resp.ok) {
         return new Map();
       }
-      const xmlText = await resp.text();
+      const xmlText = await readEpgResponseWithLimit(resp, maxBytes, controller);
       if (!xmlText) {
         return new Map();
       }
 
       const parsedMap = await parseXmltvProgrammesAsync(xmlText, wantedDisplayNames, now);
       if (parsedMap.size > 0) {
+        const freshParsedRecord = mapToNormalizedRecord(parsedMap);
+        let mergedCovered = normalizedWanted;
+        let mergedProgrammes = freshParsedRecord;
+
+        // Merge with existing fresh cache (unless forceRefresh) so concurrent requests for
+        // disjoint channel sets preserve each other's cached entries.
+        if (!forceRefresh && isCacheFresh(memoryCache, now)) {
+          mergedCovered = Array.from(new Set([...memoryCache.coveredNames, ...normalizedWanted]));
+          mergedProgrammes = {
+            ...memoryCache.programmesByName,
+            ...freshParsedRecord,
+          };
+        }
+
         const payload: EpgCachePayload = {
           fetchedAt: now,
-          coveredNames: collectNormalizedNames(wantedDisplayNames),
-          programmesByName: mapToNormalizedRecord(parsedMap),
+          coveredNames: mergedCovered,
+          programmesByName: mergedProgrammes,
         };
         memoryCache = payload;
         writeCacheToStorageSilent(payload);
@@ -769,11 +1017,15 @@ export async function fetchEpgForChannels(
       if (timerId !== null) {
         clearTimeout(timerId);
       }
-      inFlightFetch = null;
+      const idx = activeInFlightRequests.indexOf(requestEntry);
+      if (idx >= 0) {
+        activeInFlightRequests.splice(idx, 1);
+      }
     }
   })();
 
-  const fetchedMap = await inFlightFetch;
+  activeInFlightRequests.push(requestEntry);
+  const fetchedMap = await requestEntry.promise;
   return mapProgrammesToChannels(channels, fetchedMap);
 }
 
@@ -782,5 +1034,5 @@ export async function fetchEpgForChannels(
  */
 export function _resetEpgMemoryCache(): void {
   memoryCache = null;
-  inFlightFetch = null;
+  activeInFlightRequests.length = 0;
 }

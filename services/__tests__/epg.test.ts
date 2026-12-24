@@ -15,14 +15,19 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 
 import {
   EPG_CACHE_KEY,
+  EPG_CACHE_TTL_MS,
   EPG_MAX_PROGRAMMES_PER_CHANNEL,
+  EPG_RETRY_BASE_DELAY_MS,
+  EPG_RETRY_MAX_DELAY_MS,
   EPG_WINDOW_FUTURE_MS,
   EPG_WINDOW_PAST_MS,
   _resetEpgMemoryCache,
+  computeEpgRetryDelayMs,
   decodeXmlEntities,
   fetchEpgForChannels,
   getChannelEpgCandidates,
   getNowNext,
+  isEpgExpired,
   normalizeChannelName,
   parseXmltvProgrammes,
   parseXmltvProgrammesAsync,
@@ -336,5 +341,158 @@ describe("fetchEpgForChannels caching and fallback", () => {
     });
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(afterLegacy.get(sampleChannels[0].id)?.[0].title).toBe("華視晨間新聞");
+  });
+
+  it("computes exponential EPG failure retry backoff capped at max delay and detects TTL expiry", () => {
+    expect(computeEpgRetryDelayMs(1)).toBe(EPG_RETRY_BASE_DELAY_MS);
+    expect(computeEpgRetryDelayMs(2)).toBe(EPG_RETRY_BASE_DELAY_MS * 2);
+    expect(computeEpgRetryDelayMs(3)).toBe(EPG_RETRY_BASE_DELAY_MS * 4);
+    expect(computeEpgRetryDelayMs(4)).toBe(EPG_RETRY_BASE_DELAY_MS * 8);
+    expect(computeEpgRetryDelayMs(5)).toBe(EPG_RETRY_MAX_DELAY_MS);
+    expect(computeEpgRetryDelayMs(10)).toBe(EPG_RETRY_MAX_DELAY_MS);
+
+    expect(isEpgExpired(0, NOW)).toBe(true);
+    expect(isEpgExpired(NOW, NOW + EPG_CACHE_TTL_MS - 1)).toBe(false);
+    expect(isEpgExpired(NOW, NOW + EPG_CACHE_TTL_MS)).toBe(true);
+  });
+
+  it("coalesces concurrent in-flight requests only when covered, and never loses disjoint channel sets", async () => {
+    const chA: Channel = {
+      id: "http://example.com/customA.m3u8",
+      name: "自訂台A",
+      url: "http://example.com/customA.m3u8",
+      logo: "",
+      group: "自訂",
+    };
+    const chB: Channel = {
+      id: "http://example.com/customB.m3u8",
+      name: "自訂台B",
+      url: "http://example.com/customB.m3u8",
+      logo: "",
+      group: "自訂",
+    };
+    const xmlBoth = `<tv>
+  <channel id="a"><display-name>自訂台A</display-name></channel>
+  <channel id="b"><display-name>自訂台B</display-name></channel>
+  <programme channel="a" start="20261224093000 +0800" stop="20261224103000 +0800"><title>節目A</title></programme>
+  <programme channel="b" start="20261224093000 +0800" stop="20261224103000 +0800"><title>節目B</title></programme>
+</tv>`;
+
+    const resolvers: (() => void)[] = [];
+    const fetchMock = jest.fn(
+      () =>
+        new Promise((resolve) => {
+          resolvers.push(() =>
+            resolve({
+              ok: true,
+              headers: { get: () => null },
+              text: async () => xmlBoth,
+            })
+          );
+        })
+    ) as unknown as typeof fetch;
+
+    // Start fetch for chA
+    const pA1 = fetchEpgForChannels([chA], { fetchImpl: fetchMock, now: NOW });
+    // Concurrent fetch for same chA -> MUST coalesce onto pA1 (still 1 fetch)
+    const pA2 = fetchEpgForChannels([chA], { fetchImpl: fetchMock, now: NOW });
+    // Concurrent fetch for disjoint chB -> NOT covered by pA1, must fetch separately
+    const pB = fetchEpgForChannels([chB], { fetchImpl: fetchMock, now: NOW });
+
+    // Wait a tick so AsyncStorage read completes and fetches are registered
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    resolvers.forEach((r) => r());
+    const [resA1, resA2, resB] = await Promise.all([pA1, pA2, pB]);
+
+    expect(resA1.get(chA.id)?.[0].title).toBe("節目A");
+    expect(resA2.get(chA.id)?.[0].title).toBe("節目A");
+    expect(resB.get(chB.id)?.[0].title).toBe("節目B");
+
+    // Subsequent request for both chA & chB hits merged cache with 0 extra fetches
+    const mergedHit = await fetchEpgForChannels([chA, chB], { fetchImpl: fetchMock, now: NOW + 1000 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(mergedHit.get(chA.id)?.[0].title).toBe("節目A");
+    expect(mergedHit.get(chB.id)?.[0].title).toBe("節目B");
+  });
+
+  it("validates cached entries individually, skipping bad entries without invalidating the whole cache", async () => {
+    mockStorage.set(
+      EPG_CACHE_KEY,
+      JSON.stringify({
+        fetchedAt: NOW,
+        coveredNames: ["華視", 123, null, "", "cts"],
+        programmesByName: {
+          華視: [
+            { title: "好節目", start: NOW - 1000, stop: NOW + 3600_000 },
+            { title: "", start: NOW, stop: NOW + 1000 }, // invalid empty title
+            { title: "倒轉時間", start: NOW + 5000, stop: NOW + 1000 }, // invalid stop <= start
+            null,
+          ],
+          壞頻道: "not-an-array",
+        },
+      })
+    );
+
+    const fetchMock = jest.fn() as unknown as typeof fetch;
+    const res = await fetchEpgForChannels(sampleChannels, {
+      fetchImpl: fetchMock,
+      now: NOW + 60_000,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(res.get(sampleChannels[0].id)).toEqual([
+      { title: "好節目", start: NOW - 1000, stop: NOW + 3600_000 },
+    ]);
+  });
+
+  it("aborts EPG stream fetch immediately when response exceeds maxBytes", async () => {
+    const cancelSpy = jest.fn(async () => undefined);
+    let readCalls = 0;
+    let aborted = false;
+    const chunk = new Uint8Array(64).fill(60);
+
+    const streamFetch = jest.fn(async (_url: string, init?: RequestInit) => {
+      init?.signal?.addEventListener("abort", () => {
+        aborted = true;
+      });
+      return {
+        ok: true,
+        headers: { get: () => null },
+        body: {
+          getReader: () => ({
+            read: async () => {
+              readCalls += 1;
+              if (readCalls <= 10) return { done: false, value: chunk };
+              return { done: true, value: undefined };
+            },
+            cancel: cancelSpy,
+          }),
+        },
+      };
+    }) as unknown as typeof fetch;
+
+    const result = await fetchEpgForChannels(sampleChannels, {
+      fetchImpl: streamFetch,
+      maxBytes: 100,
+      now: NOW,
+    });
+    expect(result.size).toBe(0);
+    expect(readCalls).toBe(2);
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(aborted).toBe(true);
+  });
+
+  it("stops channel scanning at the first <programme> element", () => {
+    const xml = `<tv>
+  <channel id="1"><display-name>華視</display-name></channel>
+  <programme channel="1" start="20261224093000 +0800" stop="20261224103000 +0800"><title>華視節目</title></programme>
+  <channel id="late"><display-name>延後頻道</display-name></channel>
+  <programme channel="late" start="20261224093000 +0800" stop="20261224103000 +0800"><title>不應被掃到</title></programme>
+</tv>`;
+
+    const map = parseXmltvProgrammes(xml, new Set(["華視", "延後頻道"]), NOW);
+    expect(map.get("華視")?.[0].title).toBe("華視節目");
+    expect(map.has("延後頻道")).toBe(false);
   });
 });

@@ -12,7 +12,17 @@ import {
   RenderWindow,
   clampRenderWindow,
   computeRenderWindow,
+  shouldAbandonPendingRestore,
+  shouldClearPendingScrollOffset,
 } from "@/utils/listWindowing";
+import {
+  LoadMoreGuardState,
+  canTriggerLoadMore,
+  createLoadMoreGuardState,
+  markLoadMoreFinished,
+  markLoadMoreStarted,
+  resetLoadMoreHeightGuard,
+} from "@/utils/homePagination";
 
 export const CUSTOM_SCROLL_FOOTER_HEIGHT = 76;
 export const WINDOW_OVERSCAN_ROWS = 3;
@@ -50,9 +60,12 @@ interface CustomScrollViewProps {
   contentPaddingBottom?: number;
   loading?: boolean;
   loadingMore?: boolean;
+  hasMore?: boolean;
   error?: string | null;
-  onEndReached?: () => void;
+  onEndReached?: () => void | Promise<void>;
   loadMoreThreshold?: number;
+  /** Optional callback invoked when the active render window changes (used for upcoming poster prefetch). */
+  onWindowChange?: (info: { startRow: number; endRow: number; columns: number }) => void;
   emptyMessage?: string;
   ListFooterComponent?: React.ComponentType<any> | React.ReactElement | null;
   /** Stable identifier used to persist/restore scroll offset and focused item across navigation. */
@@ -101,9 +114,11 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
   contentPaddingBottom: propPadBottom,
   loading = false,
   loadingMore = false,
+  hasMore = true,
   error = null,
   onEndReached,
   loadMoreThreshold = 200,
+  onWindowChange,
   emptyMessage = "暫無內容",
   ListFooterComponent,
   restoreKey,
@@ -130,12 +145,16 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
   const contentHeightRef = useRef(0);
   const pendingRestoreOffsetRef = useRef<number | null>(null);
   const pendingRestoreFocusKeyRef = useRef<string | null>(null);
+  const pendingRestoreCreatedAtRef = useRef<number>(0);
+  const pendingRestoreOffsetAttemptsRef = useRef<number>(0);
+  const pendingRestoreMissingAttemptsRef = useRef<number>(0);
   const restoreFocusRetriesRef = useRef(0);
   const [restoreFocusRetryTick, setRestoreFocusRetryTick] = useState(0);
   const lastRestoredKeyRef = useRef<string | null>(null);
   const lastRestoreSignalRef = useRef<number>(focusRestoreSignal);
   const lastScrollSaveTimeRef = useRef(0);
-  const lastEndReachedHeightRef = useRef<number>(-1);
+  const loadMoreGuardRef = useRef<LoadMoreGuardState>(createLoadMoreGuardState());
+  const isMountedRef = useRef(true);
   const lastFirstItemHandleRef = useRef<number | undefined>(undefined);
   const preferredFocusArmedRef = useRef<boolean>(true);
   const [preferredFocusArmed, setPreferredFocusArmed] = useState<boolean>(true);
@@ -149,7 +168,8 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
   const commonStyles = getCommonResponsiveStyles(responsiveConfig);
   const { deviceType } = responsiveConfig;
   const isMobile = deviceType === "mobile";
-  const shouldWindow = deviceType === "tv" || deviceType === "tablet";
+  // Enable manual windowing on all form factors (TV, tablet, mobile); TV focus logic remains strictly TV-only.
+  const shouldWindow = true;
 
   const tvLayout = useMemo(
     () => computeTvLayout(responsiveConfig.screenWidth, responsiveConfig.screenHeight),
@@ -333,13 +353,25 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (flushHandlesTimerRef.current !== null) {
         clearTimeout(flushHandlesTimerRef.current);
         flushHandlesTimerRef.current = null;
       }
     };
   }, []);
+
+  // Clear reported firstCardHandle when the list becomes empty, loading, or errored
+  useEffect(() => {
+    if (loading || error || data.length === 0) {
+      if (lastFirstItemHandleRef.current !== undefined) {
+        lastFirstItemHandleRef.current = undefined;
+        latestConfigRef.current.onFirstItemHandle?.(undefined);
+      }
+    }
+  }, [loading, error, data.length]);
 
   const updateWindowIfChanged = useCallback((nextWindow: RenderWindow) => {
     const current = renderWindowRef.current;
@@ -394,7 +426,7 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
 
   const handleFocusEdgeCheck = useCallback(
     (row: number) => {
-      if (!shouldWindow) return;
+      if (!shouldWindow || deviceType !== "tv") return;
       const currentTotalRows = Math.ceil(dataLengthRef.current / effectiveColumnsRef.current);
       if (currentTotalRows <= 0) return;
       const current = renderWindowRef.current;
@@ -413,7 +445,7 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
       };
       updateWindowIfChanged(nextWindow);
     },
-    [shouldWindow, updateWindowIfChanged]
+    [shouldWindow, deviceType, updateWindowIfChanged]
   );
 
   const disarmPreferredFocusRef = useRef(disarmPreferredFocus);
@@ -464,6 +496,12 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
     if (!cb) {
       cb = () => {
         disarmPreferredFocusRef.current();
+        // If user moved focus manually to a different item, stop waiting to restore the old pending key
+        if (pendingRestoreFocusKeyRef.current && pendingRestoreFocusKeyRef.current !== itemKey) {
+          pendingRestoreFocusKeyRef.current = null;
+          restoreFocusRetriesRef.current = 0;
+          pendingRestoreMissingAttemptsRef.current = 0;
+        }
         focusedKeyRef.current = itemKey;
         const meta = itemMetaRef.current.get(itemKey);
         if (meta) {
@@ -693,15 +731,35 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
     const targetOffset = pendingRestoreOffsetRef.current;
     if (targetOffset === null || targetOffset <= 0) {
       pendingRestoreOffsetRef.current = null;
+      pendingRestoreOffsetAttemptsRef.current = 0;
       return;
     }
     if (contentHeightRef.current <= 0) {
       return;
     }
+    pendingRestoreOffsetAttemptsRef.current += 1;
     scrollViewRef.current?.scrollTo({ y: targetOffset, animated: false });
-    scrollOffsetRef.current = targetOffset;
-    if (contentHeightRef.current >= targetOffset) {
+
+    const viewportH = layoutHeightRef.current;
+    if (viewportH > 0) {
+      const maxScrollable = Math.max(0, contentHeightRef.current - viewportH);
+      scrollOffsetRef.current = Math.min(targetOffset, maxScrollable);
+    } else {
+      scrollOffsetRef.current = targetOffset;
+    }
+
+    if (
+      shouldClearPendingScrollOffset({
+        contentHeight: contentHeightRef.current,
+        viewportHeight: viewportH,
+        targetOffset,
+        attempts: pendingRestoreOffsetAttemptsRef.current,
+        createdAt: pendingRestoreCreatedAtRef.current,
+        now: Date.now(),
+      })
+    ) {
       pendingRestoreOffsetRef.current = null;
+      pendingRestoreOffsetAttemptsRef.current = 0;
     }
   }, []);
 
@@ -709,14 +767,35 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
     const targetKey = pendingRestoreFocusKeyRef.current;
     if (!targetKey || loading) return;
 
-    // Do not fall back to the first item when the target is missing;
-    // once data finishes loading, clear the pending restore and leave focus untouched.
-    const targetIndex = itemKeys.indexOf(targetKey);
-    if (data.length === 0 || targetIndex < 0) {
+    const now = Date.now();
+    if (error) {
       pendingRestoreFocusKeyRef.current = null;
       restoreFocusRetriesRef.current = 0;
+      pendingRestoreMissingAttemptsRef.current = 0;
       return;
     }
+
+    // If target isn't in itemKeys yet (e.g., waiting for paginated append), keep pending
+    // until bounded retry count or max wait time expires.
+    const targetIndex = itemKeys.indexOf(targetKey);
+    if (data.length === 0 || targetIndex < 0) {
+      pendingRestoreMissingAttemptsRef.current += 1;
+      if (
+        shouldAbandonPendingRestore(
+          pendingRestoreMissingAttemptsRef.current,
+          pendingRestoreCreatedAtRef.current,
+          now
+        )
+      ) {
+        pendingRestoreFocusKeyRef.current = null;
+        restoreFocusRetriesRef.current = 0;
+        pendingRestoreMissingAttemptsRef.current = 0;
+      }
+      return;
+    }
+
+    // Target exists in itemKeys; reset missing-item counter.
+    pendingRestoreMissingAttemptsRef.current = 0;
 
     const node = itemRefs.current.get(targetKey);
     if (node && typeof node.focus === "function") {
@@ -728,7 +807,13 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
 
     // Target exists in data but is not mounted yet (outside render window).
     // Expand the window first and retry focus after the next render.
-    if (shouldWindow && restoreFocusRetriesRef.current < MAX_RESTORE_FOCUS_RETRIES) {
+    const expired = shouldAbandonPendingRestore(
+      restoreFocusRetriesRef.current,
+      pendingRestoreCreatedAtRef.current,
+      now,
+      MAX_RESTORE_FOCUS_RETRIES
+    );
+    if (shouldWindow && !expired) {
       const targetRow = Math.floor(targetIndex / effectiveColumns);
       focusedRowRef.current = targetRow;
       focusedKeyRef.current = targetKey;
@@ -743,11 +828,11 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
       updateWindowIfChanged(nextWindow);
       restoreFocusRetriesRef.current += 1;
       setRestoreFocusRetryTick((t) => t + 1);
-    } else if (restoreFocusRetriesRef.current >= MAX_RESTORE_FOCUS_RETRIES) {
+    } else {
       pendingRestoreFocusKeyRef.current = null;
       restoreFocusRetriesRef.current = 0;
     }
-  }, [loading, data.length, itemKeys, shouldWindow, effectiveColumns, updateWindowIfChanged]);
+  }, [loading, error, data.length, itemKeys, shouldWindow, effectiveColumns, updateWindowIfChanged]);
 
   // Queue restoration when restoreKey changes or when returning to the screen
   useEffect(() => {
@@ -766,6 +851,9 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
     const state = useListStateStore.getState().getListState(restoreKey);
     pendingRestoreOffsetRef.current = state.scrollOffset > 0 ? state.scrollOffset : null;
     pendingRestoreFocusKeyRef.current = state.focusedKey;
+    pendingRestoreCreatedAtRef.current = Date.now();
+    pendingRestoreOffsetAttemptsRef.current = 0;
+    pendingRestoreMissingAttemptsRef.current = 0;
     restoreFocusRetriesRef.current = 0;
 
     if (shouldWindow && totalRows > 0) {
@@ -811,12 +899,30 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
     attemptRestoreFocus,
   ]);
 
-  // Re-attempt queued restoration when data finishes loading
+  // Re-attempt queued restoration when data finishes loading or appends new pages
   useEffect(() => {
     if (loading) return;
-    if (data.length === 0) {
+    if (error) {
+      pendingRestoreOffsetRef.current = null;
       pendingRestoreFocusKeyRef.current = null;
+      pendingRestoreOffsetAttemptsRef.current = 0;
+      pendingRestoreMissingAttemptsRef.current = 0;
       restoreFocusRetriesRef.current = 0;
+      return;
+    }
+    if (data.length === 0) {
+      if (
+        pendingRestoreFocusKeyRef.current &&
+        shouldAbandonPendingRestore(
+          pendingRestoreMissingAttemptsRef.current,
+          pendingRestoreCreatedAtRef.current,
+          Date.now()
+        )
+      ) {
+        pendingRestoreFocusKeyRef.current = null;
+        pendingRestoreMissingAttemptsRef.current = 0;
+        restoreFocusRetriesRef.current = 0;
+      }
       return;
     }
     if (pendingRestoreOffsetRef.current === null && pendingRestoreFocusKeyRef.current === null) {
@@ -829,7 +935,7 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
       }
     }, 80);
     return () => clearTimeout(timer);
-  }, [loading, data.length, deviceType, attemptRestoreScroll, attemptRestoreFocus]);
+  }, [loading, error, data.length, deviceType, attemptRestoreScroll, attemptRestoreFocus]);
 
   // Retry focus restore after expanding the render window for an unmounted target item.
   useEffect(() => {
@@ -852,19 +958,38 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
 
   const maybeTriggerEndReached = useCallback(
     (nextContentHeight?: number) => {
-      if (!onEndReached || loadingMore || loading || data.length === 0) return;
+      if (!onEndReached || !hasMore || loadingMore || loading || data.length === 0) return;
       const contentH = nextContentHeight ?? contentHeightRef.current;
       const layoutH = layoutHeightRef.current;
       if (contentH <= 0 || layoutH <= 0) return;
-      if (contentH === lastEndReachedHeightRef.current) return;
 
       const isCloseToBottom = layoutH + scrollOffsetRef.current >= contentH - loadMoreThreshold;
-      if (isCloseToBottom) {
-        lastEndReachedHeightRef.current = contentH;
-        onEndReached();
+      if (!isCloseToBottom) {
+        loadMoreGuardRef.current = resetLoadMoreHeightGuard(loadMoreGuardRef.current);
+        return;
       }
+
+      const now = Date.now();
+      if (!canTriggerLoadMore(loadMoreGuardRef.current, { contentHeight: contentH, now })) {
+        return;
+      }
+
+      const lengthBefore = dataLengthRef.current;
+      loadMoreGuardRef.current = markLoadMoreStarted(loadMoreGuardRef.current, contentH);
+      Promise.resolve()
+        .then(() => onEndReached())
+        .catch(() => {
+          // Caller handles error reporting; guard still resets in finally
+        })
+        .finally(() => {
+          if (!isMountedRef.current) return;
+          loadMoreGuardRef.current = markLoadMoreFinished(loadMoreGuardRef.current, {
+            dataLengthChanged: dataLengthRef.current > lengthBefore,
+            now: Date.now(),
+          });
+        });
     },
-    [onEndReached, loadingMore, loading, data.length, loadMoreThreshold]
+    [onEndReached, hasMore, loadingMore, loading, data.length, loadMoreThreshold]
   );
 
   const handleScroll = useCallback(
@@ -932,14 +1057,48 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
     [maybeTriggerEndReached, shouldWindow, deviceType, updateWindowIfChanged]
   );
 
+  const handleScrollBeginDrag = useCallback(() => {
+    // User manually started dragging: cancel pending scroll restore so we never fight user input
+    pendingRestoreOffsetRef.current = null;
+    pendingRestoreOffsetAttemptsRef.current = 0;
+  }, []);
+
   const handleScrollEnd = useCallback(() => {
     persistCurrentState();
   }, [persistCurrentState]);
 
   // Reset end-reached height guard when the list key or size changes (allows retrying after items append)
   useEffect(() => {
-    lastEndReachedHeightRef.current = -1;
-  }, [restoreKey, data.length]);
+    loadMoreGuardRef.current = createLoadMoreGuardState();
+  }, [restoreKey]);
+
+  useEffect(() => {
+    loadMoreGuardRef.current = resetLoadMoreHeightGuard(loadMoreGuardRef.current);
+  }, [data.length]);
+
+  // Also ensure guard clears when loadingMore finishes
+  const prevLoadingMoreRef = useRef(loadingMore);
+  useEffect(() => {
+    const wasLoadingMore = prevLoadingMoreRef.current;
+    prevLoadingMoreRef.current = loadingMore;
+    if (wasLoadingMore && !loadingMore && loadMoreGuardRef.current.inFlight) {
+      loadMoreGuardRef.current = markLoadMoreFinished(loadMoreGuardRef.current, {
+        dataLengthChanged: false,
+        now: Date.now(),
+      });
+    }
+  }, [loadingMore]);
+
+  // Notify parent when active render window changes (used for upcoming poster prefetch)
+  useEffect(() => {
+    if (!onWindowChange || totalRows === 0) return;
+    const clamped = clampRenderWindow(renderWindow, totalRows);
+    onWindowChange({
+      startRow: clamped.startRow,
+      endRow: clamped.endRow,
+      columns: effectiveColumns,
+    });
+  }, [onWindowChange, renderWindow, totalRows, effectiveColumns]);
 
   const handleContentSizeChange = useCallback(
     (_w: number, h: number) => {
@@ -955,16 +1114,20 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
   );
 
   const scrollToTop = useCallback(() => {
+    pendingRestoreOffsetRef.current = null;
+    pendingRestoreFocusKeyRef.current = null;
+    pendingRestoreOffsetAttemptsRef.current = 0;
+    pendingRestoreMissingAttemptsRef.current = 0;
     if (shouldWindow) {
       const currentTotalRows = Math.ceil(dataLengthRef.current / effectiveColumnsRef.current);
-      focusedRowRef.current = 0;
+      focusedRowRef.current = deviceType === "tv" ? 0 : null;
       const topWindow = computeRenderWindow({
         scrollOffset: 0,
         viewportHeight: layoutHeightRef.current,
         rowPitch: rowPitchRef.current,
         totalRows: currentTotalRows,
         overscanRows: WINDOW_OVERSCAN_ROWS,
-        focusedRow: 0,
+        focusedRow: deviceType === "tv" ? 0 : undefined,
       });
       updateWindowIfChanged(topWindow);
     }
@@ -973,13 +1136,15 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
     if (restoreKey) {
       useListStateStore.getState().saveScrollOffset(restoreKey, 0);
     }
-    const firstKey = itemKeys[0];
-    if (firstKey) {
-      setTimeout(() => {
-        itemRefs.current.get(firstKey)?.focus?.();
-      }, 350);
+    if (deviceType === "tv") {
+      const firstKey = itemKeys[0];
+      if (firstKey) {
+        setTimeout(() => {
+          itemRefs.current.get(firstKey)?.focus?.();
+        }, 350);
+      }
     }
-  }, [shouldWindow, restoreKey, itemKeys, updateWindowIfChanged]);
+  }, [shouldWindow, deviceType, restoreKey, itemKeys, updateWindowIfChanged]);
 
   const renderFooter = () => {
     if (ListFooterComponent) {
@@ -1061,6 +1226,7 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
         contentContainerStyle={dynamicStyles.listContent}
         onLayout={handleScrollViewLayout}
         onScroll={handleScroll}
+        onScrollBeginDrag={handleScrollBeginDrag}
         onScrollEndDrag={handleScrollEnd}
         onMomentumScrollEnd={handleScrollEnd}
         onContentSizeChange={handleContentSizeChange}

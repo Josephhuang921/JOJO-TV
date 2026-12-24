@@ -32,6 +32,69 @@ const stablePrioritizeAdFilterSources = <T extends { source_name?: string }>(
     .map((entry) => entry.item);
 };
 
+export const FAILED_SOURCE_ACTIVE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+export interface FailedSourceInfo {
+  source: string;
+  failedAt: number;
+  reason: string;
+}
+
+export type SourceFailureStatus = "active" | "stale" | null;
+
+/**
+ * Parse numeric vertical resolution height (in pixels) for sorting.
+ * Recognizes explicit WxH ("3840x2160"), numeric heights ("2160p", "1440p", "1080p",
+ * "720p", "608p", "540p", "480p", "360p"), and standard shorthands (4K/UHD, 2K/QHD, FHD, HD, SD).
+ */
+export function parseResolutionHeight(resolution?: string | null): number {
+  if (!resolution || typeof resolution !== "string") return 0;
+  const trimmed = resolution.trim();
+  if (!trimmed) return 0;
+
+  const dimMatch = trimmed.match(/\b\d{3,4}\s*[xX×]\s*(\d{3,4})\b/);
+  if (dimMatch) {
+    const h = parseInt(dimMatch[1], 10);
+    return Number.isFinite(h) && h > 0 ? h : 0;
+  }
+
+  const numericMatch = trimmed.match(/\b(\d{3,4})\s*[pPiI]?\b/);
+  if (numericMatch) {
+    const h = parseInt(numericMatch[1], 10);
+    return Number.isFinite(h) && h > 0 ? h : 0;
+  }
+
+  const upper = trimmed.toUpperCase();
+  if (/\b(4K|UHD)\b/.test(upper)) return 2160;
+  if (/\b(2K|QHD)\b/.test(upper)) return 1440;
+  if (/\bFHD\b/.test(upper)) return 1080;
+  if (/\bHD\b/.test(upper)) return 720;
+  if (/\bSD\b/.test(upper)) return 480;
+  return 0;
+}
+
+/**
+ * Classify a source's failure state:
+ * - "active": failed within FAILED_SOURCE_ACTIVE_TTL_MS (10 min) -> show "失效", skip in auto-switch
+ * - "stale": failed >= 10 min ago -> show "曾失敗", eligible for auto-switch after fresh sources
+ * - null: no failure recorded
+ */
+export function getSourceFailureStatus(
+  source: string,
+  failedSources: Set<string>,
+  failedSourceDetails: Record<string, FailedSourceInfo>,
+  now = Date.now()
+): SourceFailureStatus {
+  if (!failedSources.has(source)) {
+    return null;
+  }
+  const info = failedSourceDetails[source];
+  if (info && Number.isFinite(info.failedAt)) {
+    return now - info.failedAt < FAILED_SOURCE_ACTIVE_TTL_MS ? "active" : "stale";
+  }
+  return "active";
+}
+
 export type SearchResultWithResolution = SearchResult & { resolution?: string | null };
 
 interface DetailState {
@@ -39,19 +102,26 @@ interface DetailState {
   searchResults: SearchResultWithResolution[];
   sources: { source: string; source_name: string; resolution: string | null | undefined }[];
   detail: SearchResultWithResolution | null;
+  isDetailUserSelected: boolean;
   loading: boolean;
   error: string | null;
   allSourcesLoaded: boolean;
   controller: AbortController | null;
   isFavorited: boolean;
-  failedSources: Set<string>; // 记录失败的source列表
+  failedSources: Set<string>; // 记录失败的source列表（向后兼容）
+  failedSourceDetails: Record<string, FailedSourceInfo>; // 记录失败时间与原因
 
   init: (q: string, preferredSource?: string, id?: string) => Promise<void>;
-  setDetail: (detail: SearchResultWithResolution) => Promise<void>;
+  setDetail: (detail: SearchResultWithResolution, options?: { userSelected?: boolean }) => Promise<void>;
   abort: () => void;
   toggleFavorite: () => Promise<void>;
-  markSourceAsFailed: (source: string, reason: string) => void;
-  getNextAvailableSource: (currentSource: string, episodeIndex: number) => SearchResultWithResolution | null;
+  markSourceAsFailed: (source: string, reason: string, now?: number) => void;
+  clearFailedSource: (source: string) => void;
+  getNextAvailableSource: (
+    currentSource: string,
+    episodeIndex: number,
+    now?: number
+  ) => SearchResultWithResolution | null;
 }
 
 const useDetailStore = create<DetailState>((set, get) => ({
@@ -59,12 +129,14 @@ const useDetailStore = create<DetailState>((set, get) => ({
   searchResults: [],
   sources: [],
   detail: null,
+  isDetailUserSelected: false,
   loading: true,
   error: null,
   allSourcesLoaded: false,
   controller: null,
   isFavorited: false,
   failedSources: new Set(),
+  failedSourceDetails: {},
 
   init: async (q, preferredSource, id) => {
     const perfStart = performance.now();
@@ -82,10 +154,12 @@ const useDetailStore = create<DetailState>((set, get) => ({
       loading: true,
       searchResults: [],
       detail: null,
+      isDetailUserSelected: false,
       error: null,
       allSourcesLoaded: false,
       controller: newController,
       failedSources: new Set(),
+      failedSourceDetails: {},
     });
 
     const { videoSource } = useSettingsStore.getState();
@@ -138,6 +212,11 @@ const useDetailStore = create<DetailState>((set, get) => ({
             })
           : stablePrioritizeAdFilterSources(combinedResults, adFilterEnabled);
 
+        const nextDetail =
+          state.isDetailUserSelected && state.detail
+            ? finalResults.find((r) => r.source === state.detail?.source) ?? state.detail
+            : finalResults[0] ?? null;
+
         return {
           searchResults: finalResults,
           sources: finalResults.map((r) => ({
@@ -145,7 +224,7 @@ const useDetailStore = create<DetailState>((set, get) => ({
             source_name: r.source_name,
             resolution: r.resolution,
           })),
-          detail: state.detail ?? finalResults[0] ?? null,
+          detail: nextDetail,
         };
       });
     };
@@ -358,11 +437,24 @@ const useDetailStore = create<DetailState>((set, get) => ({
     }
   },
 
-  setDetail: async (detail) => {
-    set({ detail });
+  setDetail: async (detail, options) => {
+    const userSelected = options?.userSelected ?? true;
+    set({ detail, isFavorited: false, isDetailUserSelected: userSelected });
     const { source, id } = detail;
-    const isFavorited = await FavoriteManager.isFavorited(source, id.toString());
-    set({ isFavorited });
+    const idStr = id != null ? id.toString() : "";
+    try {
+      const isFavorited = await FavoriteManager.isFavorited(source, idStr);
+      const current = get().detail;
+      if (current && current.source === source && (current.id != null ? current.id.toString() : "") === idStr) {
+        set({ isFavorited: Boolean(isFavorited) });
+      }
+    } catch (error) {
+      logger.warn(`[WARN] setDetail failed to check favorite status, degrading to false:`, error);
+      const current = get().detail;
+      if (current && current.source === source && (current.id != null ? current.id.toString() : "") === idStr) {
+        set({ isFavorited: false });
+      }
+    }
   },
 
   abort: () => {
@@ -388,30 +480,52 @@ const useDetailStore = create<DetailState>((set, get) => ({
     set({ isFavorited: newIsFavorited });
   },
 
-  markSourceAsFailed: (source: string, reason: string) => {
-    const { failedSources } = get();
+  markSourceAsFailed: (source: string, reason: string, now = Date.now()) => {
+    const { failedSources, failedSourceDetails } = get();
     const newFailedSources = new Set(failedSources);
     newFailedSources.add(source);
+    const newFailedSourceDetails: Record<string, FailedSourceInfo> = {
+      ...failedSourceDetails,
+      [source]: {
+        source,
+        failedAt: now,
+        reason,
+      },
+    };
     
     logger.warn(`[SOURCE_FAILED] Marking source "${source}" as failed due to: ${reason}`);
     logger.info(`[SOURCE_FAILED] Total failed sources: ${newFailedSources.size}`);
     
-    set({ failedSources: newFailedSources });
+    set({ failedSources: newFailedSources, failedSourceDetails: newFailedSourceDetails });
   },
 
-  getNextAvailableSource: (currentSource: string, episodeIndex: number) => {
-    const { searchResults, failedSources } = get();
+  clearFailedSource: (source: string) => {
+    if (!source) return;
+    const { failedSources, failedSourceDetails } = get();
+    if (!failedSources.has(source) && !(source in failedSourceDetails)) {
+      return;
+    }
+    const newFailedSources = new Set(failedSources);
+    newFailedSources.delete(source);
+    const newFailedSourceDetails = { ...failedSourceDetails };
+    delete newFailedSourceDetails[source];
+    logger.info(`[SOURCE_RECOVERED] Clearing failed mark for source "${source}"`);
+    set({ failedSources: newFailedSources, failedSourceDetails: newFailedSourceDetails });
+  },
+
+  getNextAvailableSource: (currentSource: string, episodeIndex: number, now = Date.now()) => {
+    const { searchResults, failedSources, failedSourceDetails } = get();
     
     logger.info(`[SOURCE_SELECTION] Looking for alternative to "${currentSource}" for episode ${episodeIndex + 1}`);
     logger.info(`[SOURCE_SELECTION] Failed sources: [${Array.from(failedSources).join(', ')}]`);
     
-    // 过滤掉当前source和已失败的sources
-    const availableSources = searchResults.filter(result => 
-      result.source !== currentSource && 
-      !failedSources.has(result.source) &&
-      result.episodes && 
-      result.episodes.length > episodeIndex
-    );
+    // 过滤掉当前source和仍在有效期（10分钟）内失败的sources；超过10分钟的"曾失败"源可被重新考虑（排在未失败源之后）
+    const availableSources = searchResults.filter((result) => {
+      if (result.source === currentSource) return false;
+      if (!result.episodes || result.episodes.length <= episodeIndex) return false;
+      const status = getSourceFailureStatus(result.source, failedSources, failedSourceDetails, now);
+      return status !== "active";
+    });
     
     logger.info(`[SOURCE_SELECTION] Available sources: ${availableSources.length}`);
     availableSources.forEach(source => {
@@ -423,22 +537,23 @@ const useDetailStore = create<DetailState>((set, get) => ({
       return null;
     }
     
-    // 排序鍵：可去廣告層級（廣告過濾開啟時）> 健康分桶（健康排序開啟時）> 解析度 > 原序
+    // 排序鍵：未失敗優先於曾失敗 > 可去廣告層級（廣告過濾開啟時）> 健康分桶（健康排序開啟時）> 解析度數值高度 > 原序
     const settings = useSettingsStore.getState();
     const adFilterEnabled = Boolean(settings.adFilterEnabled);
     const healthEnabled = settings.sourceHealthSortingEnabled !== false;
     const healthMap = healthEnabled ? getCachedSourceHealthMap() : {};
-    const resolutionPriority = (res: string) => {
-      if (res.includes('1080')) return 4;
-      if (res.includes('720')) return 3;
-      if (res.includes('480')) return 2;
-      if (res.includes('360')) return 1;
-      return 0;
-    };
 
     const sortedSources = availableSources
-      .map((item, idx) => ({ item, idx }))
+      .map((item, idx) => ({
+        item,
+        idx,
+        staleFailed:
+          getSourceFailureStatus(item.source, failedSources, failedSourceDetails, now) === "stale",
+      }))
       .sort((a, b) => {
+        if (a.staleFailed !== b.staleFailed) {
+          return a.staleFailed ? 1 : -1;
+        }
         if (adFilterEnabled) {
           const aFriendly = isAdFilterFriendlySource(a.item.source_name);
           const bFriendly = isAdFilterFriendlySource(b.item.source_name);
@@ -448,15 +563,15 @@ const useDetailStore = create<DetailState>((set, get) => ({
         }
         if (healthEnabled) {
           const healthDiff =
-            getHealthBucket(healthMap[b.item.source]) -
-            getHealthBucket(healthMap[a.item.source]);
+            getHealthBucket(healthMap[b.item.source], now) -
+            getHealthBucket(healthMap[a.item.source], now);
           if (healthDiff !== 0) {
             return healthDiff;
           }
         }
         const resDiff =
-          resolutionPriority(b.item.resolution || '') -
-          resolutionPriority(a.item.resolution || '');
+          parseResolutionHeight(b.item.resolution) -
+          parseResolutionHeight(a.item.resolution);
         if (resDiff !== 0) {
           return resDiff;
         }

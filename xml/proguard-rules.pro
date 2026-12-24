@@ -23,3 +23,7 @@
 -keepclassmembers class * extends expo.modules.av.player.PlayerData {
     public int getAudioSessionId();
 }
+
+# CompositeTrustManager invoked via reflection from expo-av SharedCookiesDataSourceFactory
+-keep class com.oriontv.network.CompositeTrustManager { *; }
+-keep class com.oriontv.network.CompositeTrustManager$Companion { *; }

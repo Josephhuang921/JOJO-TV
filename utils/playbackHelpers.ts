@@ -61,3 +61,32 @@ export function normalizePlayableUri(url: string | undefined | null): string | n
   const trimmed = url.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
+
+/**
+ * Identity key for PlayScreen's loadVideo effect.
+ * Intentionally excludes `title` because `title` is display-only and changing it
+ * (e.g. when detail metadata loads or switches sources) must NOT reset playback/watchdog.
+ */
+export function buildPlayLoadEffectKey(params: {
+  source?: string;
+  id?: string;
+  episodeIndex: number;
+  position?: number;
+}): string {
+  return `${params.source ?? ""}|${params.id ?? ""}|${params.episodeIndex}|${params.position ?? ""}`;
+}
+
+export const LIVE_MAX_RECONNECT_ATTEMPTS = 3;
+export const LIVE_RECONNECT_BASE_DELAY_MS = 1000;
+export const LIVE_RECONNECT_MAX_DELAY_MS = 8000;
+
+/**
+ * Bounded exponential backoff delay for live-stream automatic reconnect attempts.
+ */
+export function getLiveReconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  return Math.min(
+    LIVE_RECONNECT_MAX_DELAY_MS,
+    LIVE_RECONNECT_BASE_DELAY_MS * Math.pow(2, safeAttempt)
+  );
+}

@@ -83,7 +83,7 @@ describe("JOJO TV v5 inline-ref loop prevention and rename checks", () => {
     expect(stringsXml).toContain('<string name="app_name">JOJO TV</string>');
 
     const buildGradle = readRepoFile("android/app/build.gradle");
-    expect(buildGradle).toContain("versionCode 17");
+    expect(buildGradle).toContain("versionCode 18");
     expect(buildGradle).toContain("applicationId 'com.oriontv'");
     expect(buildGradle).toContain('versionName "1.3.14"');
 
@@ -94,9 +94,9 @@ describe("JOJO TV v5 inline-ref loop prevention and rename checks", () => {
     expect(sidebar).toContain(">JOJO TV<");
     expect(sidebar).not.toContain(">OrionTV<");
 
-    expect(readRepoFile("app/settings.tsx")).toContain("JOJO TV 改版 v17（基於 1.3.14）");
+    expect(readRepoFile("app/settings.tsx")).toContain("JOJO TV 改版 v18（基於 1.3.14）");
     expect(readRepoFile("components/settings/UpdateSection.tsx")).toContain(
-      "JOJO TV 改版 v17（基於 1.3.14）"
+      "JOJO TV 改版 v18（基於 1.3.14）"
     );
   });
 });

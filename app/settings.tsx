@@ -44,8 +44,13 @@ function isSectionItem(
 }
 
 export default function SettingsScreen() {
-  const { loadSettings, saveSettings, setApiBaseUrl, setM3uUrl } = useSettingsStore();
-  const { lastMessage, targetPage, clearMessage } = useRemoteControlStore();
+  const loadSettings = useSettingsStore((s) => s.loadSettings);
+  const saveSettings = useSettingsStore((s) => s.saveSettings);
+  const setApiBaseUrl = useSettingsStore((s) => s.setApiBaseUrl);
+  const setM3uUrl = useSettingsStore((s) => s.setM3uUrl);
+  const lastMessage = useRemoteControlStore((s) => s.lastMessage);
+  const targetPage = useRemoteControlStore((s) => s.targetPage);
+  const clearMessage = useRemoteControlStore((s) => s.clearMessage);
   const backgroundColor = useThemeColor({}, "background");
   const insets = useSafeAreaInsets();
 
@@ -278,7 +283,7 @@ export default function SettingsScreen() {
       {/* 版本資訊 Grouped Card */}
       <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
       <View style={mobileSettingsStyles.versionCard}>
-        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v17（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v18（基於 1.3.14）</Text>
         <Text style={mobileSettingsStyles.versionSub}>
           自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
         </Text>
@@ -419,7 +424,7 @@ export default function SettingsScreen() {
         <View style={isTV ? dynamicStyles.tvContentWidth : dynamicStyles.scrollView}>
           <View style={dynamicStyles.versionBanner}>
             <ThemedText style={dynamicStyles.versionBannerText}>
-              JOJO TV 改版 v17（基於 1.3.14）
+              JOJO TV 改版 v18（基於 1.3.14）
             </ThemedText>
             <ThemedText style={dynamicStyles.versionBannerSub}>
               自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）

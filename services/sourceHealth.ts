@@ -6,6 +6,8 @@ export const MAX_SOURCE_HEALTH_ENTRIES = 100;
 export const SOURCE_HEALTH_HALF_LIFE_DAYS = 14;
 export const SOURCE_HEALTH_MIN_EFFECTIVE_SAMPLES = 3;
 export const SOURCE_HEALTH_NEUTRAL_SCORE = 50;
+export const SOURCE_HEALTH_SUCCESS_MIN_PLAY_MS = 5000;
+export const MAX_FUTURE_TIMESTAMP_DRIFT_MS = 5 * 60 * 1000; // 5 minutes tolerance
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const LATENCY_BEST_MS = 3000;
@@ -67,15 +69,38 @@ export function createEmptyHealthRecord(
   };
 }
 
+export function clampFutureTimestamp(ts: number, now = Date.now()): number {
+  if (!Number.isFinite(ts) || ts <= 0) return 0;
+  const maxAllowed = now + MAX_FUTURE_TIMESTAMP_DRIFT_MS;
+  return ts > maxAllowed ? maxAllowed : ts;
+}
+
+function clampNullableFutureTimestamp(ts: number | null, now = Date.now()): number | null {
+  if (ts === null || !Number.isFinite(ts) || ts <= 0) return null;
+  const maxAllowed = now + MAX_FUTURE_TIMESTAMP_DRIFT_MS;
+  return ts > maxAllowed ? maxAllowed : ts;
+}
+
 /**
  * Exponential time decay with 14-day half-life: old counts * 0.5^(ageDays / 14).
  * Latency totals and sample counts decay together so average latency stays unbiased.
+ * Future timestamps beyond now + MAX_FUTURE_TIMESTAMP_DRIFT_MS are clamped so decay
+ * cannot be frozen indefinitely by a bad system clock.
  */
 export function applyDecay(record: SourceHealthRecord, now = Date.now()): SourceHealthRecord {
-  if (!record.updatedAt || !Number.isFinite(record.updatedAt) || now <= record.updatedAt) {
-    return { ...record };
+  const clampedUpdatedAt = clampFutureTimestamp(record.updatedAt, now);
+  const clampedLastSuccessAt = clampNullableFutureTimestamp(record.lastSuccessAt, now);
+  const clampedLastFailureAt = clampNullableFutureTimestamp(record.lastFailureAt, now);
+
+  if (!clampedUpdatedAt || !Number.isFinite(clampedUpdatedAt) || now <= clampedUpdatedAt) {
+    return {
+      ...record,
+      updatedAt: clampedUpdatedAt,
+      lastSuccessAt: clampedLastSuccessAt,
+      lastFailureAt: clampedLastFailureAt,
+    };
   }
-  const ageDays = (now - record.updatedAt) / MS_PER_DAY;
+  const ageDays = (now - clampedUpdatedAt) / MS_PER_DAY;
   const factor = Math.pow(0.5, ageDays / SOURCE_HEALTH_HALF_LIFE_DAYS);
   return {
     ...record,
@@ -86,6 +111,8 @@ export function applyDecay(record: SourceHealthRecord, now = Date.now()): Source
     otherFailure: record.otherFailure * factor,
     totalLatencyMs: record.totalLatencyMs * factor,
     latencySamples: record.latencySamples * factor,
+    lastSuccessAt: clampedLastSuccessAt,
+    lastFailureAt: clampedLastFailureAt,
     updatedAt: now,
   };
 }
@@ -224,14 +251,17 @@ export function buildHealthSnapshot(
 let cachedMap: SourceHealthMap | null = null;
 let loadPromise: Promise<SourceHealthMap> | null = null;
 let cacheEpoch = 0;
+let lastPersistPromise: Promise<void> = Promise.resolve();
 
-function sanitizeStoredRecord(raw: unknown, key: string): SourceHealthRecord | null {
+function sanitizeStoredRecord(raw: unknown, key: string, now = Date.now()): SourceHealthRecord | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
   const num = (v: unknown): number =>
     typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
-  const nullableNum = (v: unknown): number | null =>
-    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+  const nullableTimestamp = (v: unknown): number | null => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return null;
+    return clampFutureTimestamp(v, now);
+  };
 
   return {
     source: typeof r.source === "string" && r.source ? r.source : key,
@@ -243,13 +273,13 @@ function sanitizeStoredRecord(raw: unknown, key: string): SourceHealthRecord | n
     otherFailure: num(r.otherFailure),
     totalLatencyMs: num(r.totalLatencyMs),
     latencySamples: num(r.latencySamples),
-    lastSuccessAt: nullableNum(r.lastSuccessAt),
-    lastFailureAt: nullableNum(r.lastFailureAt),
-    updatedAt: num(r.updatedAt),
+    lastSuccessAt: nullableTimestamp(r.lastSuccessAt),
+    lastFailureAt: nullableTimestamp(r.lastFailureAt),
+    updatedAt: clampFutureTimestamp(num(r.updatedAt), now),
   };
 }
 
-export function loadSourceHealth(): Promise<SourceHealthMap> {
+export function loadSourceHealth(now = Date.now()): Promise<SourceHealthMap> {
   if (cachedMap !== null) {
     return Promise.resolve(cachedMap);
   }
@@ -274,7 +304,7 @@ export function loadSourceHealth(): Promise<SourceHealthMap> {
       }
       const loaded: SourceHealthMap = {};
       for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-        const sanitized = sanitizeStoredRecord(value, key);
+        const sanitized = sanitizeStoredRecord(value, key, now);
         if (sanitized) {
           loaded[sanitized.source] = sanitized;
         }
@@ -303,8 +333,12 @@ export function getCachedSourceHealthMap(): SourceHealthMap {
   return cachedMap ?? {};
 }
 
-function persistMapFireAndForget(map: SourceHealthMap): void {
-  AsyncStorage.setItem(SOURCE_HEALTH_STORAGE_KEY, JSON.stringify(map)).catch(() => {});
+function persistMapFireAndForget(map: SourceHealthMap, expectedEpoch: number): void {
+  if (cacheEpoch !== expectedEpoch) {
+    return;
+  }
+  const snapshot = JSON.stringify(map);
+  lastPersistPromise = AsyncStorage.setItem(SOURCE_HEALTH_STORAGE_KEY, snapshot).catch(() => {});
 }
 
 export async function recordSourceSuccess(
@@ -314,9 +348,13 @@ export async function recordSourceSuccess(
   now = Date.now()
 ): Promise<void> {
   if (!source) return;
+  const epochAtStart = cacheEpoch;
   try {
     if (cachedMap === null) {
-      await loadSourceHealth();
+      await loadSourceHealth(now);
+    }
+    if (cacheEpoch !== epochAtStart) {
+      return;
     }
     const latestMap = cachedMap ?? {};
     const existing = latestMap[source];
@@ -331,15 +369,15 @@ export async function recordSourceSuccess(
       success: base.success + 1,
       totalLatencyMs: hasValidLatency ? base.totalLatencyMs + latencyMs : base.totalLatencyMs,
       latencySamples: hasValidLatency ? base.latencySamples + 1 : base.latencySamples,
-      lastSuccessAt: Math.max(base.lastSuccessAt || 0, now),
-      updatedAt: Math.max(base.updatedAt || 0, now),
+      lastSuccessAt: clampFutureTimestamp(Math.max(base.lastSuccessAt || 0, now), now),
+      updatedAt: clampFutureTimestamp(Math.max(base.updatedAt || 0, now), now),
     };
 
     cachedMap = pruneHealthMap({
       ...latestMap,
       [source]: updated,
     });
-    persistMapFireAndForget(cachedMap);
+    persistMapFireAndForget(cachedMap, epochAtStart);
   } catch {
     // Silent failure: never block or break playback
   }
@@ -352,9 +390,13 @@ export async function recordSourceFailure(
   now = Date.now()
 ): Promise<void> {
   if (!source) return;
+  const epochAtStart = cacheEpoch;
   try {
     if (cachedMap === null) {
-      await loadSourceHealth();
+      await loadSourceHealth(now);
+    }
+    if (cacheEpoch !== epochAtStart) {
+      return;
     }
     const latestMap = cachedMap ?? {};
     const existing = latestMap[source];
@@ -368,26 +410,29 @@ export async function recordSourceFailure(
       sslFailure: base.sslFailure + (errorType === "ssl" ? 1 : 0),
       networkFailure: base.networkFailure + (errorType === "network" ? 1 : 0),
       otherFailure: base.otherFailure + (errorType === "other" ? 1 : 0),
-      lastFailureAt: Math.max(base.lastFailureAt || 0, now),
-      updatedAt: Math.max(base.updatedAt || 0, now),
+      lastFailureAt: clampFutureTimestamp(Math.max(base.lastFailureAt || 0, now), now),
+      updatedAt: clampFutureTimestamp(Math.max(base.updatedAt || 0, now), now),
     };
 
     cachedMap = pruneHealthMap({
       ...latestMap,
       [source]: updated,
     });
-    persistMapFireAndForget(cachedMap);
+    persistMapFireAndForget(cachedMap, epochAtStart);
   } catch {
     // Silent failure: never block or break playback
   }
 }
 
 export async function resetSourceHealth(): Promise<void> {
-  cacheEpoch += 1;
+  const resetEpoch = ++cacheEpoch;
   cachedMap = {};
   loadPromise = null;
   try {
-    await AsyncStorage.removeItem(SOURCE_HEALTH_STORAGE_KEY);
+    await lastPersistPromise;
+    if (cacheEpoch === resetEpoch) {
+      await AsyncStorage.removeItem(SOURCE_HEALTH_STORAGE_KEY);
+    }
   } catch {
     // Silent failure
   }

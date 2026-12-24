@@ -4,6 +4,7 @@ import {
   WATCHDOG_TIMEOUT_ERROR_MESSAGE,
   createInitialWatchdogState,
   evaluatePlaybackStatus,
+  resetWatchdogBaselineOnSeek,
   resolvePlayBackAction,
   resolveWatchdogTimeout,
   startWatchdog,
@@ -336,6 +337,110 @@ describe("playbackWatchdog", () => {
         stage: "detail",
         message: "載入影片詳情逾時，請重試或返回上一頁",
       });
+    });
+  });
+
+  describe("v18 hardening: pause deferral & resume re-arm, seek baseline reset", () => {
+    it("defers timeout while paused and re-arms a fresh full window after resume", () => {
+      const onAction = jest.fn();
+      const controller = new PlaybackWatchdogController({
+        timeoutMs: 10_000,
+        onAction,
+      });
+
+      controller.start({
+        url: "https://cdn.example.com/raw.m3u8",
+        isLocalFiltered: false,
+        isResolving: false,
+      });
+
+      // Wait 8s, then user pauses before playback starts
+      jest.advanceTimersByTime(8_000);
+      controller.onPlaybackStatus({
+        isLoaded: true,
+        isPlaying: false,
+        shouldPlay: false,
+        positionMillis: 0,
+      });
+
+      // Stay paused for 30s -> must NEVER falsely trigger stall
+      jest.advanceTimersByTime(30_000);
+      expect(onAction).not.toHaveBeenCalled();
+
+      // Resume -> gets a fresh full 10s budget (not 2s leftover!)
+      controller.onPlaybackStatus({
+        isLoaded: true,
+        isPlaying: false,
+        shouldPlay: true,
+        positionMillis: 0,
+      });
+      jest.advanceTimersByTime(9_999);
+      expect(onAction).not.toHaveBeenCalled();
+
+      // Only after a full 10s of genuine stall after resume does it fire
+      jest.advanceTimersByTime(1);
+      expect(onAction).toHaveBeenCalledTimes(1);
+      expect(onAction.mock.calls[0][0]).toEqual({
+        type: "show_error",
+        stage: "play",
+        message: WATCHDOG_TIMEOUT_ERROR_MESSAGE,
+      });
+    });
+
+    it("resets position baseline and re-arms timer on seek so seek does not cause false stall or false start", () => {
+      const onAction = jest.fn();
+      const controller = new PlaybackWatchdogController({
+        timeoutMs: 10_000,
+        onAction,
+      });
+
+      controller.start({
+        url: "https://cdn.example.com/raw.m3u8",
+        isLocalFiltered: false,
+        isResolving: false,
+      });
+
+      // Initial loaded baseline at 0ms, wait 8s
+      controller.onPlaybackStatus({ isLoaded: true, isPlaying: false, positionMillis: 0 });
+      jest.advanceTimersByTime(8_000);
+
+      // User seeks to 60s -> resets baseline and re-arms fresh 10s window
+      const afterSeek = controller.notifySeek(60_000);
+      expect(afterSeek.baselinePositionMillis).toBeNull();
+      expect(afterSeek.initialPositionMillis).toBe(60_000);
+
+      // Arrival at seeked position 60_000ms while still buffering must NOT prematurely mark playing
+      controller.onPlaybackStatus({ isLoaded: true, isPlaying: false, positionMillis: 60_000 });
+      expect(controller.getState().phase).toBe("watching");
+
+      // 8s after seek (16s total since start) -> still inside fresh 10s post-seek window!
+      jest.advanceTimersByTime(8_000);
+      expect(onAction).not.toHaveBeenCalled();
+
+      // Actual playback advances past 60_000ms -> disarms cleanly
+      controller.onPlaybackStatus({ isLoaded: true, isPlaying: false, positionMillis: 60_500 });
+      expect(controller.getState().phase).toBe("playing");
+      jest.advanceTimersByTime(20_000);
+      expect(onAction).not.toHaveBeenCalled();
+    });
+
+    it("evaluatePlaybackStatus ignores position jumps while isSeeking is true", () => {
+      let state = startWatchdog(createInitialWatchdogState(), {
+        url: "https://cdn.example.com/raw.m3u8",
+      });
+      state = evaluatePlaybackStatus(state, { isLoaded: true, isPlaying: false, positionMillis: 1000 });
+      state = evaluatePlaybackStatus(state, {
+        isLoaded: true,
+        isPlaying: true,
+        positionMillis: 45_000,
+        isSeeking: true,
+      });
+      expect(state.phase).toBe("watching");
+      expect(state.baselinePositionMillis).toBe(45_000);
+
+      // resetWatchdogBaselineOnSeek is a no-op when not watching
+      const idle = createInitialWatchdogState();
+      expect(resetWatchdogBaselineOnSeek(idle, 5000)).toBe(idle);
     });
   });
 });

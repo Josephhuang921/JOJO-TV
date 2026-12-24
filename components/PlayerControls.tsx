@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useCallback } from "react";
 import { View, Text, StyleSheet, Pressable } from "react-native";
 import { Pause, Play, SkipForward, FastForward, List, Tv, ArrowDownToDot, ArrowUpFromDot, Gauge } from "lucide-react-native";
 import { LinearGradient } from "expo-linear-gradient";
@@ -17,28 +17,86 @@ interface PlayerControlsProps {
   setShowControls: (show: boolean) => void;
 }
 
-export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, setShowControls }) => {
-  const {
-    currentEpisodeIndex,
-    episodes,
-    status,
-    isSeeking,
-    seekPosition,
-    progressPosition,
-    playbackRate,
-    togglePlayPause,
-    seek,
-    playEpisode,
-    setShowEpisodeModal,
-    setShowSourceModal,
-    setShowSpeedModal,
-    setIntroEndTime,
-    setOutroStartTime,
-    introEndTime,
-    outroStartTime,
-  } = usePlayerStore();
+/**
+ * Isolated progress bar + time display component.
+ * Subscribes only to primitive playback progress fields so frequent position
+ * updates never re-render the surrounding control bar or MediaButtons.
+ */
+const PlayerProgressSection = React.memo(() => {
+  const isSeeking = usePlayerStore((s) => s.isSeeking);
+  const seekPosition = usePlayerStore((s) => s.seekPosition);
+  const progressPosition = usePlayerStore((s) => s.progressPosition);
+  const isLoaded = usePlayerStore((s) => Boolean(s.status?.isLoaded));
+  const durationMillis = usePlayerStore((s) =>
+    s.status?.isLoaded ? s.status.durationMillis || 0 : 0
+  );
+  const positionMillis = usePlayerStore((s) =>
+    s.status?.isLoaded ? s.status.positionMillis || 0 : 0
+  );
 
-  const { detail } = useDetailStore();
+  const rawProgress = isSeeking ? seekPosition : progressPosition;
+  const progressRatio = Number.isFinite(rawProgress)
+    ? Math.min(1, Math.max(0, rawProgress))
+    : 0;
+  const progressPercent = `${progressRatio * 100}%` as const;
+  const displayedPositionMillis = isLoaded
+    ? isSeeking && durationMillis > 0
+      ? progressRatio * durationMillis
+      : positionMillis
+    : 0;
+
+  return (
+    <>
+      <View style={styles.progressBarContainer}>
+        <View style={styles.progressBarBackground} />
+        <View
+          style={[
+            styles.progressBarFilled,
+            {
+              width: progressPercent,
+            },
+          ]}
+        />
+        <View
+          pointerEvents="none"
+          style={[
+            styles.progressThumb,
+            {
+              left: progressPercent,
+            },
+          ]}
+        />
+        <Pressable style={styles.progressBarTouchable} focusable={false} accessible={false} />
+      </View>
+
+      <ThemedText style={styles.timeText}>
+        {isLoaded
+          ? `${formatDuration(displayedPositionMillis)} / ${formatDuration(durationMillis)}`
+          : "00:00 / 00:00"}
+      </ThemedText>
+    </>
+  );
+});
+PlayerProgressSection.displayName = "PlayerProgressSection";
+
+export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls }) => {
+  const currentEpisodeIndex = usePlayerStore((s) => s.currentEpisodeIndex);
+  const episodes = usePlayerStore((s) => s.episodes);
+  const isPlaying = usePlayerStore((s) => Boolean(s.status?.isLoaded && s.status.isPlaying));
+  const canSeek = usePlayerStore((s) => Boolean(s.status?.isLoaded && s.status.durationMillis));
+  const playbackRate = usePlayerStore((s) => s.playbackRate);
+  const introEndTime = usePlayerStore((s) => s.introEndTime);
+  const outroStartTime = usePlayerStore((s) => s.outroStartTime);
+  const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
+  const seek = usePlayerStore((s) => s.seek);
+  const playEpisode = usePlayerStore((s) => s.playEpisode);
+  const setShowEpisodeModal = usePlayerStore((s) => s.setShowEpisodeModal);
+  const setShowSourceModal = usePlayerStore((s) => s.setShowSourceModal);
+  const setShowSpeedModal = usePlayerStore((s) => s.setShowSpeedModal);
+  const setIntroEndTime = usePlayerStore((s) => s.setIntroEndTime);
+  const setOutroStartTime = usePlayerStore((s) => s.setOutroStartTime);
+
+  const detail = useDetailStore((s) => s.detail);
   const resources = useSources();
   const { margins, typography } = useTvLayout();
   // 原始值 selector，避免 Zustand v5 Object.is 比較產生新物件重繪迴圈
@@ -56,7 +114,6 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
   const currentSource = resources.find((r) => r.source === detail?.source);
   const currentSourceName = currentSource?.source_name || detail?.source_name;
   const hasNextEpisode = currentEpisodeIndex < (episodes.length || 0) - 1;
-  const canSeek = Boolean(status?.isLoaded && status.durationMillis);
   const episodeNumberBadge =
     episodes.length > 1 && currentEpisodeIndex >= 0
       ? `第 ${currentEpisodeIndex + 1}/${episodes.length} 集`
@@ -67,23 +124,28 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
   const hasHeaderBadges = Boolean(
     showEpisodeTitleBadge || episodeNumberBadge || currentSourceName || adFilterRemovedBlocks > 0
   );
-  const rawProgress = isSeeking ? seekPosition : progressPosition;
-  const progressRatio = Number.isFinite(rawProgress)
-    ? Math.min(1, Math.max(0, rawProgress))
-    : 0;
-  const progressPercent = `${progressRatio * 100}%` as const;
-  const durationMillis = status?.isLoaded ? status.durationMillis || 0 : 0;
-  const displayedPositionMillis = status?.isLoaded
-    ? isSeeking && durationMillis > 0
-      ? progressRatio * durationMillis
-      : status.positionMillis
-    : 0;
 
-  const onPlayNextEpisode = () => {
+  const onSeekForward = useCallback(() => {
+    seek(30000);
+  }, [seek]);
+
+  const onPlayNextEpisode = useCallback(() => {
     if (hasNextEpisode) {
       playEpisode(currentEpisodeIndex + 1);
     }
-  };
+  }, [hasNextEpisode, playEpisode, currentEpisodeIndex]);
+
+  const onOpenEpisodeModal = useCallback(() => {
+    setShowEpisodeModal(true);
+  }, [setShowEpisodeModal]);
+
+  const onOpenSpeedModal = useCallback(() => {
+    setShowSpeedModal(true);
+  }, [setShowSpeedModal]);
+
+  const onOpenSourceModal = useCallback(() => {
+    setShowSourceModal(true);
+  }, [setShowSourceModal]);
 
   return (
     <View style={styles.controlsOverlay} pointerEvents="box-none">
@@ -156,33 +218,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
           },
         ]}
       >
-        <View style={styles.progressBarContainer}>
-          <View style={styles.progressBarBackground} />
-          <View
-            style={[
-              styles.progressBarFilled,
-              {
-                width: progressPercent,
-              },
-            ]}
-          />
-          <View
-            pointerEvents="none"
-            style={[
-              styles.progressThumb,
-              {
-                left: progressPercent,
-              },
-            ]}
-          />
-          <Pressable style={styles.progressBarTouchable} focusable={false} accessible={false} />
-        </View>
-
-        <ThemedText style={styles.timeText}>
-          {status?.isLoaded
-            ? `${formatDuration(displayedPositionMillis)} / ${formatDuration(durationMillis)}`
-            : "00:00 / 00:00"}
-        </ThemedText>
+        <PlayerProgressSection />
 
         <View style={styles.bottomControls}>
           <MediaButton
@@ -196,11 +232,11 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
 
           <MediaButton
             onPress={togglePlayPause}
-            label={status?.isLoaded && status.isPlaying ? "暫停" : "播放"}
+            label={isPlaying ? "暫停" : "播放"}
             hasTVPreferredFocus={showControls}
             style={styles.compactMediaButton}
           >
-            {status?.isLoaded && status.isPlaying ? (
+            {isPlaying ? (
               <Pause color="white" size={24} />
             ) : (
               <Play color="white" size={24} />
@@ -208,7 +244,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
           </MediaButton>
 
           <MediaButton
-            onPress={() => seek(30000)}
+            onPress={onSeekForward}
             label="+30秒"
             disabled={!canSeek}
             style={styles.compactMediaButton}
@@ -241,7 +277,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
           />
 
           <MediaButton
-            onPress={() => setShowEpisodeModal(true)}
+            onPress={onOpenEpisodeModal}
             label="選集"
             style={styles.compactMediaButton}
           >
@@ -249,7 +285,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
           </MediaButton>
 
           <MediaButton
-            onPress={() => setShowSpeedModal(true)}
+            onPress={onOpenSpeedModal}
             label="倍速"
             timeLabel={playbackRate !== 1.0 ? `${playbackRate}x` : undefined}
             style={styles.compactMediaButton}
@@ -258,7 +294,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls, se
           </MediaButton>
 
           <MediaButton
-            onPress={() => setShowSourceModal(true)}
+            onPress={onOpenSourceModal}
             label="換源"
             style={styles.compactMediaButton}
           >

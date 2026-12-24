@@ -20,6 +20,8 @@
  */
 
 const EXTINF_RE = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/;
+const BYTERANGE_RE = /^#EXT-X-BYTERANGE:\s*(\d+)(?:@(\d+))?/i;
+const SUBTITLE_MEDIA_RE = /\bTYPE\s*=\s*"?SUBTITLES"?(?=,|$)/i;
 const URI_ATTR_RE = /URI="([^"]*)"/g;
 const SEGMENT_ENTRY_TAGS = [
   "#EXTINF:",
@@ -31,6 +33,7 @@ const SEGMENT_ENTRY_TAGS = [
 ];
 
 const ABS_URL_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//;
+export const DEFAULT_MASTER_CHILD_CONCURRENCY = 4;
 
 export interface FilterStats {
   origBlocks: number;
@@ -49,15 +52,21 @@ export interface FilterStats {
 }
 
 /**
- * Strip only `#EXT-X-DISCONTINUITY` tag lines, leaving all other lines untouched.
- * Does not remove any media segments.
+ * Strip `#EXT-X-DISCONTINUITY` and `#EXT-X-DISCONTINUITY-SEQUENCE` tag lines,
+ * leaving all other lines untouched. Does not remove any media segments.
  */
 export function stripDiscontinuityTags(text: string): { text: string; stripped: number } {
   const lines = text.split(/\r?\n/);
   let stripped = 0;
   const kept: string[] = [];
   for (const line of lines) {
-    if (line.trim() === "#EXT-X-DISCONTINUITY") {
+    const trimmed = line.trim();
+    const upper = trimmed.toUpperCase();
+    if (
+      upper === "#EXT-X-DISCONTINUITY" ||
+      upper === "#EXT-X-DISCONTINUITY-SEQUENCE" ||
+      upper.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE:")
+    ) {
       stripped += 1;
       continue;
     }
@@ -78,8 +87,14 @@ interface PlaylistBlock {
   hasDiscontinuity: boolean;
   lines: string[];
   segments: string[];
+  segmentKeys: string[];
   duration: number;
+  hasUnknownDuration: boolean;
   lastSegmentLineIdx: number;
+  inheritedKey: string | null;
+  inheritedMap: string | null;
+  hasLeadingKey: boolean;
+  hasLeadingMap: boolean;
 }
 
 export function isHttpUrl(url: string): boolean {
@@ -99,7 +114,11 @@ export function isM3u8Url(url: string): boolean {
   if (!isHttpUrl(trimmed)) {
     return false;
   }
-  return trimmed.toLowerCase().includes(".m3u8");
+  const parts = splitUrl(trimmed);
+  if (!parts) {
+    return false;
+  }
+  return parts.path.toLowerCase().endsWith(".m3u8");
 }
 
 function splitUrl(url: string): {
@@ -293,6 +312,10 @@ function isSegmentEntryTag(line: string): boolean {
   return false;
 }
 
+function isSubtitleMediaLine(line: string): boolean {
+  return line.startsWith("#EXT-X-MEDIA:") && SUBTITLE_MEDIA_RE.test(line);
+}
+
 export function rewriteMasterPlaylist(
   text: string,
   finalUrl: string,
@@ -310,6 +333,9 @@ export function rewriteMasterPlaylist(
     }
     if (line.startsWith("#EXT-X-STREAM-INF")) {
       nextIsVariant = true;
+      out.push(line);
+    } else if (isSubtitleMediaLine(line)) {
+      // Subtitle playlists are neither processed nor rewritten
       out.push(line);
     } else if (
       line.startsWith("#EXT-X-MEDIA:") ||
@@ -345,6 +371,9 @@ export function extractMasterChildUrls(text: string, finalUrl: string): string[]
 
     if (line.startsWith("#EXT-X-STREAM-INF")) {
       nextIsVariant = true;
+    } else if (isSubtitleMediaLine(line)) {
+      // Do not fetch or process subtitle media playlists
+      continue;
     } else if (
       line.startsWith("#EXT-X-MEDIA:") ||
       line.startsWith("#EXT-X-I-FRAME-STREAM-INF:")
@@ -393,11 +422,59 @@ export function filterMediaPlaylist(
       },
     };
   };
+  const createEmptyBlock = (hasDiscontinuity: boolean): PlaylistBlock => ({
+    hasDiscontinuity,
+    lines: [],
+    segments: [],
+    segmentKeys: [],
+    duration: 0,
+    hasUnknownDuration: false,
+    lastSegmentLineIdx: -1,
+    inheritedKey: null,
+    inheritedMap: null,
+    hasLeadingKey: false,
+    hasLeadingMap: false,
+  });
+
   const rawLines = text.split(/\r?\n/);
   const header: string[] = [];
   const blocks: PlaylistBlock[] = [];
   let current: PlaylistBlock | null = null;
   let hasAnyDiscontinuity = false;
+  let pendingExtinfDuration: number | null = null;
+  let pendingExtinfInvalid = false;
+  let pendingByterange: { length: number; offset: number | null } | null = null;
+  const lastByterangeEndByUri = new Map<string, number>();
+
+  const consumeSegmentEntryTag = (line: string, block: PlaylistBlock) => {
+    if (line.startsWith("#EXTINF:")) {
+      const m = EXTINF_RE.exec(line);
+      if (m) {
+        const parsed = parseFloat(m[1]);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          pendingExtinfDuration = parsed;
+          pendingExtinfInvalid = false;
+        } else {
+          pendingExtinfDuration = null;
+          pendingExtinfInvalid = true;
+          block.hasUnknownDuration = true;
+        }
+      } else {
+        pendingExtinfDuration = null;
+        pendingExtinfInvalid = true;
+        block.hasUnknownDuration = true;
+      }
+    } else if (line.toUpperCase().startsWith("#EXT-X-BYTERANGE:")) {
+      const m = BYTERANGE_RE.exec(line);
+      if (m) {
+        const length = parseInt(m[1], 10);
+        const offset = m[2] !== undefined ? parseInt(m[2], 10) : null;
+        if (Number.isFinite(length) && length >= 0 && (offset === null || Number.isFinite(offset))) {
+          pendingByterange = { length, offset };
+        }
+      }
+    }
+  };
 
   for (const rawLine of rawLines) {
     const line = rawLine.trim();
@@ -407,13 +484,10 @@ export function filterMediaPlaylist(
 
     if (line === "#EXT-X-DISCONTINUITY") {
       hasAnyDiscontinuity = true;
-      current = {
-        hasDiscontinuity: true,
-        lines: [],
-        segments: [],
-        duration: 0,
-        lastSegmentLineIdx: -1,
-      };
+      pendingExtinfDuration = null;
+      pendingExtinfInvalid = false;
+      pendingByterange = null;
+      current = createEmptyBlock(true);
       blocks.push(current);
       continue;
     }
@@ -431,27 +505,15 @@ export function filterMediaPlaylist(
     if (line.startsWith("#")) {
       if (current === null) {
         if (isSegmentEntryTag(line)) {
-          current = {
-            hasDiscontinuity: false,
-            lines: [],
-            segments: [],
-            duration: 0,
-            lastSegmentLineIdx: -1,
-          };
+          current = createEmptyBlock(false);
           blocks.push(current);
-          const m = EXTINF_RE.exec(line);
-          if (m) {
-            current.duration += parseFloat(m[1]);
-          }
+          consumeSegmentEntryTag(line, current);
           current.lines.push(line);
         } else {
           header.push(line);
         }
       } else {
-        const m = EXTINF_RE.exec(line);
-        if (m) {
-          current.duration += parseFloat(m[1]);
-        }
+        consumeSegmentEntryTag(line, current);
         current.lines.push(line);
       }
       continue;
@@ -460,16 +522,32 @@ export function filterMediaPlaylist(
     // Segment URI line
     const absSeg = resolveUrl(finalUrl, line);
     if (current === null) {
-      current = {
-        hasDiscontinuity: false,
-        lines: [],
-        segments: [],
-        duration: 0,
-        lastSegmentLineIdx: -1,
-      };
+      current = createEmptyBlock(false);
       blocks.push(current);
     }
+
+    if (pendingExtinfDuration !== null && !pendingExtinfInvalid) {
+      current.duration += pendingExtinfDuration;
+    } else {
+      current.hasUnknownDuration = true;
+    }
+    pendingExtinfDuration = null;
+    pendingExtinfInvalid = false;
+
+    let segKey = absSeg;
+    const activeByterange = pendingByterange as { length: number; offset: number | null } | null;
+    if (activeByterange !== null) {
+      const effectiveOffset =
+        activeByterange.offset !== null
+          ? activeByterange.offset
+          : lastByterangeEndByUri.get(absSeg) ?? 0;
+      lastByterangeEndByUri.set(absSeg, effectiveOffset + activeByterange.length);
+      segKey = `${absSeg}#byterange=${activeByterange.length}@${effectiveOffset}`;
+      pendingByterange = null;
+    }
+
     current.segments.push(absSeg);
+    current.segmentKeys.push(segKey);
     current.lines.push(absSeg);
     current.lastSegmentLineIdx = current.lines.length - 1;
   }
@@ -489,6 +567,31 @@ export function filterMediaPlaylist(
     }
   }
 
+  // Track active #EXT-X-KEY and #EXT-X-MAP across all blocks (including empty blocks)
+  // so kept blocks inherit declarations made inside removed blocks.
+  let activeKey: string | null = null;
+  let activeMap: string | null = null;
+  for (const h of header) {
+    if (h.startsWith("#EXT-X-KEY:")) activeKey = h;
+    else if (h.startsWith("#EXT-X-MAP:")) activeMap = h;
+  }
+  for (const blk of blocks) {
+    blk.inheritedKey = activeKey;
+    blk.inheritedMap = activeMap;
+    let seenSegment = false;
+    for (const l of blk.lines) {
+      if (l.startsWith("#EXT-X-KEY:")) {
+        if (!seenSegment) blk.hasLeadingKey = true;
+        activeKey = l;
+      } else if (l.startsWith("#EXT-X-MAP:")) {
+        if (!seenSegment) blk.hasLeadingMap = true;
+        activeMap = l;
+      } else if (l && !l.startsWith("#")) {
+        seenSegment = true;
+      }
+    }
+  }
+
   const segBlocks = blocks.filter((b) => b.segments.length > 0);
   const allSegments = segBlocks.flatMap((b) => b.segments);
   const origSegments = allSegments.length;
@@ -502,12 +605,31 @@ export function filterMediaPlaylist(
       ? header.filter((h) => !h.toUpperCase().startsWith("#EXT-X-DISCONTINUITY-SEQUENCE:"))
       : header;
     const out = [...filteredHeader];
+    let emittedKey: string | null = null;
+    let emittedMap: string | null = null;
+    for (const h of filteredHeader) {
+      if (h.startsWith("#EXT-X-KEY:")) emittedKey = h;
+      else if (h.startsWith("#EXT-X-MAP:")) emittedMap = h;
+    }
+
     let emittedAny = false;
     for (const blk of kept) {
       if (blk.hasDiscontinuity && emittedAny) {
         out.push("#EXT-X-DISCONTINUITY");
       }
-      out.push(...blk.lines);
+      if (!blk.hasLeadingKey && blk.inheritedKey !== null && blk.inheritedKey !== emittedKey) {
+        out.push(blk.inheritedKey);
+        emittedKey = blk.inheritedKey;
+      }
+      if (!blk.hasLeadingMap && blk.inheritedMap !== null && blk.inheritedMap !== emittedMap) {
+        out.push(blk.inheritedMap);
+        emittedMap = blk.inheritedMap;
+      }
+      for (const l of blk.lines) {
+        if (l.startsWith("#EXT-X-KEY:")) emittedKey = l;
+        else if (l.startsWith("#EXT-X-MAP:")) emittedMap = l;
+        out.push(l);
+      }
       emittedAny = true;
     }
     out.push(...footer);
@@ -551,28 +673,33 @@ export function filterMediaPlaylist(
   }
   const hasDominantPrefix = origSegments > 0 && domCount / origSegments >= 0.8;
 
-  // Rule 3 repeated first segment count across blocks
+  // Rule 3 & Rule 4 repeated first segment count across blocks (includes BYTERANGE identity)
   const firstSegCounts = new Map<string, number>();
   for (const blk of segBlocks) {
-    const first = blk.segments[0];
-    firstSegCounts.set(first, (firstSegCounts.get(first) || 0) + 1);
+    const firstKey = blk.segmentKeys[0];
+    firstSegCounts.set(firstKey, (firstSegCounts.get(firstKey) || 0) + 1);
   }
 
   const removedIndices = new Set<number>();
   for (let i = 0; i < segBlocks.length; i++) {
     const blk = segBlocks[i];
+    // Never remove blocks with unknown or unparseable EXTINF duration
+    if (blk.hasUnknownDuration || blk.duration <= 0) {
+      continue;
+    }
+
     let remove = false;
 
-    // Rule 1: short block (<= 30s) between long blocks (>= 120s)
-    if (blk.duration <= 30.0) {
-      const neighbors: PlaylistBlock[] = [];
-      if (i > 0) {
-        neighbors.push(segBlocks[i - 1]);
-      }
-      if (i + 1 < segBlocks.length) {
-        neighbors.push(segBlocks[i + 1]);
-      }
-      if (neighbors.length > 0 && neighbors.every((n) => n.duration >= 120.0)) {
+    // Rule 1: short block (<= 30s) strictly sandwiched between TWO long blocks (>= 120s)
+    if (blk.duration <= 30.0 && i > 0 && i + 1 < segBlocks.length) {
+      const prevBlk = segBlocks[i - 1];
+      const nextBlk = segBlocks[i + 1];
+      if (
+        !prevBlk.hasUnknownDuration &&
+        !nextBlk.hasUnknownDuration &&
+        prevBlk.duration >= 120.0 &&
+        nextBlk.duration >= 120.0
+      ) {
         remove = true;
       }
     }
@@ -588,20 +715,20 @@ export function filterMediaPlaylist(
       }
     }
 
-    // Rule 3: repeated short minority-prefix block (exact server.py logic)
+    // Rule 3: repeated short minority-prefix block (includes BYTERANGE identity)
     if (
       !remove &&
       hasDominantPrefix &&
       blk.duration <= 60.0 &&
       urlDirPrefix(blk.segments[0]) !== domPrefix &&
-      (firstSegCounts.get(blk.segments[0]) || 0) >= 3
+      (firstSegCounts.get(blk.segmentKeys[0]) || 0) >= 3
     ) {
       remove = true;
     }
 
-    // Rule 4: repeated short block with identical first segment (>= 2 times),
+    // Rule 4: repeated short block with identical first segment+BYTERANGE (>= 2 times),
     // independent of dominant prefix ratio (catches repeated mid-roll ads such as lzi).
-    if (!remove && blk.duration <= 60.0 && (firstSegCounts.get(blk.segments[0]) || 0) >= 2) {
+    if (!remove && blk.duration <= 60.0 && (firstSegCounts.get(blk.segmentKeys[0]) || 0) >= 2) {
       remove = true;
     }
 
@@ -764,6 +891,8 @@ export interface ProcessPlaylistOptions {
   maxDepth?: number;
   depth?: number;
   visited?: Set<string>;
+  concurrency?: number;
+  _dedupeCache?: Map<string, Promise<ProcessPlaylistResult>>;
 }
 
 export interface ProcessPlaylistResult {
@@ -800,6 +929,8 @@ export async function processPlaylistRecursive(
     maxDepth = 3,
     depth = 0,
     visited = new Set<string>(),
+    concurrency = DEFAULT_MASTER_CHILD_CONCURRENCY,
+    _dedupeCache = new Map<string, Promise<ProcessPlaylistResult>>(),
   } = options;
 
   if (!removeAds) {
@@ -811,36 +942,74 @@ export async function processPlaylistRecursive(
   if (visited.has(targetUrl)) {
     return { url: targetUrl, filtered: false, reason: "cycle" };
   }
-  visited.add(targetUrl);
 
-  const { finalUrl, text } = await fetchText(targetUrl);
-  visited.add(finalUrl);
-
-  if (!text || !text.trim().startsWith("#EXTM3U")) {
-    return { url: finalUrl, filtered: false, reason: "unchanged" };
+  const existingPromise = _dedupeCache.get(targetUrl);
+  if (existingPromise) {
+    return existingPromise;
   }
 
-  if (isMasterPlaylist(text)) {
-    const children = extractMasterChildUrls(text, finalUrl);
-    if (children.length === 0) {
-      return { url: finalUrl, filtered: false, reason: "master", childCount: 0, rewrittenChildren: 0 };
+  const run = async (): Promise<ProcessPlaylistResult> => {
+    const branchVisited = new Set<string>(visited);
+    branchVisited.add(targetUrl);
+
+    const { finalUrl, text } = await fetchText(targetUrl);
+    if (finalUrl !== targetUrl && branchVisited.has(finalUrl)) {
+      return { url: finalUrl, filtered: false, reason: "cycle" };
+    }
+    branchVisited.add(finalUrl);
+
+    if (!text || !text.trim().startsWith("#EXTM3U")) {
+      return { url: finalUrl, filtered: false, reason: "unchanged" };
     }
 
-    const childMap = new Map<string, string>();
-    const childStatsList: FilterStats[] = [];
-    let rewrittenChildren = 0;
+    if (isMasterPlaylist(text)) {
+      const children = extractMasterChildUrls(text, finalUrl);
+      if (children.length === 0) {
+        return { url: finalUrl, filtered: false, reason: "master", childCount: 0, rewrittenChildren: 0 };
+      }
 
-    for (const childUrl of children) {
-      try {
-        const res = await processPlaylistRecursive(childUrl, {
-          fetchText,
-          registerPlaylist,
-          removeAds,
-          stripDiscontinuity,
-          maxDepth,
-          depth: depth + 1,
-          visited,
-        });
+      const maxWorkers = Math.max(1, Math.min(Math.floor(concurrency), children.length));
+      const childResults: (ProcessPlaylistResult | null)[] = new Array(children.length).fill(null);
+      let nextIdx = 0;
+
+      const worker = async () => {
+        while (true) {
+          const idx = nextIdx;
+          if (idx >= children.length) break;
+          nextIdx += 1;
+          const childUrl = children[idx];
+          try {
+            childResults[idx] = await processPlaylistRecursive(childUrl, {
+              fetchText,
+              registerPlaylist,
+              removeAds,
+              stripDiscontinuity,
+              maxDepth,
+              depth: depth + 1,
+              visited: branchVisited,
+              concurrency,
+              _dedupeCache,
+            });
+          } catch {
+            // Conservative fallback per variant: keep absolute original child URL
+            childResults[idx] = { url: childUrl, filtered: false, reason: "error" };
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: maxWorkers }, () => worker()));
+
+      const childMap = new Map<string, string>();
+      const childStatsList: FilterStats[] = [];
+      let rewrittenChildren = 0;
+
+      for (let i = 0; i < children.length; i++) {
+        const childUrl = children[i];
+        const res = childResults[i];
+        if (!res) {
+          childMap.set(childUrl, childUrl);
+          continue;
+        }
         childMap.set(childUrl, res.url);
         if (res.stats) {
           childStatsList.push(res.stats);
@@ -848,121 +1017,122 @@ export async function processPlaylistRecursive(
         if (res.filtered) {
           rewrittenChildren += 1;
         }
-      } catch {
-        // Conservative fallback per variant: keep absolute original child URL
-        childMap.set(childUrl, childUrl);
       }
-    }
 
-    const aggregatedStats: FilterStats | undefined =
-      childStatsList.length > 0
-        ? childStatsList.reduce<FilterStats>(
-            (acc, s) => {
-              const sRemovedDuration =
-                s.removedDuration ?? Math.max(0, s.origDuration - s.keptDuration);
-              return {
-                origBlocks: acc.origBlocks + s.origBlocks,
-                keptBlocks: acc.keptBlocks + s.keptBlocks,
-                removedBlocks: acc.removedBlocks + s.removedBlocks,
-                origSegments: acc.origSegments + s.origSegments,
-                keptSegments: acc.keptSegments + s.keptSegments,
-                origDuration: acc.origDuration + s.origDuration,
-                keptDuration: acc.keptDuration + s.keptDuration,
-                removedDuration: (acc.removedDuration ?? 0) + sRemovedDuration,
-                discontinuityStripped:
-                  (acc.discontinuityStripped ?? 0) + (s.discontinuityStripped ?? 0),
-                hasDiscontinuity: acc.hasDiscontinuity || s.hasDiscontinuity,
-                safetyTripped: acc.safetyTripped || s.safetyTripped,
-                filterApplied: acc.filterApplied || s.filterApplied,
-                isLive: acc.isLive && s.isLive,
-              };
-            },
-            {
-              origBlocks: 0,
-              keptBlocks: 0,
-              removedBlocks: 0,
-              origSegments: 0,
-              keptSegments: 0,
-              origDuration: 0,
-              keptDuration: 0,
-              removedDuration: 0,
-              discontinuityStripped: 0,
-              hasDiscontinuity: false,
-              safetyTripped: false,
-              filterApplied: false,
-              isLive: true,
-            }
-          )
-        : undefined;
+      const aggregatedStats: FilterStats | undefined =
+        childStatsList.length > 0
+          ? childStatsList.reduce<FilterStats>(
+              (acc, s) => {
+                const sRemovedDuration =
+                  s.removedDuration ?? Math.max(0, s.origDuration - s.keptDuration);
+                return {
+                  origBlocks: acc.origBlocks + s.origBlocks,
+                  keptBlocks: acc.keptBlocks + s.keptBlocks,
+                  removedBlocks: acc.removedBlocks + s.removedBlocks,
+                  origSegments: acc.origSegments + s.origSegments,
+                  keptSegments: acc.keptSegments + s.keptSegments,
+                  origDuration: acc.origDuration + s.origDuration,
+                  keptDuration: acc.keptDuration + s.keptDuration,
+                  removedDuration: (acc.removedDuration ?? 0) + sRemovedDuration,
+                  discontinuityStripped:
+                    (acc.discontinuityStripped ?? 0) + (s.discontinuityStripped ?? 0),
+                  hasDiscontinuity: acc.hasDiscontinuity || s.hasDiscontinuity,
+                  safetyTripped: acc.safetyTripped || s.safetyTripped,
+                  filterApplied: acc.filterApplied || s.filterApplied,
+                  isLive: acc.isLive && s.isLive,
+                };
+              },
+              {
+                origBlocks: 0,
+                keptBlocks: 0,
+                removedBlocks: 0,
+                origSegments: 0,
+                keptSegments: 0,
+                origDuration: 0,
+                keptDuration: 0,
+                removedDuration: 0,
+                discontinuityStripped: 0,
+                hasDiscontinuity: false,
+                safetyTripped: false,
+                filterApplied: false,
+                isLive: true,
+              }
+            )
+          : undefined;
 
-    if (rewrittenChildren === 0) {
+      if (rewrittenChildren === 0) {
+        return {
+          url: finalUrl,
+          filtered: false,
+          reason: "master",
+          stats: aggregatedStats,
+          childCount: children.length,
+          rewrittenChildren: 0,
+        };
+      }
+
+      const masterOut = rewriteMasterPlaylist(text, finalUrl, (absUrl) => childMap.get(absUrl) || absUrl);
+      const masterValidation = validateMasterPlaylist(masterOut);
+      if (!masterValidation.valid) {
+        return {
+          url: finalUrl,
+          filtered: false,
+          reason: "validation_failed",
+          stats: aggregatedStats,
+          childCount: children.length,
+          rewrittenChildren: 0,
+        };
+      }
+
+      const localMasterUrl = registerPlaylist(masterOut);
       return {
-        url: finalUrl,
-        filtered: false,
+        url: localMasterUrl,
+        filtered: true,
         reason: "master",
         stats: aggregatedStats,
         childCount: children.length,
-        rewrittenChildren: 0,
+        rewrittenChildren,
       };
     }
 
-    const masterOut = rewriteMasterPlaylist(text, finalUrl, (absUrl) => childMap.get(absUrl) || absUrl);
-    const masterValidation = validateMasterPlaylist(masterOut);
-    if (!masterValidation.valid) {
+    // Conservative fallback for live sliding-window playlists
+    if (isLivePlaylist(text)) {
+      return {
+        url: finalUrl,
+        filtered: false,
+        reason: "live",
+      };
+    }
+
+    const result = filterMediaPlaylist(text, finalUrl, { removeAds, stripDiscontinuity });
+    if (result.stats.removedBlocks === 0 && (result.stats.discontinuityStripped ?? 0) === 0) {
+      return {
+        url: finalUrl,
+        filtered: false,
+        reason: "unchanged",
+        stats: result.stats,
+      };
+    }
+
+    const mediaValidation = validateMediaPlaylist(result.text, text);
+    if (!mediaValidation.valid) {
       return {
         url: finalUrl,
         filtered: false,
         reason: "validation_failed",
-        stats: aggregatedStats,
-        childCount: children.length,
-        rewrittenChildren: 0,
+        stats: result.stats,
       };
     }
 
-    const localMasterUrl = registerPlaylist(masterOut);
+    const localUrl = registerPlaylist(result.text);
     return {
-      url: localMasterUrl,
+      url: localUrl,
       filtered: true,
-      reason: "master",
-      stats: aggregatedStats,
-      childCount: children.length,
-      rewrittenChildren,
-    };
-  }
-
-  // Conservative fallback for live sliding-window playlists
-  if (isLivePlaylist(text)) {
-    return {
-      url: finalUrl,
-      filtered: false,
-      reason: "live",
-    };
-  }
-
-  const result = filterMediaPlaylist(text, finalUrl, { removeAds, stripDiscontinuity });
-  if (result.stats.removedBlocks === 0 && (result.stats.discontinuityStripped ?? 0) === 0) {
-    return {
-      url: finalUrl,
-      filtered: false,
-      reason: "unchanged",
       stats: result.stats,
     };
-  }
-
-  const mediaValidation = validateMediaPlaylist(result.text, text);
-  if (!mediaValidation.valid) {
-    return {
-      url: finalUrl,
-      filtered: false,
-      reason: "validation_failed",
-      stats: result.stats,
-    };
-  }
-
-  const localUrl = registerPlaylist(result.text);
-  return {
-    url: localUrl,
-    filtered: true,
-    stats: result.stats,
   };
+
+  const promise = run();
+  _dedupeCache.set(targetUrl, promise);
+  return promise;
 }

@@ -7,9 +7,13 @@ type StyledButtonProps = ComponentProps<typeof StyledButton> & {
   timeLabel?: string;
 };
 
-export const MediaButton = ({ label, timeLabel, ...props }: StyledButtonProps) => (
+export const MediaButton = React.memo<StyledButtonProps>(({ label, timeLabel, style, ...props }) => (
   <View style={styles.wrapper}>
-    <StyledButton {...props} style={[styles.mediaControlButton, props.style]} variant="ghost" />
+    <StyledButton
+      {...props}
+      style={style ? [styles.mediaControlButton, style] : styles.mediaControlButton}
+      variant="ghost"
+    />
     {(label || timeLabel) && (
       <View style={styles.captionRow}>
         {label ? <Text style={styles.labelText}>{label}</Text> : null}
@@ -17,7 +21,9 @@ export const MediaButton = ({ label, timeLabel, ...props }: StyledButtonProps) =
       </View>
     )}
   </View>
-);
+));
+
+MediaButton.displayName = "MediaButton";
 
 const styles = StyleSheet.create({
   wrapper: {

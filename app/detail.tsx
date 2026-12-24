@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from "react";
-import { View, Text, StyleSheet, Image, ScrollView, ActivityIndicator, TouchableOpacity } from "react-native";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { View, Text, StyleSheet, Image, ScrollView, ActivityIndicator, TouchableOpacity, TextStyle, ViewStyle } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Play, ArrowLeft, Check } from "lucide-react-native";
 import { LinearGradient } from "expo-linear-gradient";
@@ -8,7 +8,7 @@ import { ThemedView } from "@/components/ThemedView";
 import { ThemedText } from "@/components/ThemedText";
 import { StyledButton } from "@/components/StyledButton";
 import VideoLoadingAnimation from "@/components/VideoLoadingAnimation";
-import useDetailStore from "@/stores/detailStore";
+import useDetailStore, { SearchResultWithResolution } from "@/stores/detailStore";
 import { FontAwesome } from "@expo/vector-icons";
 import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
 import { getCommonResponsiveStyles } from "@/utils/ResponsiveStyles";
@@ -19,6 +19,108 @@ import { IOSTheme } from "@/constants/IOSTheme";
 import { TvSafeArea, useTvLayout } from "@/components/TvSafeArea";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { PlayRecord, PlayRecordManager } from "@/services/storage";
+
+const DETAIL_EPISODE_GROUP_SIZE = 30;
+
+interface TvEpisodeButtonProps {
+  index: number;
+  isLastWatched: boolean;
+  resumePositionMs?: number;
+  fontSize: number;
+  lineHeight: number;
+  onPlay: (episodeIndex: number, resumePositionMs?: number) => void;
+}
+
+const TvEpisodeButton = React.memo<TvEpisodeButtonProps>(
+  ({ index, isLastWatched, resumePositionMs, fontSize, lineHeight, onPlay }) => {
+    const handlePress = useCallback(() => {
+      onPlay(index, isLastWatched ? resumePositionMs : undefined);
+    }, [onPlay, index, isLastWatched, resumePositionMs]);
+
+    const textStyle = useMemo<TextStyle>(
+      () => ({
+        fontSize,
+        lineHeight,
+        color: isLastWatched ? "#FFFFFF" : Colors.dark.text,
+      }),
+      [fontSize, lineHeight, isLastWatched]
+    );
+
+    return (
+      <StyledButton
+        isSelected={isLastWatched}
+        style={tvStyles.episodeButton}
+        onPress={handlePress}
+        text={isLastWatched ? `第 ${index + 1} 集 · 上次` : `第 ${index + 1} 集`}
+        textStyle={textStyle}
+      />
+    );
+  }
+);
+TvEpisodeButton.displayName = "TvEpisodeButton";
+
+interface MobileEpisodePillProps {
+  index: number;
+  isLastWatched: boolean;
+  resumePositionMs?: number;
+  onPlay: (episodeIndex: number, resumePositionMs?: number) => void;
+}
+
+const MobileEpisodePill = React.memo<MobileEpisodePillProps>(
+  ({ index, isLastWatched, resumePositionMs, onPlay }) => {
+    const handlePress = useCallback(() => {
+      onPlay(index, isLastWatched ? resumePositionMs : undefined);
+    }, [onPlay, index, isLastWatched, resumePositionMs]);
+
+    return (
+      <TouchableOpacity
+        style={[
+          mobileDetailStyles.episodePill,
+          isLastWatched && mobileDetailStyles.episodePillSelected,
+        ]}
+        onPress={handlePress}
+        activeOpacity={0.75}
+        accessibilityRole="button"
+      >
+        <Text
+          style={[
+            mobileDetailStyles.episodePillText,
+            isLastWatched && mobileDetailStyles.episodePillTextSelected,
+          ]}
+          numberOfLines={1}
+        >
+          {isLastWatched ? `第 ${index + 1} 集 · 上次` : `第 ${index + 1} 集`}
+        </Text>
+      </TouchableOpacity>
+    );
+  }
+);
+MobileEpisodePill.displayName = "MobileEpisodePill";
+
+interface TabletEpisodeButtonProps {
+  index: number;
+  buttonStyle: ViewStyle;
+  textStyle: TextStyle;
+  onPlay: (episodeIndex: number) => void;
+}
+
+const TabletEpisodeButton = React.memo<TabletEpisodeButtonProps>(
+  ({ index, buttonStyle, textStyle, onPlay }) => {
+    const handlePress = useCallback(() => {
+      onPlay(index);
+    }, [onPlay, index]);
+
+    return (
+      <StyledButton
+        style={buttonStyle}
+        onPress={handlePress}
+        text={`第 ${index + 1} 集`}
+        textStyle={textStyle}
+      />
+    );
+  }
+);
+TabletEpisodeButton.displayName = "TabletEpisodeButton";
 
 function DetailScreenInner() {
   const { q, source, id } = useLocalSearchParams<{ q: string; source?: string; id?: string }>();
@@ -31,24 +133,41 @@ function DetailScreenInner() {
   const isTV = deviceType === "tv";
   const [backHandle, backBtnRef] = useSingleNodeHandle({ enabled: isTV });
   const [primaryActionHandle, primaryActionRef] = useSingleNodeHandle({ enabled: isTV });
-  const [playRecord, setPlayRecord] = useState<PlayRecord | null>(null);
+  const [playRecordState, setPlayRecordState] = useState<{
+    ownerKey: string;
+    record: PlayRecord;
+  } | null>(null);
+  const [selectedEpisodeGroup, setSelectedEpisodeGroup] = useState(0);
   const [failedPosterUri, setFailedPosterUri] = useState<string | null>(null);
 
-  const {
-    detail,
-    searchResults,
-    loading,
-    error,
-    allSourcesLoaded,
-    init,
-    setDetail,
-    abort,
-    isFavorited,
-    toggleFavorite,
-  } = useDetailStore();
+  const detail = useDetailStore((s) => s.detail);
+  const searchResults = useDetailStore((s) => s.searchResults);
+  const loading = useDetailStore((s) => s.loading);
+  const error = useDetailStore((s) => s.error);
+  const allSourcesLoaded = useDetailStore((s) => s.allSourcesLoaded);
+  const init = useDetailStore((s) => s.init);
+  const setDetail = useDetailStore((s) => s.setDetail);
+  const abort = useDetailStore((s) => s.abort);
+  const isFavorited = useDetailStore((s) => s.isFavorited);
+  const toggleFavorite = useDetailStore((s) => s.toggleFavorite);
+
+  const detailOwnerKey =
+    detail?.source && detail.id != null ? `${detail.source}+${detail.id.toString()}` : "";
+
+  const handleSelectSource = useCallback(
+    (item: SearchResultWithResolution) => {
+      // Clear previous source's playRecord immediately so it never leaks to the newly selected source
+      setPlayRecordState(null);
+      setSelectedEpisodeGroup(0);
+      setDetail(item);
+    },
+    [setDetail]
+  );
 
   useEffect(() => {
     if (q) {
+      setPlayRecordState(null);
+      setSelectedEpisodeGroup(0);
       init(q, source, id);
     }
     return () => {
@@ -58,16 +177,20 @@ function DetailScreenInner() {
 
   useEffect(() => {
     let active = true;
+    // Immediately clear stale playRecord on source/id change before async lookup completes
+    setPlayRecordState(null);
     const loadRecord = async () => {
       if (!detail?.source || detail.id == null) {
-        if (active) setPlayRecord(null);
         return;
       }
+      const ownerKey = `${detail.source}+${detail.id.toString()}`;
       try {
         const record = await PlayRecordManager.get(detail.source, detail.id.toString());
-        if (active) setPlayRecord(record || null);
+        if (active) {
+          setPlayRecordState(record ? { ownerKey, record } : null);
+        }
       } catch {
-        if (active) setPlayRecord(null);
+        if (active) setPlayRecordState(null);
       }
     };
     loadRecord();
@@ -75,6 +198,9 @@ function DetailScreenInner() {
       active = false;
     };
   }, [detail?.source, detail?.id]);
+
+  const playRecord =
+    playRecordState && playRecordState.ownerKey === detailOwnerKey ? playRecordState.record : null;
 
   const posterUri = detail?.poster?.trim() || "";
   const isPosterFailed = Boolean(posterUri && failedPosterUri === posterUri);
@@ -88,22 +214,48 @@ function DetailScreenInner() {
       ? playRecord.index - 1
       : null;
 
-  const handlePlay = (episodeIndex: number, resumePositionMs?: number) => {
-    if (!detail || detail.id == null) return;
-    abort();
-    router.push({
-      pathname: "/play",
-      params: {
-        q: detail.title,
-        source: detail.source,
-        id: detail.id.toString(),
-        episodeIndex: episodeIndex.toString(),
-        ...(resumePositionMs && resumePositionMs > 0
-          ? { position: Math.round(resumePositionMs).toString() }
-          : {}),
-      },
-    });
-  };
+  const totalEpisodes = detail?.episodes.length ?? 0;
+  const episodeGroupCount = Math.max(1, Math.ceil(totalEpisodes / DETAIL_EPISODE_GROUP_SIZE));
+  const clampedEpisodeGroup = Math.min(selectedEpisodeGroup, episodeGroupCount - 1);
+  const groupStartIndex = clampedEpisodeGroup * DETAIL_EPISODE_GROUP_SIZE;
+  const groupEndIndex = Math.min(totalEpisodes, groupStartIndex + DETAIL_EPISODE_GROUP_SIZE);
+
+  // Auto-select the episode group containing lastWatchedEpisodeIndex when record/source loads
+  useEffect(() => {
+    if (lastWatchedEpisodeIndex !== null) {
+      setSelectedEpisodeGroup(Math.floor(lastWatchedEpisodeIndex / DETAIL_EPISODE_GROUP_SIZE));
+    } else {
+      setSelectedEpisodeGroup(0);
+    }
+  }, [detailOwnerKey, lastWatchedEpisodeIndex]);
+
+  const visibleEpisodeIndices = useMemo(() => {
+    const indices: number[] = [];
+    for (let i = groupStartIndex; i < groupEndIndex; i++) {
+      indices.push(i);
+    }
+    return indices;
+  }, [groupStartIndex, groupEndIndex]);
+
+  const resumePositionMs = (playRecord?.play_time || 0) * 1000;
+
+  const handlePlay = useCallback(
+    (episodeIndex: number, resumeMs?: number) => {
+      if (!detail || detail.id == null) return;
+      abort();
+      router.push({
+        pathname: "/play",
+        params: {
+          q: detail.title,
+          source: detail.source,
+          id: detail.id.toString(),
+          episodeIndex: episodeIndex.toString(),
+          ...(resumeMs && resumeMs > 0 ? { position: Math.round(resumeMs).toString() } : {}),
+        },
+      });
+    },
+    [detail, abort, router]
+  );
 
   if (loading) {
     if (deviceType === "mobile") {
@@ -413,7 +565,7 @@ function DetailScreenInner() {
                 return (
                   <StyledButton
                     key={`${item.source}-${index}`}
-                    onPress={() => setDetail(item)}
+                    onPress={() => handleSelectSource(item)}
                     isSelected={isSelected}
                     style={tvStyles.sourceButton}
                   >
@@ -445,7 +597,7 @@ function DetailScreenInner() {
             </View>
           </View>
 
-          {/* 選集格狀列表 */}
+          {/* 選集格狀列表（超過 30 集自動分組 + memo 化按鈕） */}
           <View style={tvStyles.section}>
             <Text
               style={[
@@ -458,29 +610,39 @@ function DetailScreenInner() {
             >
               選集列表（{detail.episodes.length} 集）
             </Text>
+            {episodeGroupCount > 1 && (
+              <View style={tvStyles.wrapGrid}>
+                {Array.from({ length: episodeGroupCount }, (_, gIdx) => {
+                  const start = gIdx * DETAIL_EPISODE_GROUP_SIZE + 1;
+                  const end = Math.min((gIdx + 1) * DETAIL_EPISODE_GROUP_SIZE, totalEpisodes);
+                  return (
+                    <StyledButton
+                      key={`tv-ep-group-${gIdx}`}
+                      isSelected={clampedEpisodeGroup === gIdx}
+                      onPress={() => setSelectedEpisodeGroup(gIdx)}
+                      text={`${start}-${end}`}
+                      style={tvStyles.episodeGroupButton}
+                      textStyle={{
+                        fontSize: tvLayout.typography.cardMeta,
+                        lineHeight: tvLayout.typography.cardMetaLineHeight,
+                      }}
+                    />
+                  );
+                })}
+              </View>
+            )}
             <View style={tvStyles.wrapGrid}>
-              {detail.episodes.map((_, index) => {
-                const isLastWatched = lastWatchedEpisodeIndex === index;
-                return (
-                  <StyledButton
-                    key={index}
-                    isSelected={isLastWatched}
-                    style={tvStyles.episodeButton}
-                    onPress={() =>
-                      handlePlay(
-                        index,
-                        isLastWatched ? (playRecord?.play_time || 0) * 1000 : undefined
-                      )
-                    }
-                    text={isLastWatched ? `第 ${index + 1} 集 · 上次` : `第 ${index + 1} 集`}
-                    textStyle={{
-                      fontSize: tvLayout.typography.tag,
-                      lineHeight: tvLayout.typography.tagLineHeight,
-                      color: isLastWatched ? "#FFFFFF" : Colors.dark.text,
-                    }}
-                  />
-                );
-              })}
+              {visibleEpisodeIndices.map((index) => (
+                <TvEpisodeButton
+                  key={index}
+                  index={index}
+                  isLastWatched={lastWatchedEpisodeIndex === index}
+                  resumePositionMs={resumePositionMs}
+                  fontSize={tvLayout.typography.tag}
+                  lineHeight={tvLayout.typography.tagLineHeight}
+                  onPlay={handlePlay}
+                />
+              ))}
             </View>
           </View>
         </ScrollView>
@@ -617,7 +779,7 @@ function DetailScreenInner() {
                 return (
                   <View key={`${item.source}-${index}`}>
                     <TouchableOpacity
-                      onPress={() => setDetail(item)}
+                      onPress={() => handleSelectSource(item)}
                       style={[
                         mobileDetailStyles.sourceRow,
                         isSelected && mobileDetailStyles.sourceRowSelected,
@@ -660,42 +822,56 @@ function DetailScreenInner() {
             </View>
           </View>
 
-          {/* 選集 Pill Chips */}
+          {/* 選集 Pill Chips（超過 30 集自動分組 + memo 化按鈕） */}
           <View style={mobileDetailStyles.section}>
             <Text style={mobileDetailStyles.sectionHeader}>
               選集（{detail.episodes.length} 集）
             </Text>
-            <View style={mobileDetailStyles.episodeGrid}>
-              {detail.episodes.map((_, index) => {
-                const isLastWatched = lastWatchedEpisodeIndex === index;
-                return (
-                  <TouchableOpacity
-                    key={index}
-                    style={[
-                      mobileDetailStyles.episodePill,
-                      isLastWatched && mobileDetailStyles.episodePillSelected,
-                    ]}
-                    onPress={() =>
-                      handlePlay(
-                        index,
-                        isLastWatched ? (playRecord?.play_time || 0) * 1000 : undefined
-                      )
-                    }
-                    activeOpacity={0.75}
-                    accessibilityRole="button"
-                  >
-                    <Text
+            {episodeGroupCount > 1 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={mobileDetailStyles.episodeGroupRow}
+              >
+                {Array.from({ length: episodeGroupCount }, (_, gIdx) => {
+                  const start = gIdx * DETAIL_EPISODE_GROUP_SIZE + 1;
+                  const end = Math.min((gIdx + 1) * DETAIL_EPISODE_GROUP_SIZE, totalEpisodes);
+                  const isActiveGroup = clampedEpisodeGroup === gIdx;
+                  return (
+                    <TouchableOpacity
+                      key={`mob-ep-group-${gIdx}`}
                       style={[
-                        mobileDetailStyles.episodePillText,
-                        isLastWatched && mobileDetailStyles.episodePillTextSelected,
+                        mobileDetailStyles.episodeGroupPill,
+                        isActiveGroup && mobileDetailStyles.episodeGroupPillSelected,
                       ]}
-                      numberOfLines={1}
+                      onPress={() => setSelectedEpisodeGroup(gIdx)}
+                      activeOpacity={0.75}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: isActiveGroup }}
                     >
-                      {isLastWatched ? `第 ${index + 1} 集 · 上次` : `第 ${index + 1} 集`}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
+                      <Text
+                        style={[
+                          mobileDetailStyles.episodeGroupPillText,
+                          isActiveGroup && mobileDetailStyles.episodeGroupPillTextSelected,
+                        ]}
+                      >
+                        {start}-{end}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            )}
+            <View style={mobileDetailStyles.episodeGrid}>
+              {visibleEpisodeIndices.map((index) => (
+                <MobileEpisodePill
+                  key={index}
+                  index={index}
+                  isLastWatched={lastWatchedEpisodeIndex === index}
+                  resumePositionMs={resumePositionMs}
+                  onPlay={handlePlay}
+                />
+              ))}
             </View>
           </View>
         </ScrollView>
@@ -764,7 +940,7 @@ function DetailScreenInner() {
                 return (
                   <StyledButton
                     key={index}
-                    onPress={() => setDetail(item)}
+                    onPress={() => handleSelectSource(item)}
                     isSelected={isSelected}
                     style={dynamicStyles.sourceButton}
                   >
@@ -788,14 +964,32 @@ function DetailScreenInner() {
           </View>
           <View style={dynamicStyles.episodesContainer}>
             <ThemedText style={dynamicStyles.episodesTitle}>播放列表</ThemedText>
+            {episodeGroupCount > 1 && (
+              <View style={dynamicStyles.episodeList}>
+                {Array.from({ length: episodeGroupCount }, (_, gIdx) => {
+                  const start = gIdx * DETAIL_EPISODE_GROUP_SIZE + 1;
+                  const end = Math.min((gIdx + 1) * DETAIL_EPISODE_GROUP_SIZE, totalEpisodes);
+                  return (
+                    <StyledButton
+                      key={`tab-ep-group-${gIdx}`}
+                      isSelected={clampedEpisodeGroup === gIdx}
+                      onPress={() => setSelectedEpisodeGroup(gIdx)}
+                      text={`${start}-${end}`}
+                      style={dynamicStyles.episodeButton}
+                      textStyle={dynamicStyles.episodeButtonText}
+                    />
+                  );
+                })}
+              </View>
+            )}
             <View style={dynamicStyles.episodeList}>
-              {detail.episodes.map((_, index) => (
-                <StyledButton
+              {visibleEpisodeIndices.map((index) => (
+                <TabletEpisodeButton
                   key={index}
-                  style={dynamicStyles.episodeButton}
-                  onPress={() => handlePlay(index)}
-                  text={`第 ${index + 1} 集`}
+                  index={index}
+                  buttonStyle={dynamicStyles.episodeButton}
                   textStyle={dynamicStyles.episodeButtonText}
+                  onPlay={handlePlay}
                 />
               ))}
             </View>
@@ -961,6 +1155,11 @@ const tvStyles = StyleSheet.create({
   badgeText: {
     color: "#FFFFFF",
     fontWeight: "700",
+  },
+  episodeGroupButton: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    minHeight: 38,
   },
   episodeButton: {
     minWidth: 108,
@@ -1294,6 +1493,30 @@ const mobileDetailStyles = StyleSheet.create({
     height: IOSTheme.hairlineWidth,
     backgroundColor: IOSTheme.colors.separator,
     marginLeft: 16,
+  },
+  episodeGroupRow: {
+    gap: 8,
+    paddingBottom: 10,
+  },
+  episodeGroupPill: {
+    height: 32,
+    paddingHorizontal: 12,
+    borderRadius: IOSTheme.radii.pill,
+    backgroundColor: IOSTheme.colors.groupedBackground,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  episodeGroupPillSelected: {
+    backgroundColor: IOSTheme.colors.accentMuted,
+  },
+  episodeGroupPillText: {
+    color: IOSTheme.colors.secondaryLabel,
+    fontSize: 13,
+    fontWeight: "500",
+  },
+  episodeGroupPillTextSelected: {
+    color: IOSTheme.colors.accent,
+    fontWeight: "600",
   },
   episodeGrid: {
     flexDirection: "row",

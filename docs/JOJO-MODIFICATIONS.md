@@ -502,7 +502,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   - **TypeScript（`npx tsc --noEmit`）**：`34 errors`，`0` 新增（33 於 `utils/__tests__/DeviceUtils.test.ts`、1 於 `utils/__tests__/ResponsiveStyles.test.ts`）。
   - **ESLint（改動檔）**：`0 errors`（`ResponsiveNavigation.tsx` 2 warnings、`v4FocusAndStability.test.ts` 2 warnings，皆為既有警告）。
   - **靜態檢查**：UI 無殘留 `v6`、改動檔無 inline ref callback、`app/live.tsx` 所有 `Pressable` 皆函式 style。
-- **APK 資訊**：Gradle assembleRelease BUILD SUCCESSFUL（4m52s，armeabi-v7a+arm64-v8a）；JOJO-TV-v7.apk 66,236,240 bytes、com.oriontv、versionCode 7、versionName 1.3.14、簽名與 v6 相同（SHA-256 fac61745…）可覆蓋安裝；已上傳 gdrive「TV APK」資料夾（rclone 遠端清單確認）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v7.apk（HEAD 200）。監督者親自複跑 Jest 171/172（唯一既有 ThemedText 快照失敗）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors。
+- **APK 資訊**：Gradle assembleRelease BUILD SUCCESSFUL（4m52s，armeabi-v7a+arm64-v8a）；JOJO-TV-v7.apk 66,236,240 bytes、com.oriontv、versionCode 7、versionName 1.3.14、簽名與 v6 相同（SHA-256 fac61745…）可覆蓋安裝；已上傳 gdrive「TV APK」資料夾（rclone 遠端清單確認）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v7.apk（HEAD 200）。監督者親自複跑 Jest 171/172（唯一既有 ThemedText 快照失敗）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors。
 - **待真機實測項**：
   1. 手機橫向轉動時維持 mobile 佈局並自動進入全螢幕（無平板側欄、無大塊 Header、無底部 Tab、StatusBar 隱藏）。
   2. 手機直向點播放區右下角 `Maximize` 進入手動全螢幕，點 `Minimize` 返回直向版面；直向→橫向→直向旋轉切換不卡在全螢幕，且串流不斷線重載（無 remount）。
@@ -517,7 +517,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 - **C 焦點保留**：hasTVPreferredFocus 單次武裝（任一卡聚焦後解除，restoreKey/focusRestoreSignal 變化重新武裝）；attemptRestoreFocus 移除 fallback 聚焦第一張；TV 最後一列 nextFocusDown 鎖定自身（loading 中/已到底按「下」不逃去側欄/頂部，append 後自動解鎖/接管）；footer 固定高度 76 不跳動；keyExtractor 改 source+id+year 防同名碰撞。
 - **未動**：play.tsx、LivePlayer、useTVRemoteHandler、VideoCard.tv（mtime 驗證）、直播、廣告過濾預設關、自動更新關、手機 iOS 版面。無 inline ref；改動檔 Pressable 函式 style（tablet header 既有靜態 style 非本次範圍）。
 - **版本 bump v8**：versionCode 8、設定頁「JOJO TV 改版 v8（基於 1.3.14）」，UI 無 v7 殘留。
-- **驗收（監督者親自複跑）**：Jest 187/188（唯一失敗既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 6m34s（armeabi-v7a+arm64-v8a）。APK JOJO-TV-v8.apk 66,238,309 bytes、com.oriontv、versionCode 8、versionName 1.3.14、簽名 SHA-256 與 v7 相同（fac61745…）可覆蓋安裝；已上傳 gdrive「TV APK」（rclone 遠端清單確認大小）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v8.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v7-backup.patch（改前）與 jojo-tv-v8.patch。
+- **驗收（監督者親自複跑）**：Jest 187/188（唯一失敗既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 6m34s（armeabi-v7a+arm64-v8a）。APK JOJO-TV-v8.apk 66,238,309 bytes、com.oriontv、versionCode 8、versionName 1.3.14、簽名 SHA-256 與 v7 相同（fac61745…）可覆蓋安裝；已上傳 gdrive「TV APK」（rclone 遠端清單確認大小）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v8.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v7-backup.patch（改前）與 jojo-tv-v8.patch。
 - **待真機實測**：TV 首頁/收藏/搜尋捲動不重疊且焦點框不被裁；連續往下瀏覽預載體感不卡 loading；底列按「下」鎖定與 append 後解鎖；返回還原焦點/捲動；手機迴歸（首頁捲動、直播全螢幕選台）；TV 播放/直播選台迴歸。
 
 ## v9（2026-12-21）TV 首頁手動 Windowing、Memo 與穩定 Props（解決越滑越卡）
@@ -546,7 +546,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   - `app/index.tsx`、`app/favorites.tsx`、`app/search.tsx`：`renderContentItem` / `renderItem` 改 `useCallback`（確認傳入 `VideoCard` 的 props 皆為 primitive 或穩定參照：`api` 模組單例、`fetchInitialData` Zustand action、per-key 快取 callback）。
 - **版本 bump v9**：`android/app/build.gradle` `versionCode 8` → `9`；設定頁版本字樣全部更新為 `JOJO TV 改版 v9（基於 1.3.14）`（`app/settings.tsx`、`components/settings/UpdateSection.tsx` 及 `v4FocusAndStability.test.ts`、`v5RefStabilityAndRename.test.ts` 同步），UI 無 `v8` 殘留。
 - **未動清單**：`app/play.tsx`、`components/LivePlayer.tsx`、`hooks/useTVRemoteHandler.ts`、直播頁、廣告過濾（預設關）、自動更新（關）、v8 預載 60 筆策略；未引入新套件（未改用 FlatList/FlashList）；無 inline ref callback；Pressable 維持函式 style。
-- **APK 資訊**：監督者親自複跑 Jest 200/201（唯一失敗既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 6m31s（armeabi-v7a+arm64-v8a）。APK JOJO-TV-v9.apk 66,244,422 bytes、com.oriontv、versionCode 9、versionName 1.3.14、簽名 SHA-256 與 v8 相同（fac61745…）可覆蓋安裝；已上傳 gdrive「TV APK」（rclone 遠端清單確認大小）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v9.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v8-backup.patch（改前）與 jojo-tv-v9.patch。
+- **APK 資訊**：監督者親自複跑 Jest 200/201（唯一失敗既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 6m31s（armeabi-v7a+arm64-v8a）。APK JOJO-TV-v9.apk 66,244,422 bytes、com.oriontv、versionCode 9、versionName 1.3.14、簽名 SHA-256 與 v8 相同（fac61745…）可覆蓋安裝；已上傳 gdrive「TV APK」（rclone 遠端清單確認大小）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v9.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v8-backup.patch（改前）與 jojo-tv-v9.patch。
 - **待真機實測項**：
   1. TV 首頁滑到 200/400 筆以上時流暢度與記憶體表現（無明顯卡頓與越滑越慢）。
   2. TV 方向鍵連續按「下」穿透視窗邊界、快速長按「下/上」不掉焦點、不跳去側欄/頂部。
@@ -561,10 +561,10 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 - **全分類 API 盤點（arm 本機直連 moontv-core:3002，App 相同登入授權，pageSize=20）**：`GET /api/douban?type=&tag=` 共 26 組——正常 20 筆：tv 热门/国产剧/美剧/英剧/韩剧/日剧/港剧/日本动画/综艺、movie 热门/最新/经典/豆瓣高分/冷门佳片/华语/欧美/韩国/日本，movie top250 回 25 筆；**0 筆（http 200 空 list）**：movie 动作/喜剧/爱情/科幻/悬疑/恐怖、tv 动画。LunaTV `/api/douban` 轉發豆瓣 `movie.douban.com/j/search_subjects`，該上游不支援類型 tag（直連豆瓣實測同樣 0 筆）；`/api/douban/categories` 類型 type 亦 0 筆。
 - **修法**：`services/api.ts` 新增 `shouldUseDoubanRecommends`，上述 7 組改打 LunaTV `GET /api/douban/recommends?kind=&limit=&start=&category=<中文類型>&format=<tv 动画=电视剧>&region=&year=&platform=&sort=&label=`（實測 movie 六類型各 19 筆、tv 动画 20 筆、start=19/38/100 分頁正常）；`DoubanResponse.hasMore` 於 recommends 路徑以 `list.length>=15` 判定（19 筆不誤判到底），homeStore 優先採用。空結果不寫入 5 分鐘快取、空快取視為無快取重抓。
 - **空白畫面第二根因**：`app/index.tsx` fadeAnim 於 loading 時歸零、僅 contentData>0 才淡入，空結果時 emptyMessage 被 opacity 0 遮住。改為 !loading 即淡入；空結果明確顯示「此分類暫無內容」＋重試（手機 retryPill、TV StyledButton 焦點可達並接 nextFocusUp/Left）；container 過渡態（有 tags 無 tag）顯示 spinner 不閃空狀態。
-- **載入速度量測（同盤點）**：分類 API 本機直連 TTFB 多數 0.35–0.51s（首打 热门剧集 1.28s）、回應僅約 3KB，TTFB≈總時間＝時間花在 LunaTV 轉發豆瓣上游等待，非傳輸；recommends 路徑 0.38–1.40s。海報經 LunaTV image-proxy 本機 0.02–0.05s/張（約 17–33KB，偶見 2.07s 上游慢）；豆瓣圖床直連回 418（防盜鏈，App 走 proxy 正確）。公網路徑 <your-lunatv-host> 首頁 TTFB 0.16s（arm 上量測，API 需登入未量公網全程）。結論：loading 慢主要是豆瓣上游回應時間＋海報逐張載入，非 TV box RAM（v9 虛擬化已解渲染累積）。
+- **載入速度量測（同盤點）**：分類 API 本機直連 TTFB 多數 0.35–0.51s（首打 热门剧集 1.28s）、回應僅約 3KB，TTFB≈總時間＝時間花在 LunaTV 轉發豆瓣上游等待，非傳輸；recommends 路徑 0.38–1.40s。海報經 LunaTV image-proxy 本機 0.02–0.05s/張（約 17–33KB，偶見 2.07s 上游慢）；豆瓣圖床直連回 418（防盜鏈，App 走 proxy 正確）。公網路徑 <luna-host> 首頁 TTFB 0.16s（arm 上量測，API 需登入未量公網全程）。結論：loading 慢主要是豆瓣上游回應時間＋海報逐張載入，非 TV box RAM（v9 虛擬化已解渲染累積）。
 - **版本 bump v10**：versionCode 10、設定頁「JOJO TV 改版 v10（基於 1.3.14）」，UI 無 v9 殘留。新增 `services/__tests__/apiDouban.test.ts`、擴充 homeStore 測試（路由/hasMore/空不快取）。
 - **未動**：play.tsx、LivePlayer、useTVRemoteHandler、直播、廣告過濾（預設關）、自動更新（關）；v8 預載/焦點、v9 windowing/memo 保留。
-- **APK 資訊**：監督者親自複跑 Jest 208/209（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 4m42s。APK JOJO-TV-v10.apk 66,245,009 bytes、com.oriontv、versionCode 10、versionName 1.3.14、簽名 SHA-256 與 v9 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 遠端清單確認）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v10.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v9-backup.patch（+untracked tar，改前）與 jojo-tv-v10.patch。待 JOJO 真機驗證：手機/TV 電影六類型與電視劇動畫有內容、空分類空狀態與重試、焦點/捲動迴歸。
+- **APK 資訊**：監督者親自複跑 Jest 208/209（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 4m42s。APK JOJO-TV-v10.apk 66,245,009 bytes、com.oriontv、versionCode 10、versionName 1.3.14、簽名 SHA-256 與 v9 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 遠端清單確認）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v10.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v9-backup.patch（+untracked tar，改前）與 jojo-tv-v10.patch。待 JOJO 真機驗證：手機/TV 電影六類型與電視劇動畫有內容、空分類空狀態與重試、焦點/捲動迴歸。
 
 
 ## v11（2026-12-22）分類擴充：電影 45／電視劇 35、地區 recommends 映射與 chips 全掛載
@@ -601,7 +601,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   - **TypeScript（`npx tsc --noEmit`）**：`34 errors`，`0` 新增（33 於 `utils/__tests__/DeviceUtils.test.ts`、1 於 `utils/__tests__/ResponsiveStyles.test.ts`）。
   - **ESLint（本次改動 9 檔）**：`0 errors`（6 warnings，皆為測試檔既有 `import/first`）。
   - **靜態檢查**：UI／設定檔無 `v10` 殘留、改動檔無 inline ref callback。
-- **APK 資訊**：監督者親自複跑 Jest 210/211（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 4m26s。APK JOJO-TV-v11.apk 66,246,886 bytes、com.oriontv、versionCode 11、versionName 1.3.14、簽名 SHA-256 與 v10 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 遠端清單確認）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v11.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v10-backup.patch（+untracked tar，改前）與 jojo-tv-v11.patch。
+- **APK 資訊**：監督者親自複跑 Jest 210/211（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 4m26s。APK JOJO-TV-v11.apk 66,246,886 bytes、com.oriontv、versionCode 11、versionName 1.3.14、簽名 SHA-256 與 v10 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 遠端清單確認）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v11.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v10-backup.patch（+untracked tar，改前）與 jojo-tv-v11.patch。
 - **待真機驗證項**：
   1. TV 遙控器於「電視劇（35 項）」與「電影（45 項）」橫向子分類 chips 連續向右移至最後一顆（`纪录片`/`同性`）無焦點斷鏈、捲動順暢且選中 chip 正確置中。
   2. TV 切換主分類或從詳情頁返回時，已選中子分類 chip 是否捲入可視區且焦點還原正常。
@@ -647,7 +647,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   - `android/app/build.gradle`：`versionCode 11` → `12`。
   - 設定頁版本字樣全面更新為 `JOJO TV 改版 v12（基於 1.3.14）`（`app/settings.tsx`、`components/settings/UpdateSection.tsx` 及 `v4FocusAndStability.test.ts`、`v5RefStabilityAndRename.test.ts`），UI 無 `v11` 殘留。
   - 新增 `services/__tests__/audioVolume.test.ts`；擴充 `stores/__tests__/settingsStore.test.ts`。
-- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
+- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
 - **待真機驗證項**：
   1. 正片對話音量是否明顯加大且清晰自然（`standard` 約 +7 dB、`strong` 約 +11 dB 感知）。
   2. 片中插播廣告段是否被有效壓縮限幅、不比正片大聲。
@@ -657,7 +657,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   6. 退出播放頁／直播頁後，其他 App 或系統提示音量是否恢復正常（確認 `release` 無殘留）。
   7. Android TV 遙控器於設定頁「音量增強」三顆按鈕間左右移動、上下接回 `AdFilterSection`／下一區塊焦點是否順暢，選中藍態與焦點外框是否清楚區分。
 
-- **APK 資訊（監督者補）**：Jest 216/217（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 5m19s。APK JOJO-TV-v12.apk 66,254,915 bytes、com.oriontv、versionCode 12、versionName 1.3.14、簽名 SHA-256 與 v11 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v12.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v11-backup.patch 與 jojo-tv-v12.patch。音量檔位點擊即持久化（監督者小修，不依賴儲存按鈕）。
+- **APK 資訊（監督者補）**：Jest 216/217（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 5m19s。APK JOJO-TV-v12.apk 66,254,915 bytes、com.oriontv、versionCode 12、versionName 1.3.14、簽名 SHA-256 與 v11 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v12.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v11-backup.patch 與 jojo-tv-v12.patch。音量檔位點擊即持久化（監督者小修，不依賴儲存按鈕）。
 
 
 ---
@@ -701,7 +701,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   - `android/app/build.gradle`：`versionCode 12` → `13`。
   - 設定頁版本字樣全面更新為 `JOJO TV 改版 v13（基於 1.3.14）`（`app/settings.tsx`、`components/settings/UpdateSection.tsx` 及對應測試斷言），UI 無 `v12` 殘留。
   - 新增/擴充測試：Rule 4 三情境、master stats 彙總、timeout 常數 / 404 不重試 / 5xx 重試 / self-check 重試 / Accept header、`sourceAdFilter` 分級、`setAdFilterEnabled` 即時持久化、`adFilterStatus` 寫入與重置、`detailStore` 來源優先與關閉時原序。
-- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
+- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
 - **待真機驗證項**：
   1. 量子（`lzi`）來源開啟廣告過濾後，重開 App 確認開關仍為開啟，且播放時廣告段確實消失。
   2. 播放頁 Toast 提示顯示正確（`已去廣告 N 段` / `此來源未偵測到廣告段` / `此來源無法去廣告`＋原因），且同集不重複洗版。
@@ -709,7 +709,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   4. 換源清單中「可去廣告 / 廣告難去除」小標籤在 TV 與手機版面不擠、焦點正常。
   5. 控制列「`+30秒`」按鈕在 TV 焦點鏈可達、點擊正確快進 30 秒，且不擠壞既有按鈕列。
 
-- **APK 資訊（監督者補）**：Jest 230/231（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 4m25s。APK JOJO-TV-v13.apk 66,256,388 bytes、com.oriontv、versionCode 13、versionName 1.3.14、簽名 SHA-256 與 v12 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v13.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v12-backup.patch 與 jojo-tv-v13.patch。
+- **APK 資訊（監督者補）**：Jest 230/231（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 4m25s。APK JOJO-TV-v13.apk 66,256,388 bytes、com.oriontv、versionCode 13、versionName 1.3.14、簽名 SHA-256 與 v12 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v13.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v12-backup.patch 與 jojo-tv-v13.patch。
 
 
 ---
@@ -793,7 +793,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   5. **狀態顯示（`services/audioVolume.ts`）**：`formatAudioVolumeStatus` 解析 `@session`／`@global` 後綴（`error:` 前綴優先處理避免誤切），分別顯示「`已啟用（播放器 session，...）`」或「`已啟用（全域混音，可能不作用，...）`」；無後綴舊字串維持相容。
   6. **JS 觸發點補強（`hooks/useVideoHandlers.ts`、`components/LivePlayer.tsx`）**：兩處播放 `onLoad` 皆非阻塞 re-apply 目前 `audioVolumeMode` 並更新 `audioVolumeEffectStatus`（具 `isMountedRef` 防護），確保播放器建立及換源／換集後 effect 改掛至真實 session。
 - **待真機驗證補充**：從播放中（或直播中）切到設定頁查看「目前狀態」，確認是否顯示「`播放器 session`」；以及開啟強檔播放時是否較第一輪 `@global` 有明顯音量提升且廣告不爆音。
-- **APK 資訊（監督者補）**：Jest 244/245（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 3m59s。APK JOJO-TV-v14.apk 66,259,717 bytes、com.oriontv、versionCode 14、versionName 1.3.14、簽名 SHA-256 與 v13 相同（fac61745…）；dex 內 mPlayerData/getAudioSessionId/VideoView 名稱保留確認。已上傳 gdrive「TV APK」（rclone 清單確認）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v14.apk（200、Content-Length 相符）。備份 jojo-tv-v13-backup.patch 與 jojo-tv-v14.patch。
+- **APK 資訊（監督者補）**：Jest 244/245（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 3m59s。APK JOJO-TV-v14.apk 66,259,717 bytes、com.oriontv、versionCode 14、versionName 1.3.14、簽名 SHA-256 與 v13 相同（fac61745…）；dex 內 mPlayerData/getAudioSessionId/VideoView 名稱保留確認。已上傳 gdrive「TV APK」（rclone 清單確認）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v14.apk（200、Content-Length 相符）。備份 jojo-tv-v13-backup.patch 與 jojo-tv-v14.patch。
 
 
 ---
@@ -871,7 +871,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 7. 關／標準／強三檔切換與重開 App 持久化。
 8. 退出播放／直播後是否正常釋放音效，不影響其他 App。
 
-- **APK 資訊（監督者補）**：agy 實作（Helium High）、監督者審 diff 並親自複跑 Jest 244/245（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors（2 個既有 import/first warnings）；Gradle assembleRelease BUILD SUCCESSFUL 6m02s。APK JOJO-TV-v15.apk 66,258,925 bytes、com.oriontv、versionCode 15、versionName 1.3.14、簽名 SHA-256 與 v14 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認大小相符）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v15.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v14-backup.patch（+untracked tar，改前）與 jojo-tv-v15.patch（+untracked tar）。
+- **APK 資訊（監督者補）**：agy 實作（Helium High）、監督者審 diff 並親自複跑 Jest 244/245（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors（2 個既有 import/first warnings）；Gradle assembleRelease BUILD SUCCESSFUL 6m02s。APK JOJO-TV-v15.apk 66,258,925 bytes、com.oriontv、versionCode 15、versionName 1.3.14、簽名 SHA-256 與 v14 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認大小相符）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v15.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v14-backup.patch（+untracked tar，改前）與 jojo-tv-v15.patch（+untracked tar）。
 
 
 ---
@@ -936,7 +936,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 6. 退出播放／直播後 Visualizer 與 `HandlerThread` 是否正常釋放，不影響其他 App。
 7. 檢查 `logcat -s AudioVolumeModule` 確認 AGC 啟動／停止／gain 變化（>= 3dB 節流）日誌正常。
 
-- **APK 資訊（監督者補）**：agy 實作（Helium High）、監督者審 diff 並修正參數（deadband/release/靜音即時凍結/SCALING_MODE_AS_PLAYED）後親自複跑 Jest 256/257（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors（2 個既有 import/first warnings）；Gradle assembleRelease BUILD SUCCESSFUL 4m55s。APK JOJO-TV-v16.apk 66,268,986 bytes、com.oriontv、versionCode 16、versionName 1.3.14、簽名 SHA-256 與 v15 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認大小相符）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v16.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v15-backup.patch（+untracked tar，改前）與 jojo-tv-v16.patch（+untracked tar）。
+- **APK 資訊（監督者補）**：agy 實作（Helium High）、監督者審 diff 並修正參數（deadband/release/靜音即時凍結/SCALING_MODE_AS_PLAYED）後親自複跑 Jest 256/257（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors（2 個既有 import/first warnings）；Gradle assembleRelease BUILD SUCCESSFUL 4m55s。APK JOJO-TV-v16.apk 66,268,986 bytes、com.oriontv、versionCode 16、versionName 1.3.14、簽名 SHA-256 與 v15 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 清單確認大小相符）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v16.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v15-backup.patch（+untracked tar，改前）與 jojo-tv-v16.patch（+untracked tar）。
 
 ---
 
@@ -1031,7 +1031,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 5. **電影天堂實驗開關**：確認預設關閉；開啟廣告過濾與實驗開關後播放電影天堂來源，觀察是否顯示「實驗模式：已移除 N 個分段標記」以及 ExoPlayer 實際是否跳過廣告或產生卡頓/跳段。
 6. **TV 焦點鏈與手機版面**：設定頁 `adfilter -> 電影天堂實驗 -> sourceHealth -> audioVolume` 上下方向鍵順暢、無跳格或死按鈕；手機版面顯示正常。
 
-- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
+- **APK 資訊（監督者補）**：agy 實作（功能四項+UI 四項）、Gemini Neon 兩輪審查（功能+UI）採納修復後監督者親自複跑 Jest 290/291（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL。APK JOJO-TV-v17.apk 66,301,484 bytes、com.oriontv、versionCode 17、versionName 1.3.14、簽名 SHA-256 與 v16 相同（fac61745…）、Manifest 含 networkSecurityConfig 且兩張 Certum 憑證資源入包；已上傳 gdrive「TV APK」+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v17.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v16-backup.patch（+untracked tar，改前）與 jojo-tv-v17.patch（+untracked tar）。
 
 ---
 
@@ -1068,3 +1068,61 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 - `assembleRelease` `BUILD SUCCESSFUL 8m35s`（`armeabi-v7a` + `arm64-v8a`）；APK 66,300,094 bytes、`com.oriontv`、`versionCode 17`、`versionName 1.3.14`、簽名 SHA-256 `fac61745…` 與 v16/v17 相同；`aapt2` 確認 Manifest 含 `WAKE_LOCK`、`usesCleartextTraffic`、`networkSecurityConfig`，resources 含 `raw/certum_trusted_network_ca`、`raw/certum_trusted_root_ca`、`xml/network_security_config`。
 - 版號不遞增理由：純路徑/自動化修正 + 補回 `app.json` 已宣告的 `WAKE_LOCK`，無功能變更；同版號 17 覆蓋 `JOJO-TV-v17.apk` 上傳 Drive「TV APK」與 `download/`（監督者執行）。
 - 待真機驗證：覆蓋安裝後 ffzy Certum 鏈來源播放、廣告代理與 HTTP 來源不受影響（與 v17 清單第 4 項相同，本次重建未改變該行為）。
+
+---
+
+## v18（2026-12-24）三路 review 修復版 + SSL Trust anchor 真修 + 失效標籤時效
+
+> 改前監督者已備份 v17（`~/oriontv-adfilter/backups/v17-tracked.patch` + `v17-untracked.tgz`）。agy 三批實作（Neon High）：A 播放/廣告/音量、B 列表/焦點/UI、C 健康/EPG/設定/copy-config/SSL；監督者 bump versionCode、親自複跑 Jest/tsc/ESLint、建置上傳。守則：未碰焦點鏈與虛擬化核心既有正確行為、廣告過濾預設關、自動更新維持關、同 debug keystore 簽名。
+
+### SSL Trust anchor 真機未生效（優先，JOJO 真機診斷截圖）
+- **症狀**：v17（含 Certum 補錨）真機仍 `SSLHandshakeException: Trust anchor for certification path not found`，主機 `vip.ffzy-online2.com`（非凡影視）與 `vip.dytt-video.com`（電影天堂 dyttzy）。JOJO 裝的是否 copy-config 修正後重建的同版號 v17 無法確認，v18 遞增版號消除疑慮。
+- **查證**：ffzy host/CA 未換（Certum DV TLS G2 R39 → Certum Trusted Root cross → Certum Trusted Network，arm 驗證 ok、根路徑 403/502 為 CDN 節點差異）；dytt 為 Let's Encrypt YR2 → Root YR → ISRG Root X1 cross（arm ok）。`network_security_config.xml` 位置/語法/base-config trust-anchors（system+兩張 Certum PEM raw）正確，PEM 單證格式 Android 接受。根因研判：expo-av 14 資料源自建 `OkHttpClient.Builder().build()`（OkHttp 3.14.9），OkHttp chain cleaner 依 `TrustManager.getAcceptedIssuers()` 建鏈，部分舊 Android 機上盒未將 NSC 自訂 raw CA 納入 acceptedIssuers（且可能缺 ISRG Root X1），NSC 補錨因此未生效；RN JS fetch（廣告過濾/解析度抓清單）同理可能受影響。
+- **修法（不做 trust-all、保留 hostname 驗證）**：新增 `CompositeTrustManager.kt`（xml overlay + android 同步）合併系統預設與 res/raw 三根（Certum Trusted Network、Certum Trusted Root、ISRG Root X1，後者自 arm 系統憑證庫複製並加入 NSC）；`checkServerTrusted` 先系統後自訂、皆失敗拋原例外，`getAcceptedIssuers` 回傳合併。接入 (a) `MainApplication.onCreate` 以 `OkHttpClientProvider.setOkHttpClientFactory` 設定 RN fetch client（保留預設 timeout/cookie/cache）；(b) expo-av `SharedCookiesDataSourceFactory.java` 以反射取得 CompositeTrustManager 並 `builder.sslSocketFactory(...)`（library module 無法編譯期依賴 :app，proguard 補 keep）。兩處 patch 均納入 `scripts/copy-config.sh` 冪等錨定；**`yarn install` 覆蓋 node_modules 後須重跑 `yarn copy-config`**。
+- **暴風**：`p.bvvvvvvv7f.com` 回 404 為來源失效非 SSL，不修憑證。
+- **真機驗證步驟**：覆蓋安裝 v18 後 (1) 選非凡影視播放，確認不再 SSLHandshakeException；(2) 選電影天堂（dytt）播放確認；(3) 設定頁錯誤診斷確認無新增 ffzy/dytt SSL 紀錄；(4) 量子/直播/HTTP 來源與廣告代理不受影響。若仍 SSL 失敗，請截設定頁診斷該筆（脫敏原始錯誤欄：主機+例外類型）回報。
+
+### 選源面板四源判讀（JOJO 照片）與失效標籤
+- 量子（可去廣告、608p、選中）：608p 為 `services/m3u8.ts` 實測抓第一集 master playlist 取最高 `RESOLUTION` height 組字串（如 1080x608），非 LunaTV 欄位；單碼率 media playlist 無 RESOLUTION 則無標示，邏輯正確。原解析度排序鍵只認 1080/720/480/360，608p 落 0 分低於 360p，v18 改數值解析（2160>1440>1080>720>608>540>480>360）。
+- 非凡影視（可去廣告、失效）：即 ffzy，失效標籤來自播放失敗紀錄（見下），實際錯誤為 SSL（上節），v18 修 SSL 後應可播。
+- 電影天堂資源（廣告難去除）：名稱關鍵字分類（`utils/sourceAdFilter.ts`），實驗 strip 開關預設關不變。
+- 暴風資源（失效）：實際 404，來源失效。
+- **失效標籤邏輯**：`detailStore.failedSources` 記憶體 Set，`init`（換片搜尋）清空、自動換源時 `markSourceAsFailed` 加入；非即時探測、非健康統計、不持久化。舊版成功後從未清除，同片工作階段手動選回已修復源播成功仍標失效且自動換源永遠排除。v18：平行記 `{failedAt, reason}`；持續播放達 5 秒成功門檻清除標記；10 分鐘內顯示紅字「失效」（自動換源跳過），逾時琥珀字「曾失敗」（自動換源排未失敗源之後可重新考慮）；手動選源永不阻擋。
+
+### A 播放/廣告/音量（1–7）
+1. AGC 閉迴路：含 MBC+Limiter 靜態模型模擬，採補償縮放 `appliedDelta/effectiveRatio`（反解軟拐點局部斜率）。模擬（standard 對白 -37→廣告 -18 dBFS）：300ms gain -7.08dB、1.5s 輸出 -15.01dB 0 過沖 0 振盪；波動廣告穩態抖動 0.18dB（v16 全量補償 1.17dB）；回對白 3–4s 回死區。靜音凍結上限 5s 後 1.2dB/s 緩升至 0；換集/換源 `onSourceChange()` 不瞬跳、低電平 2dB/s 回升、高音量立即取消回升。TS 與 Kotlin（xml/android 同步）一致。
+2. 音效世代序號：native `AtomicLong commandSeq`，晚到舊序號回 stale 不建 Visualizer/HandlerThread；JS promise chain 序列化 apply/release，排隊被取代者略過；呼叫點忽略 stale。
+3. playerStore 世代 guard（loadVideo/handleVideoError 每個 await 檢查）、setDetail 收藏查詢 try/catch 降級不半更新、換源同步清 `resolvedEpisodeUrl`；舊 Video 回呼 URI/attempt 比對（不解除 watchdog、不誤記健康、不蓋錯誤畫面）；LivePlayer 世代 ref + 有限重連（3 次、1/2/4s 退避、換台重置）。
+4. m3u8AdFilter：跨區塊 KEY/MAP 繼承補寫；Rule1 雙邊鄰居皆 ≥120s；duration 未知不刪；Rule4 納入 BYTERANGE；strip 一併刪 DISCONTINUITY-SEQUENCE；master 子清單併發 4、visited 防循環、字幕 MEDIA 不處理；isM3u8Url 只看 path；fetch 上限 4MB。註：RN fetch 多無 stream reader 時走 Content-Length 預檢 + text 大小檢查，無法中途斷 TCP。
+5. adFilterService：get sliding TTL + LRU、播放中清單 pin（起播釘、換集/換源/fallback/reset 解）、fallback 保留位置、逾時晚到不 register 且回滾、retry 指數退避（200→400ms 上限 1000ms、2 次）。
+6. playbackError：未截斷字串分類、cause 遞迴深度 8 + seen 防循環、HTTP subType 細分（401/403/404/429/4xx/5xx，保留原 type 相容）、脫敏擴充簽章參數名單與 Authorization/Cookie 遮罩。
+7. Watchdog：暫停延後重排、seek 重置 baseline、seek 存檔快照（換集/換源放棄寫入）、錯誤頁換源 skipHealthFailure 不污染統計、play effect 不因 title reset。
+
+### B 列表/焦點/UI（8–13）
+8. 手機啟用 windowing（TV 路徑不變）；StyledButton styles 模組層常數；detail 超 30 集分組 + 選集按鈕 memo。
+9. loading/error 焦點：contentTarget 指重試/前往設定按鈕、firstCardHandle 清除、error 重試接焦點、初始焦點給 active chip、同項重按 error/empty 重試、未設定伺服器顯示設定提示不無限轉圈。
+10. 返回還原 pending 待 append 重試（上限 8 次/5 秒）、捲動清除以可達性判定、computeRenderWindow focusedRow 擴張上限 16 列 + 測試。
+11. 直播 getItemLayout/initialScrollIndex、preferred focus 首次後解除、EPG TTL 刷新/失敗退避重試（30s→300s、6 次）/手機直式觸發、同 URL 頻道 id 唯一、group 改 Map 防 __proto__。
+12. PlayerControls selector + progress 獨立 memo 元件 + MediaButton memo；VideoCard 長按旗標清除、meta 固定高度；chips/TopNav memo 穩定 callback；selectedTag 單一真相；detail 切源清 playRecord。
+13. loadMore 守衛狀態機重置、dedup key 納入 poster/id、海報預抓依視窗尾端 index 修正、cache key 納入 apiBaseUrl。
+
+### C 健康/EPG/設定/copy-config（14–17）
+14. detail 預設來源跟隨健康排序 + `isDetailUserSelected`（手動選不被覆寫）；watchdog 記失敗（attempt 去重）、手動換源不記、成功持續 5 秒門檻；重置 epoch 檢查（等在途寫入落盤再刪）、未來時間戳 clamp now+5 分鐘；解析度數值排序含 2160/1440/540/608。
+15. 設定寫入 FIFO 序列化佇列、get/parse 失敗 save 中止不洗預設；fetchServerConfig generation 守衛；空 URL 不補 https://；**remoteInputEnabled 預設統一為關**（原 storage 預設 true、settingsStore 初始 false，新裝載入後會自動啟動無認證 LAN HTTP 服務，安全保守改預設關，設定頁可手動開啟持久化；已開啟的使用者設定不受影響）；移除 SpaceMono 字體閘門（全專案未使用）；主要畫面全 store 訂閱改原子 selector。
+16. m3u fetch 15s 逾時 + 10MB 上限、頻道名逗號解析（引號外第一逗號）；EPG inFlight 覆蓋集合併、快取逐筆驗證、30MB 上限、channel 掃描止於首個 programme。EPG 效能：既有實測解析 46–50ms、async lag 6–7ms；修後 arm Node 模擬 18.13MB/50k 節目：同步解析平均 31.44ms、async 平均 56.38ms、最大 lag 平均 2.75ms（非 Hermes 真機，絕對值僅供方向參考）。
+17. copy-config：mktemp+mv 原子寫、拒 symlink dst、錨定/驗證只匹配非註解行、半套狀態逐項修復冪等、`COPY_CONFIG_ROOT` 測試隔離；新增 copyConfig 測試 4 項。
+
+### 驗收（監督者親自複跑）
+- Jest 365/366（35/36 suites，唯一既有 ThemedText 快照；v17 基線 290/291，淨增 +75 通過測試）。
+- tsc 34 既有 0 新增；ESLint 改動檔 0 errors。
+- copy-config 連跑兩次 OK 冪等、versionCode=18 一致。
+- APK 資訊與上傳見本節末監督者補記。
+
+### 待真機驗證（v18）
+1. SSL：非凡（ffzy）與電影天堂（dytt）可播、不再 Trust anchor；量子/直播/HTTP/廣告代理不受影響。
+2. AGC：廣告突入壓低無泵浦、回對白 2–4s 恢復、長靜音/換集增益不卡低檔；logcat AudioVolumeModule gain 曲線。
+3. 失效標籤：失敗源 10 分鐘內「失效」、逾時「曾失敗」、手動選回播成功 5 秒後標記清除。
+4. 焦點：error/空狀態重試鈕接焦點、active chip 初始焦點、直播清單首次焦點不反覆搶、返回還原。
+5. remoteInputEnabled：新裝預設關；已開啟者設定保留、設定頁可開關。
+6. 手機列表 windowing 快速滑動、detail 多集分組、PlayerControls 進度更新不卡。
+- **APK 資訊（監督者補）**：Gradle assembleRelease BUILD SUCCESSFUL 7m10s。APK JOJO-TV-v18.apk 66,330,677 bytes、com.oriontv、versionCode 18、versionName 1.3.14、簽名 SHA-256 fac61745… 與 v17 相同；Manifest 含 WAKE_LOCK/usesCleartextTraffic/networkSecurityConfig，resources 含 raw/certum_trusted_network_ca、raw/certum_trusted_root_ca、raw/isrg_root_x1、xml/network_security_config。已上傳 gdrive「TV APK」（rclone 清單大小相符）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v18.apk（HEAD 200、Content-Length 相符）。

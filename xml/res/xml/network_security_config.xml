@@ -5,6 +5,7 @@
             <certificates src="system" />
             <certificates src="@raw/certum_trusted_network_ca" />
             <certificates src="@raw/certum_trusted_root_ca" />
+            <certificates src="@raw/isrg_root_x1" />
         </trust-anchors>
     </base-config>
 </network-security-config>

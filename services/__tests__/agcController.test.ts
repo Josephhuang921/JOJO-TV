@@ -1,125 +1,267 @@
-import { AUDIO_AGC_PARAMS, AgcController } from "../agcController";
+import {
+  AUDIO_AGC_PARAMS,
+  AgcController,
+  estimateMbcEffectiveRatio,
+  simulateMbcStaticOutput,
+} from "../agcController";
+import { AUDIO_VOLUME_PARAMS } from "../audioVolume";
 
-function runConstantContent(
+interface MbcSimSummary {
+  gainDb: number;
+  outputDb: number;
+  smoothedRmsDb: number | null;
+  minGainDb: number;
+  maxGainDb: number;
+  signFlips: number;
+}
+
+function runMbcConstantContent(
   controller: AgcController,
-  contentRmsDb: number,
-  durationMs: number
-): { gainDb: number; outputDb: number; smoothedRmsDb: number | null } {
-  const ticks = Math.round(durationMs / controller.params.tickIntervalMs);
+  rawInputRmsDb: number,
+  durationMs: number,
+  delayTicks = 0
+): MbcSimSummary {
+  const p = controller.params;
+  const ticks = Math.round(durationMs / p.tickIntervalMs);
+  const gainQueue = Array(delayTicks).fill(controller.gainDb);
+
+  let minGainDb = Infinity;
+  let maxGainDb = -Infinity;
+  let signFlips = 0;
+  let prevDelta = 0;
+
   for (let i = 0; i < ticks; i += 1) {
-    const measured = contentRmsDb + controller.gainDb;
+    const appliedGain = delayTicks > 0 ? (gainQueue.shift() as number) : controller.gainDb;
+    const measured = simulateMbcStaticOutput(rawInputRmsDb + appliedGain, p);
+    const prevGain = controller.gainDb;
     controller.tick(measured);
+    const delta = controller.gainDb - prevGain;
+    if (delta * prevDelta < 0) {
+      signFlips += 1;
+    }
+    if (delta !== 0) {
+      prevDelta = delta;
+    }
+    if (delayTicks > 0) {
+      gainQueue.push(controller.gainDb);
+    }
+    if (controller.gainDb < minGainDb) minGainDb = controller.gainDb;
+    if (controller.gainDb > maxGainDb) maxGainDb = controller.gainDb;
   }
+
   return {
     gainDb: controller.gainDb,
-    outputDb: contentRmsDb + controller.gainDb,
+    outputDb: simulateMbcStaticOutput(rawInputRmsDb + controller.gainDb, p),
     smoothedRmsDb: controller.smoothedRmsDb,
+    minGainDb,
+    maxGainDb,
+    signFlips,
   };
 }
 
-describe("AgcController (closed-loop post-effect simulation, 50ms tick)", () => {
-  it("exposes single-source-of-truth AGC parameters matching spec", () => {
+describe("AgcController (closed-loop MBC+Limiter static model simulation, 50ms tick)", () => {
+  it("exposes single-source-of-truth AGC & MBC parameters matching AUDIO_VOLUME_PARAMS", () => {
     expect(AUDIO_AGC_PARAMS.standard.targetRmsDb).toBe(-16);
     expect(AUDIO_AGC_PARAMS.strong.targetRmsDb).toBe(-13);
 
     for (const mode of ["standard", "strong"] as const) {
-      const p = AUDIO_AGC_PARAMS[mode];
-      expect(p.deadbandDb).toBe(1.0);
-      expect(p.attackStepMaxDb).toBe(1.5);
-      expect(p.releaseFastStepDb).toBe(0.15);
-      expect(p.releaseSlowStepDb).toBe(0.06);
-      expect(p.releaseFastMarginDb).toBe(4.0);
-      expect(p.silenceGateDb).toBe(-40);
-      expect(p.gainMinDb).toBe(-20);
-      expect(p.gainMaxDb).toBe(0);
-      expect(p.smoothAttackAlpha).toBe(0.6);
-      expect(p.smoothReleaseAlpha).toBe(0.08);
-      expect(p.tickIntervalMs).toBe(50);
+      const agcP = AUDIO_AGC_PARAMS[mode];
+      const volP = AUDIO_VOLUME_PARAMS[mode];
+      expect(agcP.deadbandDb).toBe(1.0);
+      expect(agcP.attackStepMaxDb).toBe(1.5);
+      expect(agcP.releaseFastStepDb).toBe(0.15);
+      expect(agcP.releaseSlowStepDb).toBe(0.06);
+      expect(agcP.releaseFastMarginDb).toBe(4.0);
+      expect(agcP.silenceGateDb).toBe(-40);
+      expect(agcP.silenceFreezeMaxMs).toBe(5000);
+      expect(agcP.silenceRecoveryStepDb).toBe(0.06);
+      expect(agcP.sourceChangeRecoveryStepDb).toBe(0.1);
+      expect(agcP.gainMinDb).toBe(-20);
+      expect(agcP.gainMaxDb).toBe(0);
+      expect(agcP.smoothAttackAlpha).toBe(0.6);
+      expect(agcP.smoothReleaseAlpha).toBe(0.08);
+      expect(agcP.tickIntervalMs).toBe(50);
+
+      // MBC & Limiter parameters must mirror AUDIO_VOLUME_PARAMS
+      expect(agcP.mbcThresholdDb).toBe(volP.mbcThresholdDb);
+      expect(agcP.mbcRatio).toBe(volP.mbcRatio);
+      expect(agcP.mbcKneeWidthDb).toBe(volP.mbcKneeWidthDb);
+      expect(agcP.mbcPostGainDb).toBe(volP.mbcPostGainDb);
+      expect(agcP.limiterThresholdDb).toBe(volP.limiterThresholdDb);
+      expect(agcP.limiterRatio).toBe(volP.limiterRatio);
     }
   });
 
-  it("1. dialogue -17dB (standard) stays stable with gain >= -1 over 2s", () => {
+  it("estimateMbcEffectiveRatio matches below-knee, soft-knee, above-knee, and limiter slopes", () => {
+    const p = AUDIO_AGC_PARAMS.standard;
+    // Below knee (u = -45 => y = -22): slope 1:1 -> effectiveRatio = 1
+    expect(estimateMbcEffectiveRatio(simulateMbcStaticOutput(-45, p), p)).toBeCloseTo(1.0, 4);
+    // Mid knee (u = -38 => slope = (1 + 1/12)/2 = 13/24): effectiveRatio = 24/13 ≈ 1.846
+    const midKneeRatio = estimateMbcEffectiveRatio(simulateMbcStaticOutput(-38, p), p);
+    expect(midKneeRatio).toBeGreaterThan(1.5);
+    expect(midKneeRatio).toBeLessThan(2.5);
+    expect(midKneeRatio).toBeCloseTo(24 / 13, 3);
+    // Above knee (u = -21 => y = -13.58): effectiveRatio = mbcRatio = 12
+    expect(estimateMbcEffectiveRatio(simulateMbcStaticOutput(-21, p), p)).toBeCloseTo(12.0, 4);
+    // Above limiter (-2 dBFS > -3.5): effectiveRatio = mbcRatio * limiterRatio = 240
+    expect(estimateMbcEffectiveRatio(-2.0, p)).toBeCloseTo(240.0, 4);
+  });
+
+  it("1. standard mode: dialogue -37dBFS stays near target with gain=0", () => {
     const agc = new AgcController("standard");
-    const res = runConstantContent(agc, -17, 2000);
-    expect(res.gainDb).toBeGreaterThanOrEqual(-1);
+    const res = runMbcConstantContent(agc, -37, 2000);
     expect(res.gainDb).toBe(0);
+    expect(res.outputDb).toBeGreaterThanOrEqual(-17);
+    expect(res.outputDb).toBeLessThanOrEqual(-15);
   });
 
-  it("2. ad step to -9dB ducks <= -4dB within 300ms and settles within target -16 ± 2.5 at 1.5s", () => {
+  it("2. standard mode with MBC: ad step -18dBFS ducks fast without oscillation or overshoot", () => {
     const agc = new AgcController("standard");
-    runConstantContent(agc, -17, 2000);
+    runMbcConstantContent(agc, -37, 2000);
 
-    const at300ms = runConstantContent(agc, -9, 300);
-    expect(at300ms.gainDb).toBeLessThanOrEqual(-4);
+    const at300ms = runMbcConstantContent(agc, -18, 300);
+    expect(at300ms.gainDb).toBeLessThanOrEqual(-5);
 
-    const at1500ms = runConstantContent(agc, -9, 1200);
-    expect(at1500ms.outputDb).toBeGreaterThanOrEqual(-16 - 2.5);
-    expect(at1500ms.outputDb).toBeLessThanOrEqual(-16 + 2.5);
-    expect(at1500ms.outputDb).toBeCloseTo(-15, 2);
+    const at1500ms = runMbcConstantContent(agc, -18, 1200);
+    expect(at1500ms.outputDb).toBeGreaterThanOrEqual(-16 - 1.5);
+    expect(at1500ms.outputDb).toBeLessThanOrEqual(-16 + 1.5);
+    expect(at1500ms.signFlips).toBe(0);
+    // No over-ducking overshoot (minGain == endGain)
+    expect(Math.abs(at1500ms.gainDb - at1500ms.minGainDb)).toBeLessThanOrEqual(0.1);
   });
 
-  it("3. after ad ends back to dialogue -17dB, gain recovers to >= -1 within 4s", () => {
+  it("3. standard mode with MBC (v16 real ffmpeg levels -28/-21): ad settles & dialogue recovers in 2-4s", () => {
     const agc = new AgcController("standard");
-    runConstantContent(agc, -17, 2000);
-    const afterAd = runConstantContent(agc, -9, 1500);
-    expect(afterAd.gainDb).toBeCloseTo(-6, 2);
+    // Baseline dialogue -28 dBFS settles around target+deadband (-15 dBFS)
+    const base = runMbcConstantContent(agc, -28, 3000);
+    expect(base.outputDb).toBeGreaterThanOrEqual(-16.5);
+    expect(base.outputDb).toBeLessThanOrEqual(-14.8);
 
-    // Supervisor tuning: fast release 3 dB/s + slow release 1 dB/s recovers within 2-4s.
-    const at4s = runConstantContent(agc, -17, 4000);
-    expect(at4s.gainDb).toBeGreaterThan(afterAd.gainDb);
-    expect(at4s.gainDb).toBeGreaterThanOrEqual(-1);
+    // Ad -21 dBFS ducks cleanly with 0 oscillation even with 2-tick (100ms) pipeline latency
+    const ad = runMbcConstantContent(agc, -21, 3000, 2);
+    expect(ad.outputDb).toBeGreaterThanOrEqual(-16.5);
+    expect(ad.outputDb).toBeLessThanOrEqual(-14.8);
+    expect(ad.signFlips).toBe(0);
+
+    // Back to dialogue -28 dBFS: recovers within 2-4s back into deadband [-17.5, -15]
+    const at4s = runMbcConstantContent(agc, -28, 4000, 2);
+    expect(at4s.gainDb).toBeGreaterThan(ad.gainDb);
+    expect(at4s.outputDb).toBeGreaterThanOrEqual(-17.5);
+    expect(at4s.outputDb).toBeLessThanOrEqual(-15);
+    expect(at4s.signFlips).toBe(0);
   });
 
-  it("4. silence -60dB for 3s freezes gain immediately (instant silence gate)", () => {
+  it("4. fluctuating ad (-16/-24 dBFS) with MBC stays stable without pumping", () => {
     const agc = new AgcController("standard");
-    const beforeSilence = runConstantContent(agc, -7, 1500);
-    expect(beforeSilence.gainDb).toBeCloseTo(-8, 2);
-
-    // Track ticks until smoothed drops <= silenceGateDb (-40 dBFS) due to 0.08 slow EMA decay
-    let gainAtGate: number | null = null;
-    for (let i = 0; i < 60; i += 1) {
-      agc.tick(-60 + agc.gainDb);
-      if (gainAtGate === null && agc.smoothedRmsDb !== null && agc.smoothedRmsDb <= -40) {
-        gainAtGate = agc.gainDb;
-      }
+    const p = agc.params;
+    const gains: number[] = [];
+    for (let i = 0; i < 120; i += 1) {
+      const rawIn = Math.floor(i / 4) % 2 === 0 ? -16 : -24;
+      const y = simulateMbcStaticOutput(rawIn + agc.gainDb, p);
+      agc.tick(y);
+      gains.push(agc.gainDb);
     }
-
-    expect(gainAtGate).not.toBeNull();
-    // Strictly frozen (0 dB change) after entering silence gate
-    expect(agc.gainDb - (gainAtGate as number)).toBe(0);
-    // Instant-silence freeze: total drift over 3s of silence <= 0.5 dB
-    expect(Math.abs(agc.gainDb - beforeSilence.gainDb)).toBeLessThanOrEqual(0.5);
+    const steady = gains.slice(60);
+    const span = Math.max(...steady) - Math.min(...steady);
+    expect(span).toBeLessThan(0.5);
   });
 
-  it("5. extreme loud input never pushes gain below -20dB floor", () => {
+  it("5. silence freezes gain for up to 5s (no pause pumping), then slowly recovers toward 0 after cap", () => {
     const agc = new AgcController("standard");
-    const loud = runConstantContent(agc, -2, 5000);
-    expect(loud.gainDb).toBeGreaterThanOrEqual(-20);
-    expect(loud.gainDb).toBeCloseTo(-13, 2);
+    const afterAd = runMbcConstantContent(agc, -18, 3000);
+    expect(afterAd.gainDb).toBeLessThan(-10);
 
-    const extreme = runConstantContent(agc, 10, 5000);
+    // 3s silence: strictly frozen (0 dB drift -> prevents dialogue-pause pumping)
+    for (let i = 0; i < 60; i += 1) {
+      agc.tick(-60);
+    }
+    expect(agc.gainDb).toBe(afterAd.gainDb);
+
+    // Up to 5s (100 ticks total): still frozen at exact freeze cap
+    for (let i = 0; i < 40; i += 1) {
+      agc.tick(-60);
+    }
+    expect(agc.gainDb).toBe(afterAd.gainDb);
+
+    // Next 10s of silence (beyond 5s cap): gently recovers at ~1.2 dB/s (not instant jump)
+    for (let i = 0; i < 200; i += 1) {
+      agc.tick(-60);
+    }
+    expect(agc.gainDb).toBeGreaterThan(afterAd.gainDb + 5);
+    expect(agc.gainDb).toBeLessThanOrEqual(0);
+
+    // Another 10s of silence: reaches neutral 0 dB cleanly
+    for (let i = 0; i < 200; i += 1) {
+      agc.tick(-60);
+    }
+    expect(agc.gainDb).toBe(0);
+  });
+
+  it("6. source/episode change preserves gain (no instant jump) and slowly recovers during quiet intro", () => {
+    const agc = new AgcController("standard");
+    const afterAd = runMbcConstantContent(agc, -18, 3000);
+    expect(afterAd.gainDb).toBeLessThan(-10);
+
+    // Episode/source switch
+    agc.onSourceChange();
+    // Immediate gain is preserved (no sudden jump to 0 dB)
+    expect(agc.gainDb).toBe(afterAd.gainDb);
+    expect(agc.smoothedRmsDb).toBeNull();
+    expect(agc.sourceChangeRecovering).toBe(true);
+
+    // First tick of quiet intro: moves by at most sourceChangeRecoveryStepDb (0.1 dB), not instant jump
+    agc.tick(-60);
+    expect(agc.gainDb - afterAd.gainDb).toBeCloseTo(0.1, 4);
+
+    // Over 3s of quiet intro: smoothly ramps up by ~6 dB
+    for (let i = 0; i < 59; i += 1) {
+      agc.tick(-60);
+    }
+    expect(agc.gainDb - afterAd.gainDb).toBeCloseTo(6.0, 2);
+    expect(agc.gainDb).toBeLessThan(0);
+
+    // If new episode suddenly starts with a loud ad (-10 dBFS), immediately cancels recovery and ducks
+    const loudIntro = runMbcConstantContent(agc, -10, 1500);
+    expect(agc.sourceChangeRecovering).toBe(false);
+    expect(loudIntro.gainDb).toBeLessThan(afterAd.gainDb + 6.0);
+  });
+
+  it("7. strong mode with MBC (target -13dB): ad settles without oscillation and dialogue recovers in 4s", () => {
+    const agc = new AgcController("strong");
+    runMbcConstantContent(agc, -28, 3000);
+
+    const ad = runMbcConstantContent(agc, -21, 3000);
+    expect(ad.outputDb).toBeGreaterThanOrEqual(-13 - 2.0);
+    expect(ad.outputDb).toBeLessThanOrEqual(-13 + 2.0);
+    expect(ad.signFlips).toBe(0);
+
+    const rec4s = runMbcConstantContent(agc, -28, 4000);
+    expect(rec4s.gainDb).toBeGreaterThan(ad.gainDb);
+    expect(rec4s.outputDb).toBeGreaterThanOrEqual(-14.5);
+    expect(rec4s.signFlips).toBe(0);
+  });
+
+  it("8. extreme loud input never pushes gain below -20dB floor", () => {
+    const agc = new AgcController("standard");
+    const extreme = runMbcConstantContent(agc, 10, 5000);
     expect(extreme.gainDb).toBe(-20);
   });
 
-  it("6. strong mode (target -13dB) settles ad step -6dB within -13 ± 2.5", () => {
-    const agc = new AgcController("strong");
-    runConstantContent(agc, -14, 2000);
-
-    const at1500ms = runConstantContent(agc, -6, 1500);
-    expect(at1500ms.outputDb).toBeGreaterThanOrEqual(-13 - 2.5);
-    expect(at1500ms.outputDb).toBeLessThanOrEqual(-13 + 2.5);
-    expect(at1500ms.outputDb).toBeCloseTo(-12, 2);
-  });
-
-  it("7. reset restores gainDb=0 and smoothedRmsDb=null", () => {
+  it("9. reset restores gainDb=0, smoothedRmsDb=null, silenceTicks=0, sourceChangeRecovering=false", () => {
     const agc = new AgcController("standard");
-    runConstantContent(agc, -9, 1500);
+    runMbcConstantContent(agc, -18, 1500);
+    agc.onSourceChange();
+    agc.tick(-60);
     expect(agc.gainDb).toBeLessThan(0);
-    expect(agc.smoothedRmsDb).not.toBeNull();
+    expect(agc.silenceTicks).toBeGreaterThan(0);
 
     agc.reset();
-    expect(agc.gainDb).toBe(0);
-    expect(agc.smoothedRmsDb).toBeNull();
+    expect(agc.getState()).toEqual({
+      gainDb: 0,
+      smoothedRmsDb: null,
+      silenceTicks: 0,
+      sourceChangeRecovering: false,
+    });
   });
 
   it("ignores non-finite inputs without corrupting state", () => {

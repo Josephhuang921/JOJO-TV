@@ -1,4 +1,5 @@
 import {
+  isM3u8Url,
   resolveUrl,
   urlDirPrefix,
   isMasterPlaylist,
@@ -625,6 +626,251 @@ describe("m3u8AdFilter", () => {
       expect(res.stats?.discontinuityStripped).toBe(2);
       expect(registered.length).toBe(2);
       expect(registered[0]).not.toContain("#EXT-X-DISCONTINUITY");
+    });
+
+    it("strips #EXT-X-DISCONTINUITY-SEQUENCE alongside #EXT-X-DISCONTINUITY", () => {
+      const withSeq = [
+        "#EXTM3U",
+        "#EXT-X-DISCONTINUITY-SEQUENCE:3",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(2, 10, "https://cdn.example.com/main/", 0),
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(2, 10, "https://cdn.example.com/main/", 2),
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const { text, stripped } = stripDiscontinuityTags(withSeq);
+      expect(stripped).toBe(2);
+      expect(text).not.toContain("#EXT-X-DISCONTINUITY-SEQUENCE");
+      expect(text).not.toContain("#EXT-X-DISCONTINUITY");
+      expect(text).toContain("seg_3.ts");
+    });
+  });
+
+  describe("v18 hardening: isM3u8Url, Rule 1/4, unknown duration, KEY/MAP inheritance, master concurrency & subtitles", () => {
+    it("isM3u8Url inspects URL path only (rejects .m3u8 only in query/host, accepts path.m3u8?query)", () => {
+      expect(isM3u8Url("https://cdn.example.com/hls/index.m3u8")).toBe(true);
+      expect(isM3u8Url("https://cdn.example.com/hls/index.M3U8?token=abc&exp=123")).toBe(true);
+      expect(isM3u8Url("https://cdn.example.com/hls/index.m3u8#frag")).toBe(true);
+
+      expect(isM3u8Url("https://cdn.example.com/play?next=index.m3u8")).toBe(false);
+      expect(isM3u8Url("https://cdn.example.com/video.mp4?format=.m3u8")).toBe(false);
+      expect(isM3u8Url("https://a.m3u8.example.com/video.mp4")).toBe(false);
+      expect(isM3u8Url("https://cdn.example.com/index.m3u8.mp4")).toBe(false);
+      expect(isM3u8Url("file:///local/index.m3u8")).toBe(false);
+    });
+
+    it("Rule 1 requires BOTH neighbors >= 120s (does NOT remove single-sided first or last short block)", () => {
+      // Short opening block (20s) followed by 150s main block (same prefix so Rule 2 doesn't trigger)
+      const leadingShort = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(2, 10, "https://cdn.example.com/main/", 0), // 20s
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(15, 10, "https://cdn.example.com/main/", 2), // 150s
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+      const resLead = filterMediaPlaylist(leadingShort, "https://cdn.example.com/main/index.m3u8");
+      expect(resLead.stats.removedBlocks).toBe(0);
+      expect(resLead.text).toContain("seg_0.ts");
+
+      // Short ending block (20s) preceded by 150s main block
+      const trailingShort = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(15, 10, "https://cdn.example.com/main/", 0), // 150s
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(2, 10, "https://cdn.example.com/main/", 15), // 20s
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+      const resTrail = filterMediaPlaylist(trailingShort, "https://cdn.example.com/main/index.m3u8");
+      expect(resTrail.stats.removedBlocks).toBe(0);
+      expect(resTrail.text).toContain("seg_16.ts");
+    });
+
+    it("never removes blocks with missing or unparseable EXTINF duration", () => {
+      const unknownDurPlaylist = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(15, 10, "https://cdn.example.com/main/", 0),
+        "#EXT-X-DISCONTINUITY",
+        // Missing EXTINF
+        "https://ads.example.com/unknown/seg_a.ts",
+        "#EXT-X-DISCONTINUITY",
+        // Unparseable EXTINF
+        "#EXTINF:invalid,",
+        "https://ads.example.com/unknown/seg_b.ts",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(15, 10, "https://cdn.example.com/main/", 15),
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const result = filterMediaPlaylist(unknownDurPlaylist, "https://cdn.example.com/main/index.m3u8");
+      expect(result.stats.removedBlocks).toBe(0);
+      expect(result.text).toContain("seg_a.ts");
+      expect(result.text).toContain("seg_b.ts");
+    });
+
+    it("Rule 4 distinguishes segments by #EXT-X-BYTERANGE (different ranges kept, identical repeated ranges removed)", () => {
+      // Different BYTERANGE on same .mp4 file -> NOT repeated -> must NOT be removed
+      const distinctByteranges = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:4",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(10, 10, "https://cdn.example.com/p1/", 0), // 100s
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.0,\n#EXT-X-BYTERANGE:1000@0\nhttps://cdn.example.com/p2/media.mp4",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn.example.com/p3/", 10), // 100s
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.0,\n#EXT-X-BYTERANGE:1000@1000\nhttps://cdn.example.com/p2/media.mp4",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn.example.com/p4/", 20), // 100s
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const resDistinct = filterMediaPlaylist(distinctByteranges, "https://cdn.example.com/index.m3u8");
+      expect(resDistinct.stats.removedBlocks).toBe(0);
+
+      // Identical URI + BYTERANGE repeated >= 2 times -> Rule 4 removes both
+      const repeatedByteranges = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:4",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(10, 10, "https://cdn.example.com/p1/", 0), // 100s
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.0,\n#EXT-X-BYTERANGE:1000@0\nhttps://cdn.example.com/p2/ad.mp4",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn.example.com/p3/", 10), // 100s
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.0,\n#EXT-X-BYTERANGE:1000@0\nhttps://cdn.example.com/p2/ad.mp4",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn.example.com/p4/", 20), // 100s
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const resRepeated = filterMediaPlaylist(repeatedByteranges, "https://cdn.example.com/index.m3u8");
+      expect(resRepeated.stats.removedBlocks).toBe(2);
+      expect(resRepeated.text).not.toContain("ad.mp4");
+    });
+
+    it("preserves cross-block #EXT-X-KEY and #EXT-X-MAP declared inside a removed block when kept segments rely on them", () => {
+      const playlist = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        "#EXT-X-TARGETDURATION:10",
+        '#EXT-X-KEY:METHOD=AES-128,URI="keys/initial.key"',
+        '#EXT-X-MAP:URI="init/init0.mp4"',
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(15, 10, "main/", 0), // 150s (uses initial.key + init0.mp4)
+        "#EXT-X-DISCONTINUITY",
+        '#EXT-X-KEY:METHOD=AES-128,URI="keys/rotated.key"',
+        '#EXT-X-MAP:URI="init/init_rotated.mp4"',
+        makeSegments(2, 10, "https://ads.example.com/ad/", 0), // 20s (removed)
+        "#EXT-X-DISCONTINUITY",
+        // Kept block does NOT redeclare KEY or MAP -> inherits rotated.key & init_rotated.mp4!
+        makeSegments(15, 10, "main/", 15), // 150s
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const result = filterMediaPlaylist(playlist, "https://cdn.example.com/vod/index.m3u8");
+      expect(result.stats.removedBlocks).toBe(1);
+      expect(result.text).not.toContain("ads.example.com");
+
+      const keyPos = result.text.indexOf('URI="https://cdn.example.com/vod/keys/rotated.key"');
+      const mapPos = result.text.indexOf('URI="https://cdn.example.com/vod/init/init_rotated.mp4"');
+      const keptSegPos = result.text.indexOf("https://cdn.example.com/vod/main/seg_15.ts");
+      expect(keyPos).toBeGreaterThan(-1);
+      expect(mapPos).toBeGreaterThan(-1);
+      expect(keyPos).toBeLessThan(keptSegPos);
+      expect(mapPos).toBeLessThan(keptSegPos);
+    });
+
+    it("skips TYPE=SUBTITLES MEDIA lines (never fetched or rewritten), limits master child concurrency, and prevents cycle/duplicate fetches", async () => {
+      const masterUrl = "https://cdn.example.com/movie/master.m3u8";
+      const subtitleLine =
+        '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="中文",LANGUAGE="zh",URI="subs/zh.m3u8"';
+      const masterText = [
+        "#EXTM3U",
+        subtitleLine,
+        "#EXT-X-STREAM-INF:BANDWIDTH=1000000",
+        "v1.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=2000000",
+        "v2.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=3000000",
+        "v3.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=4000000",
+        "v4.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=5000000",
+        "v5.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=6000000",
+        "v6.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=7000000",
+        "cycle.m3u8",
+      ].join("\n");
+
+      const adMedia = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(15, 10, "main/", 0),
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(2, 10, "ad/", 0),
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(15, 10, "main/", 15),
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      // Nested master that loops back to masterUrl and also references shared v1.m3u8
+      const cycleMaster = [
+        "#EXTM3U",
+        "#EXT-X-STREAM-INF:BANDWIDTH=500000",
+        "master.m3u8",
+        "#EXT-X-STREAM-INF:BANDWIDTH=1000000",
+        "v1.m3u8",
+      ].join("\n");
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const fetchCounts = new Map<string, number>();
+      const stored: Record<string, string> = {};
+      let seq = 0;
+
+      const res = await processPlaylistRecursive(masterUrl, {
+        concurrency: 3,
+        fetchText: async (url) => {
+          fetchCounts.set(url, (fetchCounts.get(url) || 0) + 1);
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          await new Promise((r) => setTimeout(r, 10));
+          inFlight -= 1;
+
+          if (url === masterUrl) return { finalUrl: url, text: masterText };
+          if (url.endsWith("/cycle.m3u8")) return { finalUrl: url, text: cycleMaster };
+          return { finalUrl: url, text: adMedia };
+        },
+        registerPlaylist: (body) => {
+          seq += 1;
+          const localUrl = `http://127.0.0.1:12346/adfilter/c-${seq}/0123456789abcdef.m3u8`;
+          stored[localUrl] = body;
+          return localUrl;
+        },
+      });
+
+      expect(res.filtered).toBe(true);
+      // Bounded concurrency <= 3
+      expect(maxInFlight).toBeLessThanOrEqual(3);
+      // Subtitles must NOT be fetched and line must remain untouched
+      expect(fetchCounts.has("https://cdn.example.com/movie/subs/zh.m3u8")).toBe(false);
+      expect(stored[res.url]).toContain(subtitleLine);
+      // Cycle back to masterUrl and duplicate reference to v1.m3u8 must NOT re-fetch
+      expect(fetchCounts.get(masterUrl)).toBe(1);
+      expect(fetchCounts.get("https://cdn.example.com/movie/v1.m3u8")).toBe(1);
     });
   });
 });

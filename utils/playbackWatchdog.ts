@@ -7,8 +7,11 @@
  *  - Each new playable URL (including fallback from local playlist to original URL) re-arms
  *    a fresh 15s window via `start()`; resolving time does NOT eat into the URL's budget.
  *  - Disarms as soon as `status.isLoaded && (status.isPlaying || position advanced past baseline)`.
- *  - Does NOT trigger error UI when the user explicitly paused (`isLoaded && !isPlaying && shouldPlay === false`)
- *    or after playback has already started (short buffering dips are ignored).
+ *  - Pause deferral: when explicitly paused (`isLoaded && !isPlaying && shouldPlay === false`),
+ *    the watchdog timer pauses/defers instead of firing a false stall, and re-arms a fresh window
+ *    when playback resumes.
+ *  - Seek baseline reset: `notifySeek(targetPositionMillis)` resets `baselinePositionMillis`
+ *    and re-arms the timer so seeking while buffering never triggers a false stall or false start.
  *  - On timeout before playback starts:
  *      - resolving still running -> cancel_resolve_to_original
  *      - playing local ad-filtered playlist -> fallback_to_original
@@ -64,6 +67,7 @@ export interface WatchdogStatusSample {
   isPlaying?: boolean;
   positionMillis?: number;
   shouldPlay?: boolean;
+  isSeeking?: boolean;
 }
 
 export const createInitialWatchdogState = (): WatchdogSnapshot => ({
@@ -104,6 +108,31 @@ export function startWatchdog(
 }
 
 /**
+ * Reset position baseline when a seek jump occurs during watching so seek jumps
+ * are neither mistaken for playback advancement nor immediately stalled.
+ */
+export function resetWatchdogBaselineOnSeek(
+  state: WatchdogSnapshot,
+  targetPositionMillis?: number
+): WatchdogSnapshot {
+  if (state.phase !== "watching") {
+    return state;
+  }
+  const nextInitial =
+    typeof targetPositionMillis === "number" &&
+    Number.isFinite(targetPositionMillis) &&
+    targetPositionMillis >= 0
+      ? Math.floor(targetPositionMillis)
+      : state.initialPositionMillis;
+  return {
+    ...state,
+    initialPositionMillis: nextInitial,
+    baselinePositionMillis: null,
+    jumpBaselineApplied: false,
+  };
+}
+
+/**
  * Update metadata for the same active watch attempt without resetting the timeout window.
  * Do NOT use this when resolving finishes and yields a playable URL — call `startWatchdog` /
  * `controller.start` instead so the new URL receives a full timeout budget.
@@ -131,8 +160,8 @@ export function evaluatePlaybackStatus(
     return state;
   }
 
-  // Confirmed playing
-  if (status.isPlaying) {
+  // Confirmed playing (unless currently seeking)
+  if (status.isPlaying && !status.isSeeking) {
     return {
       ...state,
       phase: "playing",
@@ -149,33 +178,39 @@ export function evaluatePlaybackStatus(
   if (typeof status.positionMillis === "number" && Number.isFinite(status.positionMillis)) {
     const pos = status.positionMillis;
 
-    // Avoid mistaking the initial resume seek jump (e.g. 0 -> 120000ms while still buffering)
-    // for actual playback advancement.
-    const isInitialResumeJump =
-      state.initialPositionMillis > 0 &&
-      !jumpBaselineApplied &&
-      baselinePositionMillis !== null &&
-      pos > baselinePositionMillis &&
-      Math.abs(pos - state.initialPositionMillis) <= 1500;
-
-    if (baselinePositionMillis === null) {
-      baselinePositionMillis = pos;
-      if (state.initialPositionMillis > 0 && Math.abs(pos - state.initialPositionMillis) <= 1500) {
-        jumpBaselineApplied = true;
-      }
-    } else if (isInitialResumeJump) {
+    // While seeking, keep updating baseline to the seek position without claiming playback started
+    if (status.isSeeking) {
       baselinePositionMillis = pos;
       jumpBaselineApplied = true;
-    } else if (pos > baselinePositionMillis) {
-      return {
-        ...state,
-        phase: "playing",
-        hasStartedPlayback: true,
-        isPausedBeforeStart: false,
-        baselinePositionMillis: pos,
-        jumpBaselineApplied,
-        errorMessage: null,
-      };
+    } else {
+      // Avoid mistaking the initial resume / seek jump (e.g. 0 -> 120000ms while still buffering)
+      // for actual playback advancement.
+      const isInitialResumeJump =
+        state.initialPositionMillis > 0 &&
+        !jumpBaselineApplied &&
+        baselinePositionMillis !== null &&
+        pos > baselinePositionMillis &&
+        Math.abs(pos - state.initialPositionMillis) <= 1500;
+
+      if (baselinePositionMillis === null) {
+        baselinePositionMillis = pos;
+        if (state.initialPositionMillis > 0 && Math.abs(pos - state.initialPositionMillis) <= 1500) {
+          jumpBaselineApplied = true;
+        }
+      } else if (isInitialResumeJump) {
+        baselinePositionMillis = pos;
+        jumpBaselineApplied = true;
+      } else if (pos > baselinePositionMillis) {
+        return {
+          ...state,
+          phase: "playing",
+          hasStartedPlayback: true,
+          isPausedBeforeStart: false,
+          baselinePositionMillis: pos,
+          jumpBaselineApplied,
+          errorMessage: null,
+        };
+      }
     }
   }
 
@@ -303,6 +338,7 @@ export interface PlaybackWatchdogControllerOptions {
 export class PlaybackWatchdogController {
   private state: WatchdogSnapshot = createInitialWatchdogState();
   private timerId: ReturnType<typeof setTimeout> | null = null;
+  private pausedDeferred = false;
   private readonly timeoutMs: number;
   private readonly onAction: (action: WatchdogAction, snapshot: WatchdogSnapshot) => void;
   private readonly getIsPaused?: () => boolean;
@@ -320,28 +356,38 @@ export class PlaybackWatchdogController {
     }
   }
 
+  private armTimer(attemptId: number) {
+    this.clearTimer();
+    this.timerId = setTimeout(() => {
+      this.timerId = null;
+      if (this.state.attemptId !== attemptId || this.state.phase !== "watching") {
+        return;
+      }
+      const isPaused =
+        (this.getIsPaused ? this.getIsPaused() : false) || this.state.isPausedBeforeStart;
+      if (isPaused) {
+        // Defer timeout while paused: re-schedule so resuming later still has bounded stall protection
+        this.pausedDeferred = true;
+        this.armTimer(attemptId);
+        return;
+      }
+      const result = resolveWatchdogTimeout(this.state, { isPaused: false });
+      this.state = result.state;
+      if (result.action.type !== "none") {
+        this.onAction(result.action, this.state);
+      }
+    }, this.timeoutMs);
+  }
+
   public getState(): WatchdogSnapshot {
     return this.state;
   }
 
   public start(options: WatchdogStartOptions = {}): WatchdogSnapshot {
     this.clearTimer();
+    this.pausedDeferred = false;
     this.state = startWatchdog(this.state, options);
-    const attemptId = this.state.attemptId;
-
-    this.timerId = setTimeout(() => {
-      this.timerId = null;
-      if (this.state.attemptId !== attemptId) {
-        return;
-      }
-      const isPaused = this.getIsPaused ? this.getIsPaused() : false;
-      const result = resolveWatchdogTimeout(this.state, { isPaused });
-      this.state = result.state;
-      if (result.action.type !== "none") {
-        this.onAction(result.action, this.state);
-      }
-    }, this.timeoutMs);
-
+    this.armTimer(this.state.attemptId);
     return this.state;
   }
 
@@ -350,21 +396,51 @@ export class PlaybackWatchdogController {
     return this.state;
   }
 
-  public onPlaybackStatus(status: WatchdogStatusSample | null | undefined): WatchdogSnapshot {
-    this.state = evaluatePlaybackStatus(this.state, status);
-    if (this.state.phase === "playing") {
-      this.clearTimer();
+  public notifySeek(targetPositionMillis?: number): WatchdogSnapshot {
+    this.state = resetWatchdogBaselineOnSeek(this.state, targetPositionMillis);
+    if (this.state.phase === "watching" && !this.pausedDeferred && !this.state.isPausedBeforeStart) {
+      this.armTimer(this.state.attemptId);
     }
+    return this.state;
+  }
+
+  public onPlaybackStatus(status: WatchdogStatusSample | null | undefined): WatchdogSnapshot {
+    const prevPaused = this.state.isPausedBeforeStart;
+    this.state = evaluatePlaybackStatus(this.state, status);
+
+    if (this.state.phase === "playing") {
+      this.pausedDeferred = false;
+      this.clearTimer();
+      return this.state;
+    }
+
+    if (this.state.phase === "watching" && status?.isLoaded) {
+      if (this.state.isPausedBeforeStart) {
+        // Explicitly paused while waiting to start -> pause timer so stall never falsely fires
+        this.pausedDeferred = true;
+        this.clearTimer();
+      } else if (prevPaused || this.pausedDeferred) {
+        // Resumed from pause -> re-arm a fresh full timeout window
+        this.pausedDeferred = false;
+        this.armTimer(this.state.attemptId);
+      } else if (status.isSeeking) {
+        // Seeking while still waiting -> re-arm timer so seek buffering doesn't falsely stall
+        this.armTimer(this.state.attemptId);
+      }
+    }
+
     return this.state;
   }
 
   public reset(): WatchdogSnapshot {
     this.clearTimer();
+    this.pausedDeferred = false;
     this.state = resetWatchdog(this.state);
     return this.state;
   }
 
   public dispose() {
     this.clearTimer();
+    this.pausedDeferred = false;
   }
 }

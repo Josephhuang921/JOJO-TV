@@ -1,7 +1,13 @@
 import {
   computeRenderWindow,
   clampRenderWindow,
+  canReachScrollOffset,
+  shouldAbandonPendingRestore,
+  shouldClearPendingScrollOffset,
   INITIAL_FALLBACK_ROWS,
+  DEFAULT_MAX_FOCUS_EXPANSION_ROWS,
+  MAX_PENDING_RESTORE_ATTEMPTS,
+  MAX_PENDING_RESTORE_AGE_MS,
 } from "../listWindowing";
 
 describe("utils/listWindowing", () => {
@@ -226,5 +232,125 @@ describe("utils/listWindowing", () => {
       startRow: 0,
       endRow: 2,
     });
+  });
+
+  it("caps focusedRow expansion radius for extreme far-below focusedRow without blowing up window size", () => {
+    const win = computeRenderWindow({
+      scrollOffset: 0,
+      viewportHeight: 600,
+      rowPitch: 200,
+      totalRows: 300,
+      overscanRows: 3,
+      focusedRow: 200,
+    });
+    expect(200 >= win.startRow && 200 < win.endRow).toBe(true);
+    expect(win.endRow - win.startRow).toBeLessThanOrEqual(3 + 3 * 2);
+    expect(win).toEqual({ startRow: 197, endRow: 206 });
+  });
+
+  it("caps focusedRow expansion radius for extreme far-above focusedRow without blowing up window size", () => {
+    const win = computeRenderWindow({
+      scrollOffset: 40000, // row 200
+      viewportHeight: 600,
+      rowPitch: 200,
+      totalRows: 300,
+      overscanRows: 3,
+      focusedRow: 2,
+    });
+    expect(2 >= win.startRow && 2 < win.endRow).toBe(true);
+    expect(win.endRow - win.startRow).toBeLessThanOrEqual(3 + 3 * 2);
+    expect(win).toEqual({ startRow: 0, endRow: 8 });
+  });
+
+  it("honors custom maxFocusExpansionRows threshold", () => {
+    expect(DEFAULT_MAX_FOCUS_EXPANSION_ROWS).toBe(16);
+    const win = computeRenderWindow({
+      scrollOffset: 0, // [0, 6)
+      viewportHeight: 600,
+      rowPitch: 200,
+      totalRows: 100,
+      overscanRows: 3,
+      focusedRow: 15, // distance 10 > custom cap 5
+      maxFocusExpansionRows: 5,
+    });
+    expect(15 >= win.startRow && 15 < win.endRow).toBe(true);
+    expect(win).toEqual({ startRow: 12, endRow: 21 });
+  });
+
+  it("shouldAbandonPendingRestore retains within limits and abandons on max attempts or age", () => {
+    const t0 = 10_000;
+    expect(shouldAbandonPendingRestore(0, t0, t0 + 1000)).toBe(false);
+    expect(
+      shouldAbandonPendingRestore(MAX_PENDING_RESTORE_ATTEMPTS - 1, t0, t0 + MAX_PENDING_RESTORE_AGE_MS - 1)
+    ).toBe(false);
+    expect(shouldAbandonPendingRestore(MAX_PENDING_RESTORE_ATTEMPTS, t0, t0 + 500)).toBe(true);
+    expect(shouldAbandonPendingRestore(1, t0, t0 + MAX_PENDING_RESTORE_AGE_MS)).toBe(true);
+    expect(shouldAbandonPendingRestore(1, 0, t0 + 100)).toBe(true);
+  });
+
+  it("canReachScrollOffset & shouldClearPendingScrollOffset only clear when scrollable range reaches target or limits expire", () => {
+    const t0 = 50_000;
+    // contentHeight 1600, viewportHeight 800 -> maxScrollable 800 < target 1500: must NOT clear yet
+    expect(canReachScrollOffset(1600, 800, 1500)).toBe(false);
+    expect(
+      shouldClearPendingScrollOffset({
+        contentHeight: 1600,
+        viewportHeight: 800,
+        targetOffset: 1500,
+        attempts: 1,
+        createdAt: t0,
+        now: t0 + 500,
+      })
+    ).toBe(false);
+
+    // Viewport not measured yet: must NOT clear prematurely
+    expect(canReachScrollOffset(2000, 0, 1500)).toBe(false);
+    expect(
+      shouldClearPendingScrollOffset({
+        contentHeight: 2000,
+        viewportHeight: 0,
+        targetOffset: 1500,
+        attempts: 1,
+        createdAt: t0,
+        now: t0 + 500,
+      })
+    ).toBe(false);
+
+    // After append: contentHeight 2300, viewportHeight 800 -> maxScrollable 1500 >= 1500: MUST clear
+    expect(canReachScrollOffset(2300, 800, 1500)).toBe(true);
+    expect(
+      shouldClearPendingScrollOffset({
+        contentHeight: 2300,
+        viewportHeight: 800,
+        targetOffset: 1500,
+        attempts: 2,
+        createdAt: t0,
+        now: t0 + 600,
+      })
+    ).toBe(true);
+
+    // Unreachable target but expired age -> MUST clear so restore does not get stuck
+    expect(
+      shouldClearPendingScrollOffset({
+        contentHeight: 1600,
+        viewportHeight: 800,
+        targetOffset: 1500,
+        attempts: 2,
+        createdAt: t0,
+        now: t0 + MAX_PENDING_RESTORE_AGE_MS,
+      })
+    ).toBe(true);
+
+    // targetOffset <= 0 -> clears immediately
+    expect(
+      shouldClearPendingScrollOffset({
+        contentHeight: 1000,
+        viewportHeight: 800,
+        targetOffset: 0,
+        attempts: 0,
+        createdAt: t0,
+        now: t0,
+      })
+    ).toBe(true);
   });
 });

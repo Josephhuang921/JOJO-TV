@@ -75,7 +75,29 @@ const VideoCard = React.memo(
     const [failedPosterUri, setFailedPosterUri] = useState<string | null>(null);
     const fadeAnim = useRef(new Animated.Value(0)).current;
     const longPressTriggered = useRef(false);
+    const longPressResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const scale = useRef(new Animated.Value(1)).current;
+
+    const clearLongPressResetTimer = useCallback(() => {
+      if (longPressResetTimerRef.current !== null) {
+        clearTimeout(longPressResetTimerRef.current);
+        longPressResetTimerRef.current = null;
+      }
+    }, []);
+
+    const handlePressIn = useCallback(() => {
+      clearLongPressResetTimer();
+      longPressTriggered.current = false;
+    }, [clearLongPressResetTimer]);
+
+    const handlePressOut = useCallback(() => {
+      if (!longPressTriggered.current) return;
+      clearLongPressResetTimer();
+      longPressResetTimerRef.current = setTimeout(() => {
+        longPressTriggered.current = false;
+        longPressResetTimerRef.current = null;
+      }, 0);
+    }, [clearLongPressResetTimer]);
 
     const posterUri = useMemo(
       () => (poster && poster.trim() ? api.getImageProxyUrl(poster) : ""),
@@ -150,36 +172,53 @@ const VideoCard = React.memo(
       return () => {
         anim.stop();
         scale.stopAnimation();
+        clearLongPressResetTimer();
+        longPressTriggered.current = false;
       };
-    }, [fadeAnim, scale]);
+    }, [fadeAnim, scale, clearLongPressResetTimer]);
 
     const handleLongPress = () => {
       if (progress === undefined) return;
+      clearLongPressResetTimer();
       longPressTriggered.current = true;
 
-      Alert.alert("刪除觀看紀錄", `確定要刪除「${title}」的觀看紀錄嗎？`, [
-        {
-          text: "取消",
-          style: "cancel",
-        },
-        {
-          text: "刪除",
-          style: "destructive",
-          onPress: async () => {
-            try {
-              await PlayRecordManager.remove(source, id);
-              if (onRecordDeleted) {
-                onRecordDeleted();
-              } else if (router.canGoBack()) {
-                router.replace("/");
-              }
-            } catch (error) {
-              logger.info("Failed to delete play record:", error);
-              Alert.alert("錯誤", "刪除觀看紀錄失敗，請重試");
-            }
+      Alert.alert(
+        "刪除觀看紀錄",
+        `確定要刪除「${title}」的觀看紀錄嗎？`,
+        [
+          {
+            text: "取消",
+            style: "cancel",
+            onPress: () => {
+              longPressTriggered.current = false;
+            },
           },
-        },
-      ]);
+          {
+            text: "刪除",
+            style: "destructive",
+            onPress: async () => {
+              longPressTriggered.current = false;
+              try {
+                await PlayRecordManager.remove(source, id);
+                if (onRecordDeleted) {
+                  onRecordDeleted();
+                } else if (router.canGoBack()) {
+                  router.replace("/");
+                }
+              } catch (error) {
+                logger.info("Failed to delete play record:", error);
+                Alert.alert("錯誤", "刪除觀看紀錄失敗，請重試");
+              }
+            },
+          },
+        ],
+        {
+          cancelable: true,
+          onDismiss: () => {
+            longPressTriggered.current = false;
+          },
+        }
+      );
     };
 
     const isContinueWatching = progress !== undefined && progress > 0 && progress < 1;
@@ -221,6 +260,8 @@ const VideoCard = React.memo(
           nextFocusRight={nextFocusRight}
           android_ripple={Platform.isTV || !isTV ? { color: "transparent" } : { color: Colors.dark.link }}
           onPress={handlePress}
+          onPressIn={handlePressIn}
+          onPressOut={handlePressOut}
           onLongPress={handleLongPress}
           onFocus={handleFocus}
           onBlur={handleBlur}
@@ -300,7 +341,7 @@ const VideoCard = React.memo(
                 {
                   fontSize: titleFontSize,
                   lineHeight: titleLineHeight,
-                  minHeight: titleMinHeight,
+                  height: titleMinHeight,
                 },
                 isFocused && styles.titleFocused,
               ]}
@@ -310,7 +351,7 @@ const VideoCard = React.memo(
               {title}
             </ThemedText>
 
-            <View style={[styles.infoRow, { minHeight: metaLineHeight }]}>
+            <View style={[styles.infoRow, { height: metaLineHeight }]}>
               {isContinueWatching ? (
                 <ThemedText
                   style={[
@@ -451,12 +492,14 @@ const styles = StyleSheet.create({
     alignItems: "center",
     width: "100%",
     marginTop: 3,
+    overflow: "hidden",
   },
   metaLine: {
     flexDirection: "row",
     alignItems: "center",
-    flexWrap: "wrap",
+    flexWrap: "nowrap",
     width: "100%",
+    overflow: "hidden",
   },
   metaText: {
     color: Colors.dark.textMuted,

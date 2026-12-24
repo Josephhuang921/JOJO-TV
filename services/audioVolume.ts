@@ -183,6 +183,11 @@ export function formatAudioVolumeStatus(
         text: "此裝置不支援音效增強",
         isError: true,
       };
+    case "stale":
+      return {
+        text: `正在更新狀態（${modeLabel}）`,
+        isError: false,
+      };
     default:
       return {
         text: `${raw}（${modeLabel}）`,
@@ -201,6 +206,8 @@ const getNativeModule = (): NativeAudioVolumeModule | undefined => {
 };
 
 let activePlaybackSessions = 0;
+let audioVolumeCommandSeq = 0;
+let audioVolumeCommandQueue: Promise<void> = Promise.resolve();
 
 /**
  * 標記有播放元件（PlayScreen / LivePlayer）掛載，避免從直播切到設定頁後
@@ -232,10 +239,12 @@ export async function releaseAudioVolumeIfIdle(): Promise<void> {
 }
 
 /**
- * 測試輔助：重設活躍播放計數。
+ * 測試輔助：重設活躍播放計數與指令序列化佇列。
  */
 export function __resetAudioVolumeSessionsForTest(): void {
   activePlaybackSessions = 0;
+  audioVolumeCommandSeq = 0;
+  audioVolumeCommandQueue = Promise.resolve();
 }
 
 /**
@@ -283,35 +292,66 @@ export async function ensureAudioVolumePermission(): Promise<boolean> {
 
 /**
  * 套用音量增強／響度正規化模式。
- * 原生模組不存在（iOS / Web / 測試環境）時回傳 "unavailable" 不拋錯；
- * 原生呼叫拋錯時回傳 "error"。
+ * 透過 promise chain 與單調遞增世代序號序列化 apply/release：
+ * - 已被較新指令（apply/release）取代的排隊中 apply 直接略過，回傳 "stale"。
+ * - 執行中回傳的舊序號結果亦回傳 "stale"，避免覆蓋新狀態。
+ * - 原生模組不存在（iOS / Web / 測試環境）時回傳 "unavailable" 不拋錯；
+ *   原生呼叫拋錯時回傳 "error"。
  */
-export async function applyAudioVolumeMode(mode: AudioVolumeMode): Promise<string> {
+export function applyAudioVolumeMode(mode: AudioVolumeMode): Promise<string> {
   const safeMode = normalizeAudioVolumeMode(mode);
-  const nativeModule = getNativeModule();
-  if (!nativeModule || typeof nativeModule.applyMode !== "function") {
-    return "unavailable";
-  }
-  try {
-    const result = await nativeModule.applyMode(safeMode);
-    return typeof result === "string" ? result : "error";
-  } catch {
-    return "error";
-  }
+  const seq = ++audioVolumeCommandSeq;
+
+  const task = audioVolumeCommandQueue.then(async (): Promise<string> => {
+    if (seq !== audioVolumeCommandSeq) {
+      return "stale";
+    }
+    const nativeModule = getNativeModule();
+    if (!nativeModule || typeof nativeModule.applyMode !== "function") {
+      return "unavailable";
+    }
+    try {
+      const result = await nativeModule.applyMode(safeMode);
+      if (seq !== audioVolumeCommandSeq) {
+        return "stale";
+      }
+      return typeof result === "string" ? result : "error";
+    } catch {
+      return seq !== audioVolumeCommandSeq ? "stale" : "error";
+    }
+  });
+
+  audioVolumeCommandQueue = task.then(
+    () => undefined,
+    () => undefined
+  );
+  return task;
 }
 
 /**
  * 釋放原生音訊效果，避免離開播放後影響其他 App。
+ * 同步遞增世代序號使尚未執行的舊 apply 立即失效，並串接於 promise chain 確保順序正確。
  * 原生模組不存在或拋錯時靜默返回。
  */
-export async function releaseAudioVolume(): Promise<void> {
-  const nativeModule = getNativeModule();
-  if (!nativeModule || typeof nativeModule.release !== "function") {
-    return;
-  }
-  try {
-    await nativeModule.release();
-  } catch {
-    // 靜默處理，絕不阻斷退出播放
-  }
+export function releaseAudioVolume(): Promise<void> {
+  const seq = ++audioVolumeCommandSeq;
+  void seq;
+
+  const task = audioVolumeCommandQueue.then(async (): Promise<void> => {
+    const nativeModule = getNativeModule();
+    if (!nativeModule || typeof nativeModule.release !== "function") {
+      return;
+    }
+    try {
+      await nativeModule.release();
+    } catch {
+      // 靜默處理，絕不阻斷退出播放
+    }
+  });
+
+  audioVolumeCommandQueue = task.then(
+    () => undefined,
+    () => undefined
+  );
+  return task;
 }

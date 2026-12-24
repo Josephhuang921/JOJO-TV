@@ -178,7 +178,7 @@ export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
     let cancelled = false;
     applyAudioVolumeMode(audioVolumeMode)
       .then((result) => {
-        if (!cancelled) {
+        if (!cancelled && result !== "stale") {
           setAudioVolumeEffectStatus(result);
         }
       })
@@ -222,7 +222,7 @@ export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
 
       try {
         const result = await applyAudioVolumeMode(mode);
-        if (isMountedRef.current) {
+        if (isMountedRef.current && result !== "stale") {
           setAudioVolumeEffectStatus(result);
         }
       } catch {

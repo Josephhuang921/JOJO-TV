@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, forwardRef } from "react";
+import React, { useState, useEffect, useRef, forwardRef, useCallback } from "react";
 import { View, Text, Image, StyleSheet, TouchableOpacity, Alert, Animated } from "react-native";
 import { useRouter } from "expo-router";
 import { Star, Play } from "lucide-react-native";
@@ -60,6 +60,28 @@ const VideoCardMobile = React.memo(
     const [fadeAnim] = useState(() => new Animated.Value(0));
 
     const longPressTriggered = useRef(false);
+    const longPressResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const clearLongPressResetTimer = useCallback(() => {
+      if (longPressResetTimerRef.current !== null) {
+        clearTimeout(longPressResetTimerRef.current);
+        longPressResetTimerRef.current = null;
+      }
+    }, []);
+
+    const handlePressIn = useCallback(() => {
+      clearLongPressResetTimer();
+      longPressTriggered.current = false;
+    }, [clearLongPressResetTimer]);
+
+    const handlePressOut = useCallback(() => {
+      if (!longPressTriggered.current) return;
+      clearLongPressResetTimer();
+      longPressResetTimerRef.current = setTimeout(() => {
+        longPressTriggered.current = false;
+        longPressResetTimerRef.current = null;
+      }, 0);
+    }, [clearLongPressResetTimer]);
 
     const handlePress = () => {
       if (longPressTriggered.current) {
@@ -88,32 +110,50 @@ const VideoCardMobile = React.memo(
         duration: DeviceUtils.getAnimationDuration(260),
         useNativeDriver: true,
       }).start();
-    }, [fadeAnim]);
+      return () => {
+        clearLongPressResetTimer();
+        longPressTriggered.current = false;
+      };
+    }, [fadeAnim, clearLongPressResetTimer]);
 
     const handleLongPress = () => {
       if (progress === undefined) return;
-
+      clearLongPressResetTimer();
       longPressTriggered.current = true;
 
-      Alert.alert("刪除觀看紀錄", `確定要刪除「${title}」的觀看紀錄嗎？`, [
-        {
-          text: "取消",
-          style: "cancel",
-        },
-        {
-          text: "刪除",
-          style: "destructive",
-          onPress: async () => {
-            try {
-              await PlayRecordManager.remove(source, id);
-              onRecordDeleted?.();
-            } catch (error) {
-              logger.info("Failed to delete play record:", error);
-              Alert.alert("錯誤", "刪除觀看紀錄失敗，請重試");
-            }
+      Alert.alert(
+        "刪除觀看紀錄",
+        `確定要刪除「${title}」的觀看紀錄嗎？`,
+        [
+          {
+            text: "取消",
+            style: "cancel",
+            onPress: () => {
+              longPressTriggered.current = false;
+            },
           },
-        },
-      ]);
+          {
+            text: "刪除",
+            style: "destructive",
+            onPress: async () => {
+              longPressTriggered.current = false;
+              try {
+                await PlayRecordManager.remove(source, id);
+                onRecordDeleted?.();
+              } catch (error) {
+                logger.info("Failed to delete play record:", error);
+                Alert.alert("錯誤", "刪除觀看紀錄失敗，請重試");
+              }
+            },
+          },
+        ],
+        {
+          cancelable: true,
+          onDismiss: () => {
+            longPressTriggered.current = false;
+          },
+        }
+      );
     };
 
     const isContinueWatching = progress !== undefined && progress > 0 && progress < 1;
@@ -124,6 +164,8 @@ const VideoCardMobile = React.memo(
       <Animated.View style={[styles.wrapper, { width: cardWidth, opacity: fadeAnim }]} ref={ref}>
         <TouchableOpacity
           onPress={handlePress}
+          onPressIn={handlePressIn}
+          onPressOut={handlePressOut}
           onLongPress={handleLongPress}
           style={styles.pressable}
           activeOpacity={0.75}
@@ -172,15 +214,17 @@ const VideoCardMobile = React.memo(
             <Text numberOfLines={2} style={styles.title}>
               {title}
             </Text>
-            {isContinueWatching ? (
-              <Text style={styles.continueLabel} numberOfLines={1}>
-                第 {episodeIndex} 集 · {Math.round((progress || 0) * 100)}%
-              </Text>
-            ) : metaLine ? (
-              <Text style={styles.metaText} numberOfLines={1}>
-                {metaLine}
-              </Text>
-            ) : null}
+            <View style={styles.metaRow}>
+              {isContinueWatching ? (
+                <Text style={styles.continueLabel} numberOfLines={1}>
+                  第 {episodeIndex} 集 · {Math.round((progress || 0) * 100)}%
+                </Text>
+              ) : metaLine ? (
+                <Text style={styles.metaText} numberOfLines={1}>
+                  {metaLine}
+                </Text>
+              ) : null}
+            </View>
           </View>
         </TouchableOpacity>
       </Animated.View>
@@ -265,18 +309,24 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 13,
     lineHeight: 17,
+    height: 34,
     fontWeight: "600",
     color: IOSTheme.colors.label,
     letterSpacing: -0.1,
   },
-  metaText: {
+  metaRow: {
     marginTop: 2,
+    height: IOSTheme.typography.caption1.lineHeight,
+    justifyContent: "center",
+    overflow: "hidden",
+    width: "100%",
+  },
+  metaText: {
     fontSize: IOSTheme.typography.caption1.fontSize,
     lineHeight: IOSTheme.typography.caption1.lineHeight,
     color: IOSTheme.colors.secondaryLabel,
   },
   continueLabel: {
-    marginTop: 2,
     fontSize: IOSTheme.typography.caption1.fontSize,
     lineHeight: IOSTheme.typography.caption1.lineHeight,
     color: IOSTheme.colors.accent,

@@ -17,9 +17,23 @@ import { useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Radio, X, Check, Maximize, Minimize, ChevronLeft, List } from "lucide-react-native";
 import LivePlayer, { LiveChannelOverlayInfo } from "@/components/LivePlayer";
-import { fetchAndParseM3u, getPlayableUrl, Channel } from "@/services/m3u";
+import {
+  fetchAndParseM3u,
+  getPlayableUrl,
+  Channel,
+  buildGroupedChannels,
+  ensureUniqueChannelIds,
+} from "@/services/m3u";
 import { fetchIptvOrgChannels, IPTV_ORG_SOURCE_NOTICE } from "@/services/iptvOrg";
-import { EpgProgramme, fetchEpgForChannels, getNowNext } from "@/services/epg";
+import {
+  EPG_CACHE_TTL_MS,
+  EPG_MAX_CONSECUTIVE_RETRIES,
+  EpgProgramme,
+  computeEpgRetryDelayMs,
+  fetchEpgForChannels,
+  getNowNext,
+  isEpgExpired,
+} from "@/services/epg";
 import { ThemedView } from "@/components/ThemedView";
 import { StyledButton } from "@/components/StyledButton";
 import { useSettingsStore } from "@/stores/settingsStore";
@@ -36,26 +50,40 @@ import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { useNodeHandles, useSingleNodeHandle } from "@/hooks/useNodeHandles";
 
 const OVERLAY_DURATION_MS = 4000;
-const CHANNEL_ROW_ESTIMATED_HEIGHT = 68;
+const TV_CHANNEL_ROW_HEIGHT = 68;
+const TV_CHANNEL_ROW_SEPARATOR_HEIGHT = 6;
+const TV_CHANNEL_LIST_PAD_V = 4;
 const MOBILE_CONTROLS_HIDE_MS = 3000;
-const MOBILE_DRAWER_ROW_ESTIMATED_HEIGHT = 64;
-const EPG_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+const MOBILE_CHANNEL_ROW_HEIGHT = 64;
+const MOBILE_DRAWER_ROW_HEIGHT = 60;
 
-const buildGroupedChannels = (list: Channel[]) => {
-  const groups: Record<string, Channel[]> = {};
-  const groupNames: string[] = [];
-  for (const channel of list) {
-    const groupName = channel.group || "未分類";
-    if (!groups[groupName]) {
-      groups[groupName] = [];
-      groupNames.push(groupName);
-    }
-    groups[groupName].push(channel);
-  }
-  return { groups, groupNames };
-};
-
+const TvChannelRowSeparator = () => <View style={tvPanelStyles.channelRowSeparator} />;
 const MobileRowSeparator = () => <View style={mobileLiveStyles.rowSeparator} />;
+
+const getTvChannelItemLayout = (_data: ArrayLike<Channel> | null | undefined, index: number) => ({
+  length: TV_CHANNEL_ROW_HEIGHT,
+  offset:
+    TV_CHANNEL_LIST_PAD_V + (TV_CHANNEL_ROW_HEIGHT + TV_CHANNEL_ROW_SEPARATOR_HEIGHT) * index,
+  index,
+});
+
+const getMobileChannelItemLayout = (
+  _data: ArrayLike<Channel> | null | undefined,
+  index: number
+) => ({
+  length: MOBILE_CHANNEL_ROW_HEIGHT,
+  offset: (MOBILE_CHANNEL_ROW_HEIGHT + IOSTheme.hairlineWidth) * index,
+  index,
+});
+
+const getMobileDrawerItemLayout = (
+  _data: ArrayLike<Channel> | null | undefined,
+  index: number
+) => ({
+  length: MOBILE_DRAWER_ROW_HEIGHT,
+  offset: (MOBILE_DRAWER_ROW_HEIGHT + IOSTheme.hairlineWidth) * index,
+  index,
+});
 
 interface LiveGroupRowProps {
   name: string;
@@ -70,10 +98,11 @@ interface LiveGroupRowProps {
   nextFocusLeft?: number;
   nextFocusRight?: number;
   registerNode?: (node: any) => void;
-  onPress: () => void;
+  onFocusGroup?: () => void;
+  onSelect: (group: string) => void;
 }
 
-const LiveGroupRow: React.FC<LiveGroupRowProps> = ({
+const LiveGroupRow = React.memo<LiveGroupRowProps>(({
   name,
   count,
   isSelected,
@@ -86,9 +115,17 @@ const LiveGroupRow: React.FC<LiveGroupRowProps> = ({
   nextFocusLeft,
   nextFocusRight,
   registerNode,
-  onPress,
+  onFocusGroup,
+  onSelect,
 }) => {
   const [isFocused, setIsFocused] = useState(false);
+
+  const handleFocus = useCallback(() => {
+    setIsFocused(true);
+    onFocusGroup?.();
+  }, [onFocusGroup]);
+  const handleBlur = useCallback(() => setIsFocused(false), []);
+  const handlePress = useCallback(() => onSelect(name), [onSelect, name]);
 
   return (
     <Pressable
@@ -99,9 +136,9 @@ const LiveGroupRow: React.FC<LiveGroupRowProps> = ({
       nextFocusLeft={nextFocusLeft}
       nextFocusRight={nextFocusRight}
       android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
-      onFocus={() => setIsFocused(true)}
-      onBlur={() => setIsFocused(false)}
-      onPress={onPress}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
+      onPress={handlePress}
       style={({ focused }) => [
         tvPanelStyles.groupRow,
         isSelected && tvPanelStyles.groupRowSelected,
@@ -152,10 +189,12 @@ const LiveGroupRow: React.FC<LiveGroupRowProps> = ({
       }}
     </Pressable>
   );
-};
+});
+LiveGroupRow.displayName = "LiveGroupRow";
 
 interface LiveChannelRowProps {
   channel: Channel;
+  rowIndex: number;
   globalNumber: number; // 1-based
   isPlaying: boolean;
   epgNowTitle?: string;
@@ -169,12 +208,13 @@ interface LiveChannelRowProps {
   nextFocusLeft?: number;
   nextFocusRight?: number;
   registerNode?: (node: any) => void;
-  onFocusItem?: () => void;
-  onPress: () => void;
+  onFocusIndex?: (index: number) => void;
+  onSelect: (channel: Channel, globalIdx: number) => void;
 }
 
-const LiveChannelRow: React.FC<LiveChannelRowProps> = ({
+const LiveChannelRow = React.memo<LiveChannelRowProps>(({
   channel,
+  rowIndex,
   globalNumber,
   isPlaying,
   epgNowTitle,
@@ -188,10 +228,20 @@ const LiveChannelRow: React.FC<LiveChannelRowProps> = ({
   nextFocusLeft,
   nextFocusRight,
   registerNode,
-  onFocusItem,
-  onPress,
+  onFocusIndex,
+  onSelect,
 }) => {
   const [isFocused, setIsFocused] = useState(false);
+
+  const handleFocus = useCallback(() => {
+    setIsFocused(true);
+    onFocusIndex?.(rowIndex);
+  }, [onFocusIndex, rowIndex]);
+  const handleBlur = useCallback(() => setIsFocused(false), []);
+  const handlePress = useCallback(
+    () => onSelect(channel, globalNumber - 1),
+    [onSelect, channel, globalNumber]
+  );
 
   return (
     <Pressable
@@ -203,12 +253,9 @@ const LiveChannelRow: React.FC<LiveChannelRowProps> = ({
       nextFocusLeft={nextFocusLeft}
       nextFocusRight={nextFocusRight}
       android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
-      onFocus={() => {
-        setIsFocused(true);
-        onFocusItem?.();
-      }}
-      onBlur={() => setIsFocused(false)}
-      onPress={onPress}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
+      onPress={handlePress}
       style={({ focused }) => [
         tvPanelStyles.channelRow,
         isPlaying && tvPanelStyles.channelRowPlaying,
@@ -290,11 +337,12 @@ const LiveChannelRow: React.FC<LiveChannelRowProps> = ({
       }}
     </Pressable>
   );
-};
+});
+LiveChannelRow.displayName = "LiveChannelRow";
 
 function LiveScreenInner() {
   const router = useRouter();
-  const { m3uUrl } = useSettingsStore();
+  const m3uUrl = useSettingsStore((s) => s.m3uUrl);
 
   const responsiveConfig = useResponsiveLayout();
   const commonStyles = getCommonResponsiveStyles(responsiveConfig);
@@ -305,10 +353,12 @@ function LiveScreenInner() {
   const insets = useSafeAreaInsets();
 
   const [channels, setChannels] = useState<Channel[]>([]);
-  const [groupedChannels, setGroupedChannels] = useState<Record<string, Channel[]>>({});
+  const [groupedChannels, setGroupedChannels] = useState<Map<string, Channel[]>>(() => new Map());
   const [channelGroups, setChannelGroups] = useState<string[]>([]);
   const [selectedGroup, setSelectedGroup] = useState<string>("");
   const [groupSwitchSignal, setGroupSwitchSignal] = useState(0);
+  const channelPreferredFocusArmedRef = useRef<boolean>(true);
+  const [channelPreferredFocusArmed, setChannelPreferredFocusArmed] = useState<boolean>(true);
 
   const [currentChannelIndex, setCurrentChannelIndex] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
@@ -316,6 +366,7 @@ function LiveScreenInner() {
   const [iptvLoaded, setIptvLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [epgMap, setEpgMap] = useState<Map<string, EpgProgramme[]>>(() => new Map());
+  const [epgRefreshTick, setEpgRefreshTick] = useState(0);
   const [isChannelListVisible, setIsChannelListVisible] = useState(false);
   const [overlayInfo, setOverlayInfo] = useState<LiveChannelOverlayInfo | null>(null);
 
@@ -338,10 +389,30 @@ function LiveScreenInner() {
   const mobileControlsTimer = useRef<NodeJS.Timeout | null>(null);
   const mobileDrawerListRef = useRef<FlatList<Channel>>(null);
   const epgMapRef = useRef<Map<string, EpgProgramme[]>>(new Map());
-  const epgFetchedRef = useRef(false);
+  const epgFetchedAtRef = useRef(0);
   const epgInFlightRef = useRef(false);
-  const epgLastFailedAtRef = useRef(0);
+  const epgFailureCountRef = useRef(0);
+  const epgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const epgSessionGenRef = useRef(0);
+
+  const clearEpgTimer = useCallback(() => {
+    if (epgTimerRef.current !== null) {
+      clearTimeout(epgTimerRef.current);
+      epgTimerRef.current = null;
+    }
+  }, []);
+
+  const armChannelPreferredFocus = useCallback(() => {
+    channelPreferredFocusArmedRef.current = true;
+    setChannelPreferredFocusArmed(true);
+  }, []);
+
+  const disarmChannelPreferredFocus = useCallback(() => {
+    if (channelPreferredFocusArmedRef.current) {
+      channelPreferredFocusArmedRef.current = false;
+      setChannelPreferredFocusArmed(false);
+    }
+  }, []);
 
   const isAutoFullscreen = isMobile && !isPortrait;
   const isMobileFullscreen = isMobile && (isAutoFullscreen || isManualFullscreen);
@@ -387,16 +458,18 @@ function LiveScreenInner() {
   useEffect(() => {
     return () => {
       epgSessionGenRef.current += 1;
+      clearEpgTimer();
       if (titleTimer.current) clearTimeout(titleTimer.current);
     };
-  }, []);
+  }, [clearEpgTimer]);
 
   useEffect(() => {
     let cancelled = false;
     epgSessionGenRef.current += 1;
-    epgFetchedRef.current = false;
+    clearEpgTimer();
+    epgFetchedAtRef.current = 0;
     epgInFlightRef.current = false;
-    epgLastFailedAtRef.current = 0;
+    epgFailureCountRef.current = 0;
     setIptvLoaded(false);
 
     const loadChannels = async () => {
@@ -408,7 +481,7 @@ function LiveScreenInner() {
         setLoadFailed(false);
         const parsedChannels = await fetchAndParseM3u(m3uUrl);
         if (cancelled) return;
-        userChannels = Array.isArray(parsedChannels) ? parsedChannels : [];
+        userChannels = Array.isArray(parsedChannels) ? ensureUniqueChannelIds(parsedChannels) : [];
         if (userChannels.length > 0) {
           const { groups, groupNames } = buildGroupedChannels(userChannels);
           setChannels(userChannels);
@@ -425,7 +498,7 @@ function LiveScreenInner() {
         }
       } else {
         setChannels([]);
-        setGroupedChannels({});
+        setGroupedChannels(new Map());
         setChannelGroups([]);
         setSelectedGroup("");
         setLoadFailed(false);
@@ -438,24 +511,25 @@ function LiveScreenInner() {
         if (cancelled) return;
         if (iptvChannels.length > 0) {
           if (userChannels.length > 0) {
-            const merged = [...userChannels, ...iptvChannels];
+            const merged = ensureUniqueChannelIds([...userChannels, ...iptvChannels]);
             const { groups, groupNames } = buildGroupedChannels(merged);
             setChannels(merged);
             setGroupedChannels(groups);
             setChannelGroups(groupNames);
           } else {
-            const { groups, groupNames } = buildGroupedChannels(iptvChannels);
-            setChannels(iptvChannels);
+            const uniqueIptv = ensureUniqueChannelIds(iptvChannels);
+            const { groups, groupNames } = buildGroupedChannels(uniqueIptv);
+            setChannels(uniqueIptv);
             setGroupedChannels(groups);
             setChannelGroups(groupNames);
             setSelectedGroup(groupNames[0] || "");
             setCurrentChannelIndex(0);
             setLoadFailed(false);
-            showOverlayForIndex(0, iptvChannels);
+            showOverlayForIndex(0, uniqueIptv);
           }
         } else if (userFailed) {
           setChannels([]);
-          setGroupedChannels({});
+          setGroupedChannels(new Map());
           setChannelGroups([]);
           setSelectedGroup("");
         }
@@ -482,41 +556,84 @@ function LiveScreenInner() {
   );
   const isInitialListLoading = isLoading || (channels.length === 0 && isLoadingIptv);
   const groupChannels = useMemo(
-    () => (selectedGroup ? groupedChannels[selectedGroup] || [] : []),
+    () => (selectedGroup ? groupedChannels.get(selectedGroup) || [] : []),
     [groupedChannels, selectedGroup]
   );
 
-  // Lazy-load EPG once when channel list opens or current channel is from iptv-org
+  // Lazy-load EPG when channel list is visible (TV modal, mobile drawer, mobile portrait) or iptv-org channel plays;
+  // refreshes automatically after TTL expiry and retries failed fetches with exponential backoff timer.
   const shouldTriggerEpg =
     channels.length > 0 &&
-    (isChannelListVisible || isMobileDrawerOpen || currentChannel?.origin === "iptv-org");
+    (isChannelListVisible ||
+      isMobileDrawerOpen ||
+      (isMobile && !isMobileFullscreen) ||
+      currentChannel?.origin === "iptv-org");
 
   useEffect(() => {
-    if (!shouldTriggerEpg || epgFetchedRef.current || epgInFlightRef.current) return;
+    if (!shouldTriggerEpg || epgInFlightRef.current) return;
     if (!iptvLoaded && currentChannel?.origin !== "iptv-org") return;
-    if (
-      epgLastFailedAtRef.current > 0 &&
-      Date.now() - epgLastFailedAtRef.current < EPG_RETRY_COOLDOWN_MS
-    ) {
+
+    const now = Date.now();
+    if (epgFetchedAtRef.current > 0 && !isEpgExpired(epgFetchedAtRef.current, now, EPG_CACHE_TTL_MS)) {
+      // Still fresh: ensure TTL expiry refresh timer is armed
+      if (epgTimerRef.current === null) {
+        const remainingMs = Math.max(1000, EPG_CACHE_TTL_MS - (now - epgFetchedAtRef.current));
+        const sessionGen = epgSessionGenRef.current;
+        epgTimerRef.current = setTimeout(() => {
+          epgTimerRef.current = null;
+          if (epgSessionGenRef.current === sessionGen) {
+            setEpgRefreshTick((t) => t + 1);
+          }
+        }, remainingMs);
+      }
       return;
     }
+
+    if (epgFailureCountRef.current >= EPG_MAX_CONSECUTIVE_RETRIES) {
+      return;
+    }
+
     const sessionGen = epgSessionGenRef.current;
+    const isTtlRefresh = epgFetchedAtRef.current > 0;
+    clearEpgTimer();
     epgInFlightRef.current = true;
-    fetchEpgForChannels(channels)
+
+    const scheduleFailureBackoff = () => {
+      epgFailureCountRef.current += 1;
+      if (epgFailureCountRef.current < EPG_MAX_CONSECUTIVE_RETRIES) {
+        const delayMs = computeEpgRetryDelayMs(epgFailureCountRef.current);
+        clearEpgTimer();
+        epgTimerRef.current = setTimeout(() => {
+          epgTimerRef.current = null;
+          if (epgSessionGenRef.current === sessionGen) {
+            setEpgRefreshTick((t) => t + 1);
+          }
+        }, delayMs);
+      }
+    };
+
+    fetchEpgForChannels(channels, { forceRefresh: isTtlRefresh })
       .then((map) => {
         if (epgSessionGenRef.current !== sessionGen) return;
         if (map.size > 0) {
-          epgFetchedRef.current = true;
-          epgLastFailedAtRef.current = 0;
+          epgFetchedAtRef.current = Date.now();
+          epgFailureCountRef.current = 0;
           epgMapRef.current = map;
           setEpgMap(map);
+          clearEpgTimer();
+          epgTimerRef.current = setTimeout(() => {
+            epgTimerRef.current = null;
+            if (epgSessionGenRef.current === sessionGen) {
+              setEpgRefreshTick((t) => t + 1);
+            }
+          }, EPG_CACHE_TTL_MS);
         } else {
-          epgLastFailedAtRef.current = Date.now();
+          scheduleFailureBackoff();
         }
       })
       .catch(() => {
         if (epgSessionGenRef.current === sessionGen) {
-          epgLastFailedAtRef.current = Date.now();
+          scheduleFailureBackoff();
         }
       })
       .finally(() => {
@@ -524,17 +641,29 @@ function LiveScreenInner() {
           epgInFlightRef.current = false;
         }
       });
-  }, [shouldTriggerEpg, iptvLoaded, channels, currentChannel?.origin]);
+  }, [
+    shouldTriggerEpg,
+    iptvLoaded,
+    channels,
+    currentChannel?.origin,
+    epgRefreshTick,
+    clearEpgTimer,
+  ]);
 
   const openChannelList = useCallback(() => {
     const activeGroup = currentChannel?.group || "未分類";
     if (channelGroups.includes(activeGroup)) {
       setSelectedGroup(activeGroup);
     }
+    if (epgFailureCountRef.current >= EPG_MAX_CONSECUTIVE_RETRIES) {
+      epgFailureCountRef.current = 0;
+      setEpgRefreshTick((t) => t + 1);
+    }
     resetChannelHandles();
+    armChannelPreferredFocus();
     setIsChannelListVisible(true);
     setGroupSwitchSignal((s) => s + 1);
-  }, [currentChannel, channelGroups, resetChannelHandles]);
+  }, [currentChannel, channelGroups, resetChannelHandles, armChannelPreferredFocus]);
 
   const handleMobileBack = useCallback(() => {
     if (router.canGoBack()) {
@@ -632,27 +761,46 @@ function LiveScreenInner() {
   }, [isChannelListVisible, selectedGroup, groupSwitchSignal, isTV, groupChannels, currentChannel?.id]);
 
   // OK confirms channel switch and closes menu back to full-screen video
-  const handleSelectChannel = (channel: Channel, preferredGlobalIndex?: number) => {
-    const globalIndex =
-      preferredGlobalIndex !== undefined &&
-      preferredGlobalIndex >= 0 &&
-      preferredGlobalIndex < channels.length &&
-      channels[preferredGlobalIndex]?.url === channel.url
-        ? preferredGlobalIndex
-        : channels.findIndex((c) => c.id === channel.id);
-    if (globalIndex !== -1) {
-      setCurrentChannelIndex(globalIndex);
-      showOverlayForIndex(globalIndex);
-      setIsChannelListVisible(false);
-    }
-  };
+  const handleSelectChannel = useCallback(
+    (channel: Channel, preferredGlobalIndex?: number) => {
+      const globalIndex =
+        preferredGlobalIndex !== undefined &&
+        preferredGlobalIndex >= 0 &&
+        preferredGlobalIndex < channels.length &&
+        channels[preferredGlobalIndex]?.id === channel.id
+          ? preferredGlobalIndex
+          : channels.findIndex((c) => c.id === channel.id);
+      if (globalIndex !== -1) {
+        setCurrentChannelIndex(globalIndex);
+        showOverlayForIndex(globalIndex);
+        setIsChannelListVisible(false);
+      }
+    },
+    [channels, showOverlayForIndex]
+  );
 
-  const handleSelectGroup = (group: string) => {
-    if (group === selectedGroup) return;
-    resetChannelHandles();
-    setSelectedGroup(group);
-    setGroupSwitchSignal((s) => s + 1);
-  };
+  const handleSelectGroup = useCallback(
+    (group: string) => {
+      if (group === selectedGroup) return;
+      resetChannelHandles();
+      armChannelPreferredFocus();
+      setSelectedGroup(group);
+      setGroupSwitchSignal((s) => s + 1);
+    },
+    [selectedGroup, resetChannelHandles, armChannelPreferredFocus]
+  );
+
+  const handleTvChannelFocusIndex = useCallback(
+    (index: number) => {
+      disarmChannelPreferredFocus();
+      channelListRef.current?.scrollToIndex({
+        index,
+        animated: true,
+        viewPosition: 0.4,
+      });
+    },
+    [disarmChannelPreferredFocus]
+  );
 
   const changeChannel = useCallback(
     (direction: "next" | "prev") => {
@@ -873,7 +1021,7 @@ function LiveScreenInner() {
                             return (
                               <LiveGroupRow
                                 name={item}
-                                count={groupedChannels[item]?.length || 0}
+                                count={groupedChannels.get(item)?.length || 0}
                                 isSelected={selectedGroup === item}
                                 fontSize={tvLayout.typography.category}
                                 lineHeight={tvLayout.typography.categoryLineHeight}
@@ -884,7 +1032,8 @@ function LiveScreenInner() {
                                 nextFocusLeft={selfHandle}
                                 nextFocusRight={rightTarget}
                                 registerNode={groupRefFor(item)}
-                                onPress={() => handleSelectGroup(item)}
+                                onFocusGroup={disarmChannelPreferredFocus}
+                                onSelect={handleSelectGroup}
                               />
                             );
                           }}
@@ -922,9 +1071,21 @@ function LiveScreenInner() {
                           keyExtractor={(item, index) => `${item.id}-${item.group}-${index}`}
                           showsVerticalScrollIndicator={true}
                           contentContainerStyle={tvPanelStyles.channelListContent}
+                          ItemSeparatorComponent={TvChannelRowSeparator}
+                          getItemLayout={getTvChannelItemLayout}
+                          initialScrollIndex={
+                            groupChannels.length > 0 && preferredRowIndex < groupChannels.length
+                              ? preferredRowIndex
+                              : undefined
+                          }
                           onScrollToIndexFailed={({ index }) => {
                             channelListRef.current?.scrollToOffset({
-                              offset: Math.max(0, index * CHANNEL_ROW_ESTIMATED_HEIGHT),
+                              offset: Math.max(
+                                0,
+                                TV_CHANNEL_LIST_PAD_V +
+                                  index *
+                                    (TV_CHANNEL_ROW_HEIGHT + TV_CHANNEL_ROW_SEPARATOR_HEIGHT)
+                              ),
                               animated: false,
                             });
                           }}
@@ -932,7 +1093,8 @@ function LiveScreenInner() {
                             const rowKey = `${item.id}-${index}`;
                             const isPlaying = currentChannel?.id === item.id;
                             const globalIdx = channelIndexMap.get(item.id) ?? index;
-                            const shouldFocus = index === preferredRowIndex;
+                            const shouldFocus =
+                              channelPreferredFocusArmed && index === preferredRowIndex;
                             const epgNowTitle = getNowNext(epgMap.get(item.id)).now?.title;
                             const prevRowKey =
                               index > 0 ? `${groupChannels[index - 1].id}-${index - 1}` : undefined;
@@ -944,6 +1106,7 @@ function LiveScreenInner() {
                             return (
                               <LiveChannelRow
                                 channel={item}
+                                rowIndex={index}
                                 globalNumber={globalIdx + 1}
                                 isPlaying={isPlaying}
                                 epgNowTitle={epgNowTitle}
@@ -959,14 +1122,8 @@ function LiveScreenInner() {
                                 nextFocusLeft={selectedGroupHandle}
                                 nextFocusRight={channelHandles[rowKey]}
                                 registerNode={channelRefFor(rowKey)}
-                                onFocusItem={() => {
-                                  channelListRef.current?.scrollToIndex({
-                                    index,
-                                    animated: true,
-                                    viewPosition: 0.4,
-                                  });
-                                }}
-                                onPress={() => handleSelectChannel(item, globalIdx)}
+                                onFocusIndex={handleTvChannelFocusIndex}
+                                onSelect={handleSelectChannel}
                               />
                             );
                           }}
@@ -1173,7 +1330,7 @@ function LiveScreenInner() {
                               ]}
                               numberOfLines={1}
                             >
-                              {item} ({groupedChannels[item]?.length || 0})
+                              {item} ({groupedChannels.get(item)?.length || 0})
                             </Text>
                           </TouchableOpacity>
                         );
@@ -1196,6 +1353,7 @@ function LiveScreenInner() {
                     keyExtractor={(item, index) => `mobile-ch-${item.id}-${item.group}-${index}`}
                     showsVerticalScrollIndicator={true}
                     ItemSeparatorComponent={MobileRowSeparator}
+                    getItemLayout={getMobileChannelItemLayout}
                     renderItem={({ item, index }) => {
                       const isPlaying = currentChannel?.id === item.id;
                       const globalIdx = channelIndexMap.get(item.id) ?? index;
@@ -1315,7 +1473,7 @@ function LiveScreenInner() {
                               ]}
                               numberOfLines={1}
                             >
-                              {item} ({groupedChannels[item]?.length || 0})
+                              {item} ({groupedChannels.get(item)?.length || 0})
                             </Text>
                           </TouchableOpacity>
                         );
@@ -1336,9 +1494,14 @@ function LiveScreenInner() {
                   keyExtractor={(item, index) => `mobile-drawer-ch-${item.id}-${item.group}-${index}`}
                   showsVerticalScrollIndicator={true}
                   ItemSeparatorComponent={MobileRowSeparator}
+                  getItemLayout={getMobileDrawerItemLayout}
+                  initialScrollIndex={(() => {
+                    const idx = groupChannels.findIndex((c) => c.id === currentChannel?.id);
+                    return idx > 0 && idx < groupChannels.length ? idx : undefined;
+                  })()}
                   onScrollToIndexFailed={({ index }) => {
                     mobileDrawerListRef.current?.scrollToOffset({
-                      offset: Math.max(0, index * MOBILE_DRAWER_ROW_ESTIMATED_HEIGHT),
+                      offset: Math.max(0, index * MOBILE_DRAWER_ROW_HEIGHT),
                       animated: false,
                     });
                   }}
@@ -1436,7 +1599,7 @@ function LiveScreenInner() {
                     keyExtractor={(item, index) => `group-${item}-${index}`}
                     renderItem={({ item }) => (
                       <StyledButton
-                        text={`${item} (${groupedChannels[item]?.length || 0})`}
+                        text={`${item} (${groupedChannels.get(item)?.length || 0})`}
                         onPress={() => setSelectedGroup(item)}
                         isSelected={selectedGroup === item}
                         style={dynamicStyles.groupButton}
@@ -1450,7 +1613,7 @@ function LiveScreenInner() {
                     <ActivityIndicator size="large" />
                   ) : (
                     <FlatList
-                      data={groupedChannels[selectedGroup] || []}
+                      data={groupedChannels.get(selectedGroup) || []}
                       keyExtractor={(item, index) => `${item.id}-${item.group}-${index}`}
                       renderItem={({ item }) => (
                         <StyledButton
@@ -1606,16 +1769,18 @@ const tvPanelStyles = StyleSheet.create({
     minWidth: 0,
   },
   channelListContent: {
-    paddingVertical: 4,
+    paddingVertical: TV_CHANNEL_LIST_PAD_V,
     paddingHorizontal: 4,
-    gap: 6,
+  },
+  channelRowSeparator: {
+    height: TV_CHANNEL_ROW_SEPARATOR_HEIGHT,
   },
   channelRow: {
     position: "relative",
     flexDirection: "row",
     alignItems: "center",
-    minHeight: 50,
-    paddingVertical: 10,
+    height: TV_CHANNEL_ROW_HEIGHT,
+    paddingVertical: 8,
     paddingHorizontal: 14,
     borderRadius: 10,
     borderWidth: 2.5,
@@ -1966,9 +2131,9 @@ const mobileLiveStyles = StyleSheet.create({
   drawerChannelRow: {
     flexDirection: "row",
     alignItems: "center",
-    minHeight: 52,
+    height: MOBILE_DRAWER_ROW_HEIGHT,
     paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingVertical: 8,
     gap: 10,
   },
   drawerChannelName: {
@@ -2043,9 +2208,9 @@ const mobileLiveStyles = StyleSheet.create({
   channelRow: {
     flexDirection: "row",
     alignItems: "center",
-    minHeight: IOSTheme.spacing.liveRowMinHeight,
+    height: MOBILE_CHANNEL_ROW_HEIGHT,
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingVertical: 8,
     gap: 12,
   },
   channelRowSelected: {

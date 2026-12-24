@@ -20,12 +20,14 @@ import { IOSTheme } from "@/constants/IOSTheme";
 const FAVORITES_RESTORE_KEY = "favorites:list";
 
 export default function FavoritesScreen() {
-  const { favorites, loading, error, fetchFavorites } = useFavoritesStore();
+  const favorites = useFavoritesStore((s) => s.favorites);
+  const loading = useFavoritesStore((s) => s.loading);
+  const error = useFavoritesStore((s) => s.error);
+  const fetchFavorites = useFavoritesStore((s) => s.fetchFavorites);
   const [focusRestoreSignal, setFocusRestoreSignal] = useState(0);
   const [navHandles, setNavHandles] = useState<TvTopNavHandles>({});
   const [firstCardHandle, setFirstCardHandle] = useState<number | undefined>(undefined);
   const handleFirstCardHandle = useCallback((h: number | undefined) => {
-    if (h === undefined) return;
     setFirstCardHandle((prev) => (prev === h ? prev : h));
   }, []);
   const hasLoadedRef = useRef(false);

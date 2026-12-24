@@ -38,7 +38,7 @@ export function UpdateSection() {
         <View style={styles.mobileRow}>
           <Text style={styles.mobileLabel}>改版資訊</Text>
           <Text style={styles.mobileValueAccent} numberOfLines={1}>
-            JOJO TV 改版 v17（基於 1.3.14）
+            JOJO TV 改版 v18（基於 1.3.14）
           </Text>
         </View>
         <View style={styles.mobileSeparator} />
@@ -118,7 +118,7 @@ export function UpdateSection() {
       <View style={styles.row}>
         <ThemedText style={styles.label}>改版資訊</ThemedText>
         <ThemedText style={[styles.value, styles.latestVersion]}>
-          JOJO TV 改版 v17（基於 1.3.14）
+          JOJO TV 改版 v18（基於 1.3.14）
         </ThemedText>
       </View>
 

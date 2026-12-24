@@ -361,10 +361,13 @@ export class SearchHistoryManager {
 
 // --- SettingsManager (Uses AsyncStorage) ---
 export class SettingsManager {
-  static async get(): Promise<AppSettings> {
-    const defaultSettings: AppSettings = {
+  private static isWriting = false;
+  private static writeWaiters: (() => void)[] = [];
+
+  private static createDefaultSettings(): AppSettings {
+    return {
       apiBaseUrl: "",
-      remoteInputEnabled: true,
+      remoteInputEnabled: false,
       adFilterEnabled: false,
       adFilterV3OptIn: false,
       sourceHealthSortingEnabled: true,
@@ -376,40 +379,93 @@ export class SettingsManager {
       },
       m3uUrl: "",
     };
+  }
+
+  private static parseSettingsDataStrict(data: string | null | undefined): {
+    settings: AppSettings;
+    needsMigrationWrite: boolean;
+  } {
+    const defaultSettings = this.createDefaultSettings();
+    if (data === null || data === undefined) {
+      return { settings: defaultSettings, needsMigrationWrite: false };
+    }
+    const parsed = JSON.parse(data);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid settings payload in storage");
+    }
+    const optedIn = parsed.adFilterV3OptIn === true;
+    const effectiveAdFilterEnabled = optedIn ? parsed.adFilterEnabled === true : false;
+    const result: AppSettings = {
+      ...defaultSettings,
+      ...parsed,
+      remoteInputEnabled: parsed.remoteInputEnabled === true,
+      adFilterEnabled: effectiveAdFilterEnabled,
+      adFilterV3OptIn: optedIn,
+      sourceHealthSortingEnabled: parsed.sourceHealthSortingEnabled !== false,
+      movieHeavenStripEnabled: parsed.movieHeavenStripEnabled === true,
+      audioVolumeMode: normalizeAudioVolumeMode(parsed.audioVolumeMode),
+    };
+    return {
+      settings: result,
+      needsMigrationWrite: !optedIn && parsed.adFilterEnabled === true,
+    };
+  }
+
+  static async get(): Promise<AppSettings> {
     try {
       const data = await AsyncStorage.getItem(STORAGE_KEYS.SETTINGS);
-      if (!data) return defaultSettings;
-      const parsed = JSON.parse(data);
-      const optedIn = parsed.adFilterV3OptIn === true;
-      const effectiveAdFilterEnabled = optedIn ? parsed.adFilterEnabled === true : false;
-      const result: AppSettings = {
-        ...defaultSettings,
-        ...parsed,
-        adFilterEnabled: effectiveAdFilterEnabled,
-        adFilterV3OptIn: optedIn,
-        sourceHealthSortingEnabled: parsed.sourceHealthSortingEnabled !== false,
-        movieHeavenStripEnabled: parsed.movieHeavenStripEnabled === true,
-        audioVolumeMode: normalizeAudioVolumeMode(parsed.audioVolumeMode),
-      };
+      const { settings, needsMigrationWrite } = this.parseSettingsDataStrict(data);
       // 一次性遷移：舊版 v1/v2 曾存 adFilterEnabled=true 但尚未 opt-in，回寫關閉以免重複判定
-      if (!optedIn && parsed.adFilterEnabled === true) {
-        await AsyncStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(result));
+      if (needsMigrationWrite) {
+        await this.save({ adFilterEnabled: false, adFilterV3OptIn: false });
       }
-      return result;
+      return settings;
     } catch (error) {
       logger.info("Failed to get settings:", error);
-      return defaultSettings;
+      return this.createDefaultSettings();
     }
   }
 
   static async save(settings: Partial<AppSettings>): Promise<void> {
-    const currentSettings = await this.get();
-    const updatedSettings = { ...currentSettings, ...settings };
-    await AsyncStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(updatedSettings));
+    if (this.isWriting) {
+      await new Promise<void>((resolve) => {
+        this.writeWaiters.push(resolve);
+      });
+    }
+    this.isWriting = true;
+    try {
+      // 嚴格讀取舊設定：若底層讀取或解析失敗，直接中止不寫入，避免將既有設定洗成預設值
+      const data = await AsyncStorage.getItem(STORAGE_KEYS.SETTINGS);
+      const { settings: currentSettings } = this.parseSettingsDataStrict(data);
+      const updatedSettings = { ...currentSettings, ...settings };
+      await AsyncStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(updatedSettings));
+    } finally {
+      const next = this.writeWaiters.shift();
+      if (next) {
+        next();
+      } else {
+        this.isWriting = false;
+      }
+    }
   }
 
   static async reset(): Promise<void> {
-    await AsyncStorage.removeItem(STORAGE_KEYS.SETTINGS);
+    if (this.isWriting) {
+      await new Promise<void>((resolve) => {
+        this.writeWaiters.push(resolve);
+      });
+    }
+    this.isWriting = true;
+    try {
+      await AsyncStorage.removeItem(STORAGE_KEYS.SETTINGS);
+    } finally {
+      const next = this.writeWaiters.shift();
+      if (next) {
+        next();
+      } else {
+        this.isWriting = false;
+      }
+    }
   }
 }
 

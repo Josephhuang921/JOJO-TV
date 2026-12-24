@@ -30,7 +30,8 @@ jest.mock("../settingsStore", () => ({
 
 import { api } from "@/services/api";
 import { PlayRecordManager } from "@/services/storage";
-import useHomeStore, { clearHomeDataCache } from "../homeStore";
+import { useSettingsStore } from "../settingsStore";
+import useHomeStore, { clearHomeDataCache, getHomeCacheKey } from "../homeStore";
 
 const makePage = (prefix: string, start: number, count: number, year = "2025") =>
   Array.from({ length: count }, (_, i) => ({
@@ -58,6 +59,9 @@ const createDeferred = <T,>() => {
 describe("homeStore A8 & v8 preload/dedup", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    (useSettingsStore.getState as jest.Mock).mockReturnValue({
+      apiBaseUrl: "http://example.local",
+    });
     clearHomeDataCache();
     const categories = useHomeStore.getState().categories;
     useHomeStore.setState({
@@ -254,20 +258,33 @@ describe("homeStore A8 & v8 preload/dedup", () => {
     expect(useHomeStore.getState().error).toBeNull();
   });
 
-  it("deduplicates within-page and cross-page by source+id+year and advances pageStart by raw count", async () => {
+  it("deduplicates within-page and cross-page by source+id+year+poster and advances pageStart by raw count", async () => {
     const categories = useHomeStore.getState().categories;
     const hotTv = categories[1];
 
     const page0 = [
       ...makePage("Item", 0, 19, "2024"),
-      { title: "Item-0", poster: "p-dup", year: "2024" }, // intra-page duplicate
+      {
+        title: "Item-0",
+        poster: "https://img.example.com/Item-0.jpg",
+        year: "2024",
+      }, // true intra-page duplicate (same title+year+poster)
     ]; // raw 20, unique 19
 
     const page1 = [
-      { title: "Item-1", poster: "p-cross-dup", year: "2024" }, // cross-page duplicate
+      {
+        title: "Item-1",
+        poster: "https://img.example.com/Item-1.jpg",
+        year: "2024",
+      }, // true cross-page duplicate
+      {
+        title: "Item-1",
+        poster: "https://img.example.com/Item-1-other-movie.jpg",
+        year: "2024",
+      }, // same title & year, different poster -> kept!
       { title: "Item-1", poster: "p-remake", year: "1999" }, // same title, different year -> kept
       ...makePage("Next", 0, 10, "2025"),
-    ]; // raw 12 (< 20 -> hasMore=false), adds 11 unique
+    ]; // raw 13 (< 20 -> hasMore=false), adds 12 unique
 
     (api.getDoubanData as jest.Mock)
       .mockResolvedValueOnce({ code: 200, message: "ok", list: page0 })
@@ -279,12 +296,16 @@ describe("homeStore A8 & v8 preload/dedup", () => {
     const state = useHomeStore.getState();
     expect(api.getDoubanData).toHaveBeenNthCalledWith(1, "tv", "热门", 20, 0);
     expect(api.getDoubanData).toHaveBeenNthCalledWith(2, "tv", "热门", 20, 20);
-    expect(state.pageStart).toBe(32); // 20 raw + 12 raw
-    expect(state.contentData).toHaveLength(30); // 19 unique + 11 unique
+    expect(state.pageStart).toBe(33); // 20 raw + 13 raw
+    expect(state.contentData).toHaveLength(31); // 19 unique + 12 unique
     expect(state.hasMore).toBe(false);
     expect(
-      state.contentData.filter((i) => i.title === "Item-1").map((i) => i.year)
-    ).toEqual(["2024", "1999"]);
+      state.contentData.filter((i) => i.title === "Item-1").map((i) => `${i.year}:${i.poster}`)
+    ).toEqual([
+      "2024:https://img.example.com/Item-1.jpg",
+      "2024:https://img.example.com/Item-1-other-movie.jpg",
+      "1999:p-remake",
+    ]);
   });
 
   it("sets hasMore=false on short page (< 20) and stops preloading", async () => {
@@ -510,5 +531,87 @@ describe("homeStore A8 & v8 preload/dedup", () => {
       expect(tvTags).not.toContain(excluded);
       expect(movieTags).not.toContain(excluded);
     }
+  });
+
+  it("includes normalized apiBaseUrl in getHomeCacheKey and isolates cache across server switches", async () => {
+    const categories = useHomeStore.getState().categories;
+    const hotTv = categories[1];
+
+    expect(getHomeCacheKey(hotTv, "https://server-a.example.com/")).toBe(
+      getHomeCacheKey(hotTv, "https://server-a.example.com")
+    );
+    expect(getHomeCacheKey(hotTv, "https://server-a.example.com")).not.toBe(
+      getHomeCacheKey(hotTv, "https://server-b.example.com")
+    );
+
+    (useSettingsStore.getState as jest.Mock).mockReturnValue({
+      apiBaseUrl: "https://server-a.example.com",
+    });
+    (api.getDoubanData as jest.Mock)
+      .mockResolvedValueOnce({ code: 200, message: "ok", list: makePage("ServerA", 0, 5), hasMore: false })
+      .mockResolvedValueOnce({ code: 200, message: "ok", list: makePage("ServerB", 0, 6), hasMore: false });
+
+    useHomeStore.getState().selectCategory(hotTv);
+    await flushAsync();
+    expect(useHomeStore.getState().contentData[0].title).toBe("ServerA-0");
+    expect(api.getDoubanData).toHaveBeenCalledTimes(1);
+
+    // Switch server URL: must NOT hit ServerA's cache
+    (useSettingsStore.getState as jest.Mock).mockReturnValue({
+      apiBaseUrl: "https://server-b.example.com",
+    });
+    await useHomeStore.getState().fetchInitialData();
+    expect(api.getDoubanData).toHaveBeenCalledTimes(2);
+    expect(useHomeStore.getState().contentData[0].title).toBe("ServerB-0");
+    expect(useHomeStore.getState().contentData).toHaveLength(6);
+  });
+
+  it("retries when re-pressing the already-selected category in error or empty state", async () => {
+    const categories = useHomeStore.getState().categories;
+    const hotTv = categories[1];
+
+    (api.getDoubanData as jest.Mock)
+      .mockRejectedValueOnce(new Error("Network error"))
+      .mockResolvedValueOnce({ code: 200, message: "ok", list: [], hasMore: false })
+      .mockResolvedValueOnce({ code: 200, message: "ok", list: makePage("Recovered", 0, 4), hasMore: false });
+
+    useHomeStore.getState().selectCategory(hotTv);
+    await flushAsync();
+    expect(useHomeStore.getState().error).toBe("网络连接失败，请检查网络连接");
+
+    // Re-pressing same category on error triggers retry
+    useHomeStore.getState().selectCategory(hotTv);
+    await flushAsync();
+    expect(api.getDoubanData).toHaveBeenCalledTimes(2);
+    expect(useHomeStore.getState().error).toBeNull();
+    expect(useHomeStore.getState().contentData).toEqual([]);
+
+    // Re-pressing same category on empty state triggers retry
+    useHomeStore.getState().selectCategory(hotTv);
+    await flushAsync();
+    expect(api.getDoubanData).toHaveBeenCalledTimes(3);
+    expect(useHomeStore.getState().contentData).toHaveLength(4);
+
+    // Re-pressing same category when healthy with data is a no-op
+    useHomeStore.getState().selectCategory(hotTv);
+    await flushAsync();
+    expect(api.getDoubanData).toHaveBeenCalledTimes(3);
+  });
+
+  it("normalizes container category to default first tag and stops loading cleanly when server is unconfigured", async () => {
+    const categories = useHomeStore.getState().categories;
+    const tvCategory = categories[2]; // 电视剧 (has tags, no tag)
+
+    (useSettingsStore.getState as jest.Mock).mockReturnValue({
+      apiBaseUrl: "",
+    });
+    useHomeStore.setState({ loading: true });
+
+    useHomeStore.getState().selectCategory(tvCategory);
+    await flushAsync();
+
+    expect(useHomeStore.getState().selectedCategory.tag).toBe(tvCategory.tags![0]);
+    expect(useHomeStore.getState().loading).toBe(false);
+    expect(api.getDoubanData).not.toHaveBeenCalled();
   });
 });

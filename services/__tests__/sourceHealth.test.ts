@@ -15,6 +15,7 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
+  MAX_FUTURE_TIMESTAMP_DRIFT_MS,
   MAX_SOURCE_HEALTH_ENTRIES,
   SOURCE_HEALTH_STORAGE_KEY,
   SourceHealthMap,
@@ -22,6 +23,7 @@ import {
   _resetSourceHealthMemoryCache,
   applyDecay,
   buildHealthSnapshot,
+  clampFutureTimestamp,
   computeHealthScore,
   loadSourceHealth,
   pruneHealthMap,
@@ -274,5 +276,66 @@ describe("sourceHealth persistence wrapper", () => {
     expect(loaded.s1.updatedAt).toBe(later);
     expect(loaded.s1.lastSuccessAt).toBe(later);
     expect(loaded.s1.lastFailureAt).toBe(later);
+  });
+
+  it("prevents stale async recordSourceSuccess/Failure from resurrecting data after resetSourceHealth", async () => {
+    let resolveGetItem!: (val: string | null) => void;
+    (AsyncStorage.getItem as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveGetItem = resolve;
+        })
+    );
+
+    const writeSuccess = recordSourceSuccess("ghost1", "幽靈源1", 1000, NOW);
+    const writeFailure = recordSourceFailure("ghost2", "幽靈源2", "network", NOW);
+
+    await resetSourceHealth();
+    resolveGetItem(
+      JSON.stringify({ old: makeRecord({ source: "old", success: 5, updatedAt: NOW }) })
+    );
+    await Promise.all([writeSuccess, writeFailure]);
+
+    const after = await loadSourceHealth(NOW);
+    expect(Object.keys(after)).toHaveLength(0);
+    expect(mockStorage.has(SOURCE_HEALTH_STORAGE_KEY)).toBe(false);
+  });
+
+  it("clamps far-future timestamps to now + MAX_FUTURE_TIMESTAMP_DRIFT_MS on load, decay, and record", async () => {
+    const farFuture = NOW + 365 * DAY_MS;
+    const maxAllowed = NOW + MAX_FUTURE_TIMESTAMP_DRIFT_MS;
+
+    expect(clampFutureTimestamp(farFuture, NOW)).toBe(maxAllowed);
+    expect(clampFutureTimestamp(NOW + 60_000, NOW)).toBe(NOW + 60_000);
+
+    // applyDecay clamps future updatedAt/lastSuccessAt/lastFailureAt
+    const futureRec = makeRecord({
+      source: "future",
+      success: 5,
+      updatedAt: farFuture,
+      lastSuccessAt: farFuture,
+      lastFailureAt: farFuture,
+    });
+    const decayed = applyDecay(futureRec, NOW);
+    expect(decayed.updatedAt).toBe(maxAllowed);
+    expect(decayed.lastSuccessAt).toBe(maxAllowed);
+    expect(decayed.lastFailureAt).toBe(maxAllowed);
+
+    // Loading persisted future record clamps timestamps
+    mockStorage.set(
+      SOURCE_HEALTH_STORAGE_KEY,
+      JSON.stringify({ future: futureRec })
+    );
+    _resetSourceHealthMemoryCache();
+    const loaded = await loadSourceHealth(NOW);
+    expect(loaded.future.updatedAt).toBe(maxAllowed);
+    expect(loaded.future.lastSuccessAt).toBe(maxAllowed);
+    expect(loaded.future.lastFailureAt).toBe(maxAllowed);
+
+    // Recording new event against a future record also clamps timestamps
+    await recordSourceSuccess("future", "未來源", 2000, NOW);
+    const afterRecord = await loadSourceHealth(NOW);
+    expect(afterRecord.future.updatedAt).toBeLessThanOrEqual(maxAllowed);
+    expect(afterRecord.future.lastSuccessAt).toBeLessThanOrEqual(maxAllowed);
   });
 });

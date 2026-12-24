@@ -308,4 +308,136 @@ describe("audioVolume service", () => {
     await releaseAudioVolumeSession();
     expect(release).toHaveBeenCalledTimes(2);
   });
+
+  describe("command sequence & promise chain serialization (v18)", () => {
+    it("serializes in-flight apply followed by release and marks late apply result as stale", async () => {
+      const events: string[] = [];
+      let resolveApply!: (value: string) => void;
+
+      const applyMode = jest.fn(
+        (mode: string) =>
+          new Promise<string>((resolve) => {
+            events.push(`apply:${mode}:start`);
+            resolveApply = (val) => {
+              events.push(`apply:${mode}:end`);
+              resolve(val);
+            };
+          })
+      );
+      const release = jest.fn(async () => {
+        events.push("release");
+        return "off";
+      });
+      (NativeModules as Record<string, unknown>).AudioVolume = { applyMode, release };
+
+      const pApply = applyAudioVolumeMode("standard");
+      // Let microtask start native applyMode
+      await Promise.resolve();
+      expect(events).toEqual(["apply:standard:start"]);
+
+      // Queue release while apply is still in flight
+      const pRelease = releaseAudioVolume();
+      await Promise.resolve();
+      // Release must wait until in-flight apply settles (strict serialization)
+      expect(events).toEqual(["apply:standard:start"]);
+
+      resolveApply("dynamics+agc@session");
+      const [applyRes] = await Promise.all([pApply, pRelease]);
+
+      // Late apply result is marked stale, and release ran right after it
+      expect(applyRes).toBe("stale");
+      expect(events).toEqual(["apply:standard:start", "apply:standard:end", "release"]);
+    });
+
+    it("handles rapid apply A -> release -> apply B with correct ordering and final state = B", async () => {
+      const calls: string[] = [];
+      const applyMode = jest.fn(async (mode: string) => {
+        calls.push(`apply:${mode}`);
+        return `dynamics+agc@${mode}`;
+      });
+      const release = jest.fn(async () => {
+        calls.push("release");
+        return "off";
+      });
+      (NativeModules as Record<string, unknown>).AudioVolume = { applyMode, release };
+
+      // Fired synchronously back-to-back
+      const pA = applyAudioVolumeMode("standard");
+      const pRel = releaseAudioVolume();
+      const pB = applyAudioVolumeMode("strong");
+
+      const [resA, , resB] = await Promise.all([pA, pRel, pB]);
+
+      // A was superseded before starting -> skipped as stale; release ran before B; B is final
+      expect(resA).toBe("stale");
+      expect(resB).toBe("dynamics+agc@strong");
+      expect(calls).toEqual(["release", "apply:strong"]);
+    });
+
+    it("handles in-flight apply A -> release -> apply B strictly in sequence without leaking A", async () => {
+      const events: string[] = [];
+      let resolveA!: (v: string) => void;
+
+      const applyMode = jest.fn((mode: string) => {
+        events.push(`apply:${mode}:start`);
+        if (mode === "standard") {
+          return new Promise<string>((resolve) => {
+            resolveA = (v) => {
+              events.push(`apply:${mode}:end`);
+              resolve(v);
+            };
+          });
+        }
+        events.push(`apply:${mode}:end`);
+        return Promise.resolve(`dynamics+agc@${mode}`);
+      });
+      const release = jest.fn(async () => {
+        events.push("release");
+        return "off";
+      });
+      (NativeModules as Record<string, unknown>).AudioVolume = { applyMode, release };
+
+      const pA = applyAudioVolumeMode("standard");
+      await Promise.resolve();
+      const pRel = releaseAudioVolume();
+      const pB = applyAudioVolumeMode("strong");
+
+      resolveA("dynamics+agc@standard");
+      const [resA, , resB] = await Promise.all([pA, pRel, pB]);
+
+      expect(resA).toBe("stale");
+      expect(resB).toBe("dynamics+agc@strong");
+      expect(events).toEqual([
+        "apply:standard:start",
+        "apply:standard:end",
+        "release",
+        "apply:strong:start",
+        "apply:strong:end",
+      ]);
+    });
+
+    it("skips intermediate superseded apply calls and recovers queue after native rejection", async () => {
+      const calls: string[] = [];
+      const applyMode = jest
+        .fn()
+        .mockRejectedValueOnce(new Error("transient failure"))
+        .mockImplementation(async (mode: string) => {
+          calls.push(mode);
+          return `dynamics@${mode}`;
+        });
+      (NativeModules as Record<string, unknown>).AudioVolume = { applyMode };
+
+      // First call rejects -> queue must not break
+      await expect(applyAudioVolumeMode("standard")).resolves.toBe("error");
+
+      // Rapid burst -> only final call invokes native
+      const p1 = applyAudioVolumeMode("standard");
+      const p2 = applyAudioVolumeMode("strong");
+      const p3 = applyAudioVolumeMode("standard");
+      const results = await Promise.all([p1, p2, p3]);
+
+      expect(results).toEqual(["stale", "stale", "dynamics@standard"]);
+      expect(calls).toEqual(["standard"]);
+    });
+  });
 });

@@ -12,9 +12,11 @@ import Logger from "@/utils/Logger";
 
 const logger = Logger.withTag('SettingsStore');
 
-// 模块级引用：当前正在进行的 fetchServerConfig Promise。
-// 供 authStore.checkLoginStatus 直接 await，避免用固定超时轮询导致冷启动误判。
+// 模块级引用：当前正在进行的 fetchServerConfig Promise 与 generation 守卫。
+// 供 authStore.checkLoginStatus 直接 await，避免用固定超时轮询导致冷启动误判；
+// generation 守卫防止较旧的慢请求晚到时覆盖较新的服务器配置。
 let serverConfigPromise: Promise<void> | null = null;
+let serverConfigGeneration = 0;
 
 /**
  * 获取当前正在进行的 fetchServerConfig Promise（若没有则返回 null）。
@@ -127,14 +129,19 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       api.setBaseUrl(settings.apiBaseUrl);
       await get().fetchServerConfig();
     } else {
+      serverConfigGeneration += 1;
+      serverConfigPromise = null;
+      api.setBaseUrl("");
       set({
         serverConfig: null,
         serverConfigError: null,
         serverConfigUrl: null,
+        isLoadingServerConfig: false,
       });
     }
   },
   fetchServerConfig: () => {
+    const gen = ++serverConfigGeneration;
     const requestedUrl = (api.baseURL || get().apiBaseUrl || "").trim() || null;
     let p: Promise<void> | null = null;
     p = (async () => {
@@ -145,6 +152,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       });
       try {
         const config = await api.getServerConfig();
+        if (gen !== serverConfigGeneration) {
+          return;
+        }
         if (config) {
           storageConfig.setStorageType(config.StorageType);
           set({
@@ -160,6 +170,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
           });
         }
       } catch (error) {
+        if (gen !== serverConfigGeneration) {
+          return;
+        }
         set({
           serverConfig: null,
           serverConfigError: formatServerConfigError(error),
@@ -167,7 +180,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
         });
         logger.error("Failed to fetch server config:", error);
       } finally {
-        set({ isLoadingServerConfig: false });
+        if (gen === serverConfigGeneration) {
+          set({ isLoadingServerConfig: false });
+        }
         if (serverConfigPromise === p) {
           serverConfigPromise = null;
         }
@@ -222,24 +237,26 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       audioVolumeMode,
       videoSource,
     } = get();
-    const currentSettings = await SettingsManager.get()
+    const currentSettings = await SettingsManager.get();
     const currentApiBaseUrl = currentSettings.apiBaseUrl;
     let processedApiBaseUrl = apiBaseUrl.trim();
-    if (processedApiBaseUrl.endsWith("/")) {
-      processedApiBaseUrl = processedApiBaseUrl.slice(0, -1);
-    }
+    if (processedApiBaseUrl.length > 0) {
+      if (processedApiBaseUrl.endsWith("/")) {
+        processedApiBaseUrl = processedApiBaseUrl.slice(0, -1);
+      }
 
-    if (!/^https?:\/\//i.test(processedApiBaseUrl)) {
-      const hostPart = processedApiBaseUrl.split("/")[0];
-      // Simple check for IP address format.
-      const isIpAddress = /^((\d{1,3}\.){3}\d{1,3})(:\d+)?$/.test(hostPart);
-      // Check if the domain includes a port.
-      const hasPort = /:\d+/.test(hostPart);
+      if (processedApiBaseUrl.length > 0 && !/^https?:\/\//i.test(processedApiBaseUrl)) {
+        const hostPart = processedApiBaseUrl.split("/")[0];
+        // Simple check for IP address format.
+        const isIpAddress = /^((\d{1,3}\.){3}\d{1,3})(:\d+)?$/.test(hostPart);
+        // Check if the domain includes a port.
+        const hasPort = /:\d+/.test(hostPart);
 
-      if (isIpAddress || hasPort) {
-        processedApiBaseUrl = "http://" + processedApiBaseUrl;
-      } else {
-        processedApiBaseUrl = "https://" + processedApiBaseUrl;
+        if (isIpAddress || hasPort) {
+          processedApiBaseUrl = "http://" + processedApiBaseUrl;
+        } else {
+          processedApiBaseUrl = "https://" + processedApiBaseUrl;
+        }
       }
     }
 
@@ -254,13 +271,26 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       audioVolumeMode: normalizeAudioVolumeMode(audioVolumeMode),
       videoSource,
     });
-    if ( currentApiBaseUrl !== processedApiBaseUrl) {
+    if (currentApiBaseUrl !== processedApiBaseUrl) {
       await AsyncStorage.setItem('authCookies', '');
     }
     api.setBaseUrl(processedApiBaseUrl);
-    // Also update the URL in the state so the input field shows the processed URL
-    set({ isModalVisible: false, apiBaseUrl: processedApiBaseUrl });
-    await get().fetchServerConfig();
+    if (processedApiBaseUrl) {
+      // Also update the URL in the state so the input field shows the processed URL
+      set({ isModalVisible: false, apiBaseUrl: processedApiBaseUrl });
+      await get().fetchServerConfig();
+    } else {
+      serverConfigGeneration += 1;
+      serverConfigPromise = null;
+      set({
+        isModalVisible: false,
+        apiBaseUrl: "",
+        serverConfig: null,
+        serverConfigError: null,
+        serverConfigUrl: null,
+        isLoadingServerConfig: false,
+      });
+    }
   },
   showModal: () => set({ isModalVisible: true }),
   hideModal: () => set({ isModalVisible: false }),

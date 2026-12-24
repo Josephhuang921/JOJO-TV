@@ -1,7 +1,7 @@
 # JOJO TV 專案上下文
 
 OrionTV 1.3.14 改版，App 顯示名稱 **JOJO TV**（不要叫 Orion），套件名 `com.oriontv` 保留（改了無法覆蓋安裝、設定遺失）。
-後端 LunaTV 在 arm 容器 moontv-core:3002（<your-lunatv-host>）。裝置：Android TV 機上盒。
+後端 LunaTV 在 arm 容器 moontv-core:3002（<luna-host>）。裝置：Android TV 機上盒。
 
 ## 改版原則
 - 介面/操作參考 TVBox 經典 TV 慣例，不引入解析源；直播源僅 JOJO 2026-12-24 授權的 iptv-org 公開頻道額外分組。

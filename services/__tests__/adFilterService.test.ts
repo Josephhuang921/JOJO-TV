@@ -20,9 +20,13 @@ import {
   AdFilterPlaylistStore,
   DEFAULT_RESOLVE_TIMEOUT_MS,
   DEFAULT_SELF_CHECK_TIMEOUT_MS,
+  MAX_PLAYLIST_FETCH_BYTES,
+  PlaylistSizeLimitError,
+  computeRetryBackoffMs,
   constantTimeEqual,
   defaultSelfCheckLocalPlaylist,
   parseAdFilterRequestPath,
+  readResponseTextWithLimit,
   adFilterService,
 } from "../adFilterService";
 import { sharedTcpHttpServer } from "../tcpHttpServer";
@@ -341,5 +345,236 @@ describe("adFilterService", () => {
       text: async () => "not a playlist",
     });
     expect(await defaultSelfCheckLocalPlaylist("http://127.0.0.1:12346/adfilter/a/b.m3u8", 500)).toBe(false);
+  });
+
+  describe("v18 hardening: sliding TTL, LRU, pinning, size limit, late timeout guard, retry backoff", () => {
+    it("refreshes sliding TTL and LRU order on get()", () => {
+      let now = 1_000_000;
+      jest.spyOn(Date, "now").mockImplementation(() => now);
+
+      const store = new AdFilterPlaylistStore(2, 10_000);
+      const a = store.put("#EXTM3U\nA\n");
+      now += 6_000;
+      const b = store.put("#EXTM3U\nB\n");
+
+      // Touch A at t=6s -> A becomes MRU and its sliding TTL extends to t=16s
+      expect(store.get(a.id, a.token)).toBe("#EXTM3U\nA\n");
+
+      // Putting C evicts LRU entry B (NOT A!)
+      const c = store.put("#EXTM3U\nC\n");
+      expect(store.get(b.id, b.token)).toBeNull();
+      expect(store.get(a.id, a.token)).toBe("#EXTM3U\nA\n");
+      expect(store.get(c.id, c.token)).toBe("#EXTM3U\nC\n");
+
+      // Advance to t=14s (> initial 10s TTL of A, but < 10s since A was touched at t=6s)
+      now = 1_014_000;
+      expect(store.get(a.id, a.token)).toBe("#EXTM3U\nA\n");
+
+      // Advance >10s without touching -> expires
+      now += 11_000;
+      expect(store.get(a.id, a.token)).toBeNull();
+    });
+
+    it("pins active playback entries so they are never evicted or expired while pinned", () => {
+      let now = 2_000_000;
+      jest.spyOn(Date, "now").mockImplementation(() => now);
+
+      const store = new AdFilterPlaylistStore(2, 5_000);
+      const pinned = store.put("#EXTM3U\npinned\n");
+      store.pin(pinned.id);
+
+      const other1 = store.put("#EXTM3U\nother1\n");
+      const other2 = store.put("#EXTM3U\nother2\n");
+      // other1 evicted, pinned kept!
+      expect(store.get(pinned.id, pinned.token)).toBe("#EXTM3U\npinned\n");
+      expect(store.get(other1.id, other1.token)).toBeNull();
+      expect(store.get(other2.id, other2.token)).toBe("#EXTM3U\nother2\n");
+
+      // Advance far past TTL -> pinned survives, unpinned expires
+      now += 60_000;
+      store.prune();
+      expect(store.get(pinned.id, pinned.token)).toBe("#EXTM3U\npinned\n");
+      expect(store.get(other2.id, other2.token)).toBeNull();
+
+      // After unpin + TTL elapsed -> expires normally
+      store.unpin(pinned.id);
+      now += 10_000;
+      expect(store.get(pinned.id, pinned.token)).toBeNull();
+    });
+
+    it("pins master and child playlists together via setActivePlaybackUrl", async () => {
+      const masterUrl = "https://cdn.example.com/pin/master.m3u8";
+      const masterText = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nchild.m3u8\n";
+      const childText = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i}.ts`),
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.0,\nad/a0.ts",
+        "#EXT-X-DISCONTINUITY",
+        ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i + 15}.ts`),
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      jest.spyOn(global, "fetch" as any).mockImplementation(async (rawUrl: unknown) => {
+        const url = String(rawUrl);
+        return {
+          ok: true,
+          status: 200,
+          url,
+          text: async () => (url.endsWith("master.m3u8") ? masterText : childText),
+        };
+      });
+
+      const res = await adFilterService.resolvePlayableUrl(masterUrl, {
+        enabled: true,
+        selfCheck: async () => true,
+      });
+      expect(res.filtered).toBe(true);
+      expect(adFilterService.getCacheSize()).toBe(2);
+
+      // Pin active playback URL -> both master and child stay alive past TTL
+      adFilterService.setActivePlaybackUrl(res.url);
+      const baseNow = Date.now();
+      jest.spyOn(Date, "now").mockReturnValue(baseNow + 60 * 60 * 1000);
+
+      const masterPath = res.url.replace(/^http:\/\/127\.0\.0\.1:12346/, "");
+      const masterResp = adFilterService.handleRequest({
+        method: "GET",
+        url: masterPath,
+        headers: {},
+        body: "",
+        remoteAddress: "127.0.0.1",
+      });
+      expect(masterResp.statusCode).toBe(200);
+      const childMatch = masterResp.body.match(/http:\/\/127\.0\.0\.1:12346(\/adfilter\/[^\s]+)/);
+      expect(childMatch).not.toBeNull();
+      const childResp = adFilterService.handleRequest({
+        method: "GET",
+        url: childMatch![1],
+        headers: {},
+        body: "",
+        remoteAddress: "127.0.0.1",
+      });
+      expect(childResp.statusCode).toBe(200);
+
+      // Unpinning allows cleanup on next access
+      adFilterService.setActivePlaybackUrl(null);
+    });
+
+    it("does NOT register late resolve results into cache after timeout", async () => {
+      const rawUrl = "https://cdn.example.com/slow/index.m3u8";
+      const playlistWithAd = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i}.ts`),
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.0,\nad/a0.ts",
+        "#EXT-X-DISCONTINUITY",
+        ...Array.from({ length: 15 }, (_, i) => `#EXTINF:10.0,\nmain/s${i + 15}.ts`),
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      let resolveFetch!: (val: any) => void;
+      jest.spyOn(global, "fetch" as any).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveFetch = resolve;
+          })
+      );
+
+      const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+        enabled: true,
+        timeoutMs: 25,
+        selfCheck: async () => true,
+      });
+      expect(res).toEqual({ url: rawUrl, filtered: false, reason: "timeout" });
+
+      // Simulate fetch completing AFTER timeout
+      resolveFetch({
+        ok: true,
+        status: 200,
+        url: rawUrl,
+        text: async () => playlistWithAd,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(adFilterService.getCacheSize()).toBe(0);
+    });
+
+    it("enforces playlist fetch size limit (streaming cancel + Content-Length + text fallback)", async () => {
+      expect(MAX_PLAYLIST_FETCH_BYTES).toBeGreaterThanOrEqual(2 * 1024 * 1024);
+      expect(MAX_PLAYLIST_FETCH_BYTES).toBeLessThanOrEqual(5 * 1024 * 1024);
+
+      // 1. Streaming reader overflow cancels stream and aborts controller
+      const cancel = jest.fn(async () => undefined);
+      let chunkIndex = 0;
+      const controller = new AbortController();
+      const chunks = [new Uint8Array(600), new Uint8Array(600)];
+      const streamResp = {
+        body: {
+          getReader: () => ({
+            read: async () => {
+              if (chunkIndex >= chunks.length) return { done: true };
+              return { done: false, value: chunks[chunkIndex++] };
+            },
+            cancel,
+          }),
+        },
+        text: async () => "",
+      };
+
+      await expect(readResponseTextWithLimit(streamResp, 1000, controller)).rejects.toBeInstanceOf(
+        PlaylistSizeLimitError
+      );
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(controller.signal.aborted).toBe(true);
+
+      // 2. Content-Length overflow fails fast without retrying
+      const rawUrl = "https://cdn.example.com/huge/index.m3u8";
+      const fetchSpy = jest.spyOn(global, "fetch" as any).mockResolvedValue({
+        ok: true,
+        status: 200,
+        url: rawUrl,
+        headers: { get: (k: string) => (k.toLowerCase() === "content-length" ? "99999999" : null) },
+        text: async () => "#EXTM3U\n",
+      });
+
+      const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+        enabled: true,
+        maxFetchBytes: 1024,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(res).toEqual({ url: rawUrl, filtered: false, reason: "size_limit" });
+    });
+
+    it("uses exponential retry backoff with cap and retry limit", async () => {
+      expect(computeRetryBackoffMs(0, 200, 1000)).toBe(200);
+      expect(computeRetryBackoffMs(1, 200, 1000)).toBe(400);
+      expect(computeRetryBackoffMs(2, 200, 1000)).toBe(800);
+      expect(computeRetryBackoffMs(3, 200, 1000)).toBe(1000);
+      expect(computeRetryBackoffMs(10, 200, 1000)).toBe(1000);
+
+      const rawUrl = "https://cdn.example.com/backoff/index.m3u8";
+      const timestamps: number[] = [];
+      const fetchSpy = jest.spyOn(global, "fetch" as any).mockImplementation(async () => {
+        timestamps.push(Date.now());
+        return { ok: false, status: 502, url: rawUrl, text: async () => "Bad Gateway" };
+      });
+
+      const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+        enabled: true,
+        maxRetries: 2,
+        retryBaseDelayMs: 25,
+        retryMaxDelayMs: 60,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(3); // 1 initial + 2 retries
+      expect(res).toEqual({ url: rawUrl, filtered: false, reason: "http_502" });
+      // Verify backoff wait occurred between retries
+      expect(timestamps[1] - timestamps[0]).toBeGreaterThanOrEqual(15);
+      expect(timestamps[2] - timestamps[1]).toBeGreaterThanOrEqual(30);
+    });
   });
 });

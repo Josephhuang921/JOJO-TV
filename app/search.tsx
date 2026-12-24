@@ -45,11 +45,13 @@ function SearchScreenInner() {
   const [navHandles, setNavHandles] = useState<TvTopNavHandles>({});
   const [firstResultHandle, setFirstResultHandle] = useState<number | undefined>(undefined);
   const handleFirstResultHandle = useCallback((h: number | undefined) => {
-    if (h === undefined) return;
     setFirstResultHandle((prev) => (prev === h ? prev : h));
   }, []);
-  const { showModal: showRemoteModal, lastMessage, targetPage, clearMessage } = useRemoteControlStore();
-  const { remoteInputEnabled } = useSettingsStore();
+  const showRemoteModal = useRemoteControlStore((s) => s.showModal);
+  const lastMessage = useRemoteControlStore((s) => s.lastMessage);
+  const targetPage = useRemoteControlStore((s) => s.targetPage);
+  const clearMessage = useRemoteControlStore((s) => s.clearMessage);
+  const remoteInputEnabled = useSettingsStore((s) => s.remoteInputEnabled);
   const router = useRouter();
 
   const responsiveConfig = useResponsiveLayout();

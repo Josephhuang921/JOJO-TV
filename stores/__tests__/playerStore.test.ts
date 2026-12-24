@@ -36,7 +36,18 @@ jest.mock("@/services/adFilterService", () => ({
   adFilterService: {
     resolvePlayableUrl: jest.fn(async (url: string) => ({ url, filtered: false })),
     isLocalFilteredUrl: jest.fn(() => false),
+    setActivePlaybackUrl: jest.fn(),
   },
+}));
+
+jest.mock("@/services/sourceHealth", () => ({
+  SOURCE_HEALTH_SUCCESS_MIN_PLAY_MS: 5000,
+  recordSourceFailure: jest.fn(async () => undefined),
+  recordSourceSuccess: jest.fn(async () => undefined),
+  getCachedSourceHealthMap: jest.fn(() => ({})),
+  getHealthBucket: jest.fn(() => 10),
+  loadSourceHealth: jest.fn(async () => ({})),
+  sortBySourceHealth: jest.fn((list: any[]) => list),
 }));
 
 jest.mock("@/stores/settingsStore", () => ({
@@ -48,6 +59,7 @@ jest.mock("@/stores/settingsStore", () => ({
 import { AVPlaybackStatusSuccess } from "expo-av";
 import { PlayRecordManager, PlayerSettingsManager, LastPlaybackErrorManager } from "@/services/storage";
 import { adFilterService } from "@/services/adFilterService";
+import { recordSourceFailure, recordSourceSuccess } from "@/services/sourceHealth";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { MAX_AUTO_SOURCE_SWITCHES } from "@/utils/playbackWatchdog";
 import { ALL_SOURCES_FAILED_MESSAGE } from "@/utils/playbackError";
@@ -547,5 +559,323 @@ describe("playerStore A1 & A2", () => {
 
     usePlayerStore.getState().reset();
     expect(usePlayerStore.getState().adFilterStatus).toBeNull();
+  });
+
+  describe("v18 guards: generation/attempt/URI matching, fallback position, seek snapshot, error-page switch", () => {
+    it("loadVideo generation guard prevents stale async completion from overwriting newer load", async () => {
+      let resolveOldRecord!: (val: any) => void;
+      (PlayRecordManager.get as jest.Mock)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveOldRecord = resolve;
+            })
+        )
+        .mockResolvedValueOnce({ index: 2, play_time: 500, total_time: 1800 });
+
+      // Start load #1 (ep 0) - stalls at PlayRecordManager.get
+      const p1 = usePlayerStore.getState().loadVideo({
+        source: "src1",
+        id: "101",
+        title: "測試影集",
+        episodeIndex: 0,
+      });
+
+      // Start load #2 (ep 1) - completes immediately
+      const p2 = usePlayerStore.getState().loadVideo({
+        source: "src1",
+        id: "101",
+        title: "測試影集",
+        episodeIndex: 1,
+      });
+      await p2;
+
+      expect(usePlayerStore.getState().currentEpisodeIndex).toBe(1);
+      expect(usePlayerStore.getState().initialPosition).toBe(500000);
+
+      // Now stale load #1 resolves late -> must be ignored!
+      resolveOldRecord({ index: 1, play_time: 99, total_time: 1800 });
+      await p1;
+
+      expect(usePlayerStore.getState().currentEpisodeIndex).toBe(1);
+      expect(usePlayerStore.getState().initialPosition).toBe(500000);
+    });
+
+    it("clears resolvedEpisodeUrl synchronously on source switch in loadVideo and handleVideoError", async () => {
+      let resolveFilter!: (val: any) => void;
+      (useSettingsStore.getState as jest.Mock).mockReturnValue({ adFilterEnabled: true });
+      (adFilterService.resolvePlayableUrl as jest.Mock).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveFilter = resolve;
+          })
+      );
+
+      const altSource = {
+        ...sampleDetail,
+        source: "src2",
+        source_name: "來源二",
+        episodes: ["https://example.com/s2-ep1.m3u8"],
+      };
+      useDetailStore.setState({
+        detail: sampleDetail,
+        searchResults: [sampleDetail, altSource],
+        failedSources: new Set(),
+      });
+      usePlayerStore.setState({
+        episodes: sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` })),
+        currentEpisodeIndex: 0,
+        resolvedEpisodeUrl: "https://old-source.example.com/stale.m3u8",
+      });
+
+      const pSwitch = usePlayerStore
+        .getState()
+        .handleVideoError("network", "https://old-source.example.com/stale.m3u8");
+
+      // Wait microtask for setDetail to settle and switch to begin _resolveEpisodeUrl
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(usePlayerStore.getState().resolvedEpisodeUrl).toBeNull();
+
+      resolveFilter({ url: "https://example.com/s2-ep1.m3u8", filtered: false });
+      await pSwitch;
+      expect(usePlayerStore.getState().resolvedEpisodeUrl).toBe("https://example.com/s2-ep1.m3u8");
+    });
+
+    it("handleVideoError generation guard aborts stale switch if reset() occurs during setDetail", async () => {
+      let resolveSetDetail!: () => void;
+      const origSetDetail = useDetailStore.getState().setDetail;
+      const altSource = {
+        ...sampleDetail,
+        source: "src2",
+        source_name: "來源二",
+        episodes: ["https://example.com/s2-ep1.m3u8"],
+      };
+      useDetailStore.setState({
+        detail: sampleDetail,
+        searchResults: [sampleDetail, altSource],
+        failedSources: new Set(),
+        setDetail: jest.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveSetDetail = resolve;
+            })
+        ),
+      });
+      usePlayerStore.setState({
+        episodes: sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` })),
+        currentEpisodeIndex: 0,
+      });
+
+      const pErr = usePlayerStore.getState().handleVideoError("network", sampleDetail.episodes[0]);
+      // User leaves play screen while setDetail is pending
+      usePlayerStore.getState().reset();
+      resolveSetDetail();
+      await pErr;
+
+      // Reset state must remain clean (no stale episodes/source switch written)
+      expect(usePlayerStore.getState().episodes).toEqual([]);
+      expect(usePlayerStore.getState().autoSourceSwitchCount).toBe(0);
+      useDetailStore.setState({ setDetail: origSetDetail });
+    });
+
+    it("ignores stale attemptId and mismatched URI in handlePlaybackStatusUpdate and handleVideoError", async () => {
+      const episodes = sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` }));
+      usePlayerStore.setState({
+        episodes,
+        currentEpisodeIndex: 0,
+        resolvedEpisodeUrl: "https://example.com/ep1.m3u8",
+        playbackAttemptId: 10,
+        isLoading: true,
+        playbackError: null,
+      });
+
+      // Stale attemptId status update -> ignored (no sourceHealth success, stays loading)
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/ep1.m3u8", isPlaying: true }),
+        { attemptId: 9, expectedUri: "https://example.com/ep1.m3u8" }
+      );
+      expect(usePlayerStore.getState().isLoading).toBe(true);
+      expect(recordSourceSuccess).not.toHaveBeenCalled();
+
+      // Mismatched URI status update from previous episode -> ignored
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/old-ep.m3u8", isPlaying: true }),
+        { attemptId: 10 }
+      );
+      expect(usePlayerStore.getState().isLoading).toBe(true);
+      expect(recordSourceSuccess).not.toHaveBeenCalled();
+
+      // Stale handleVideoError with old attemptId -> ignored (no health failure, no error)
+      await usePlayerStore.getState().handleVideoError("network", "https://example.com/old-ep.m3u8", "err", {
+        attemptId: 9,
+      });
+      expect(recordSourceFailure).not.toHaveBeenCalled();
+      expect(usePlayerStore.getState().playbackError).toBeNull();
+
+      // Active error screen must not be dismissed or record sourceHealth by a late status update
+      usePlayerStore.setState({ playbackError: "載入逾時", isLoading: false });
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/ep1.m3u8", isPlaying: true }),
+        { attemptId: 10 }
+      );
+      expect(usePlayerStore.getState().playbackError).toBe("載入逾時");
+      expect(recordSourceSuccess).not.toHaveBeenCalled();
+    });
+
+    it("watchdogFallbackToOriginal preserves playback position instead of resetting to 0", () => {
+      const episodes = sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` }));
+      usePlayerStore.setState({
+        episodes,
+        currentEpisodeIndex: 0,
+        resolvedEpisodeUrl: "http://127.0.0.1:12346/adfilter/1/abc.m3u8",
+        status: makeLoadedStatus({ positionMillis: 87654, durationMillis: 300000 }),
+        initialPosition: 0,
+      });
+
+      const ok = usePlayerStore.getState().watchdogFallbackToOriginal("error");
+      expect(ok).toBe(true);
+      expect(usePlayerStore.getState().initialPosition).toBe(87654);
+      expect(adFilterService.setActivePlaybackUrl).toHaveBeenCalledWith(null);
+    });
+
+    it("seek debounced save snapshots current episode and aborts if episode switches before timer fires", async () => {
+      const setPositionAsync = jest.fn(async () => undefined);
+      usePlayerStore.setState({
+        episodes: sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` })),
+        currentEpisodeIndex: 0,
+        playbackAttemptId: 5,
+        status: makeLoadedStatus({ positionMillis: 10000, durationMillis: 120000 }),
+        videoRef: { current: { setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState().seek(20000);
+      expect(usePlayerStore.getState().seekSeq).toBeGreaterThan(0);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(30000);
+
+      // Switch to episode 2 before 1500ms seek save timer fires
+      (PlayRecordManager.save as jest.Mock).mockClear();
+      await usePlayerStore.getState().playEpisode(1);
+      // playEpisode saves ep1 immediately, then clears seek timer
+      (PlayRecordManager.save as jest.Mock).mockClear();
+
+      jest.advanceTimersByTime(2000);
+      // Must NOT save episode 1's seeked 30s onto episode 2!
+      expect(PlayRecordManager.save).not.toHaveBeenCalled();
+    });
+
+    it("error-page manual switch (skipHealthFailure) switches source without polluting sourceHealth", async () => {
+      const altSource = {
+        ...sampleDetail,
+        source: "src2",
+        source_name: "來源二",
+        episodes: ["https://example.com/s2-ep1.m3u8"],
+      };
+      useDetailStore.setState({
+        detail: sampleDetail,
+        searchResults: [sampleDetail, altSource],
+        failedSources: new Set(),
+      });
+      usePlayerStore.setState({
+        episodes: sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` })),
+        currentEpisodeIndex: 0,
+        playbackError: "影片載入逾時",
+      });
+
+      await usePlayerStore.getState().handleVideoError("other", sampleDetail.episodes[0], undefined, {
+        skipHealthFailure: true,
+        isManualSwitch: true,
+      });
+
+      expect(recordSourceFailure).not.toHaveBeenCalled();
+      expect(LastPlaybackErrorManager.save).not.toHaveBeenCalled();
+      expect(useDetailStore.getState().detail?.source).toBe("src2");
+      expect(usePlayerStore.getState().playbackError).toBeNull();
+    });
+
+    it("requires sustained playback (>= 5s) before recording sourceHealth success and clearing failedSource mark", () => {
+      const episodes = sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` }));
+      useDetailStore.getState().markSourceAsFailed("src1", "previous ssl error");
+      expect(useDetailStore.getState().failedSources.has("src1")).toBe(true);
+
+      usePlayerStore.setState({
+        episodes,
+        currentEpisodeIndex: 0,
+        resolvedEpisodeUrl: "https://example.com/ep1.m3u8",
+        playbackAttemptId: 42,
+        isLoading: true,
+        playbackError: null,
+      });
+
+      // t=0: starts playing -> NOT recorded yet (seconds-open seconds-die must not count)
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/ep1.m3u8", isPlaying: true, isBuffering: false }),
+        { attemptId: 42 }
+      );
+      expect(recordSourceSuccess).not.toHaveBeenCalled();
+      expect(useDetailStore.getState().failedSources.has("src1")).toBe(true);
+
+      // t=2000ms: played 2s -> still under 5s threshold
+      jest.advanceTimersByTime(2000);
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/ep1.m3u8", isPlaying: true, isBuffering: false }),
+        { attemptId: 42 }
+      );
+      expect(recordSourceSuccess).not.toHaveBeenCalled();
+
+      // Pause for 10s -> pause duration must NOT count toward sustained playback
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/ep1.m3u8", isPlaying: false, isBuffering: false }),
+        { attemptId: 42 }
+      );
+      jest.advanceTimersByTime(10000);
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/ep1.m3u8", isPlaying: true, isBuffering: false }),
+        { attemptId: 42 }
+      );
+      expect(recordSourceSuccess).not.toHaveBeenCalled();
+
+      // Resume and play 3 more seconds (total sustained playing = 2s + 3s = 5s) -> records ONCE and clears failed mark
+      jest.advanceTimersByTime(3000);
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/ep1.m3u8", isPlaying: true, isBuffering: false }),
+        { attemptId: 42 }
+      );
+      expect(recordSourceSuccess).toHaveBeenCalledTimes(1);
+      expect(recordSourceSuccess).toHaveBeenCalledWith("src1", "來源一", undefined);
+      expect(useDetailStore.getState().failedSources.has("src1")).toBe(false);
+
+      // Subsequent playing ticks must NOT double-record
+      jest.advanceTimersByTime(5000);
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({ uri: "https://example.com/ep1.m3u8", isPlaying: true, isBuffering: false }),
+        { attemptId: 42 }
+      );
+      expect(recordSourceSuccess).toHaveBeenCalledTimes(1);
+    });
+
+    it("records sourceHealth failure once on watchdog_timeout without duplicating on repeated calls", () => {
+      const episodes = sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` }));
+      usePlayerStore.setState({
+        episodes,
+        currentEpisodeIndex: 0,
+        resolvedEpisodeUrl: "https://example.com/ep1.m3u8",
+        playbackAttemptId: 77,
+        playbackError: null,
+      });
+
+      usePlayerStore.getState().setPlaybackError("載入逾時", "watchdog_timeout");
+      expect(recordSourceFailure).toHaveBeenCalledTimes(1);
+      expect(recordSourceFailure).toHaveBeenCalledWith("src1", "來源一", "network");
+
+      // Duplicate watchdog timeout for the same attemptId must NOT double-record
+      usePlayerStore.getState().setPlaybackError("載入逾時", "watchdog_timeout");
+      expect(recordSourceFailure).toHaveBeenCalledTimes(1);
+
+      // Detail-stage error is not a playback source failure
+      usePlayerStore.setState({ playbackAttemptId: 78 });
+      usePlayerStore.getState().setPlaybackError("找不到影片詳情", "detail");
+      expect(recordSourceFailure).toHaveBeenCalledTimes(1);
+    });
   });
 });

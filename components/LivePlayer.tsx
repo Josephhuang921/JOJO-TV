@@ -10,7 +10,20 @@ import {
   releaseAudioVolumeSession,
 } from "@/services/audioVolume";
 import { useSettingsStore } from "@/stores/settingsStore";
+import {
+  LIVE_MAX_RECONNECT_ATTEMPTS,
+  LIVE_RECONNECT_BASE_DELAY_MS,
+  LIVE_RECONNECT_MAX_DELAY_MS,
+  getLiveReconnectDelayMs,
+} from "@/utils/playbackHelpers";
 import Logger from "@/utils/Logger";
+
+export {
+  LIVE_MAX_RECONNECT_ATTEMPTS,
+  LIVE_RECONNECT_BASE_DELAY_MS,
+  LIVE_RECONNECT_MAX_DELAY_MS,
+  getLiveReconnectDelayMs,
+};
 
 const logger = Logger.withTag("LivePlayer");
 
@@ -52,24 +65,42 @@ export default function LivePlayer({
   const [isLoading, setIsLoading] = useState(false);
   const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
   const [isTimeout, setIsTimeout] = useState(false);
-  const timeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const generationRef = useRef(0);
+  const reconnectAttemptRef = useRef(0);
   const isMountedRef = useRef(true);
   const { isTV, margins, typography } = useTvLayout();
   const audioVolumeMode = useSettingsStore((s) => s.audioVolumeMode);
   useKeepAwake();
 
+  const clearTimers = useCallback(() => {
+    if (timeoutRef.current) {
+      clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
+    }
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      generationRef.current += 1;
+      clearTimers();
     };
-  }, []);
+  }, [clearTimers]);
 
   useEffect(() => {
     let cancelled = false;
     applyAudioVolumeMode(audioVolumeMode)
       .then((result) => {
-        if (!cancelled) {
+        if (!cancelled && result !== "stale") {
           useSettingsStore.getState().setAudioVolumeEffectStatus(result);
         }
         logger.info(`[AudioVolume] Applied mode=${audioVolumeMode}, result=${result}`);
@@ -89,19 +120,79 @@ export default function LivePlayer({
 
   const stableSource = useMemo(() => (streamUrl ? { uri: streamUrl } : undefined), [streamUrl]);
 
+  const scheduleReconnectOrFail = useCallback(
+    (expectedGen: number, reason: string) => {
+      if (!isMountedRef.current || generationRef.current !== expectedGen) {
+        return;
+      }
+      if (timeoutRef.current) {
+        clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
+      }
+      // Avoid scheduling duplicate reconnect timers for the same failure burst
+      if (reconnectTimerRef.current) {
+        return;
+      }
+
+      if (reconnectAttemptRef.current < LIVE_MAX_RECONNECT_ATTEMPTS) {
+        const delayMs = getLiveReconnectDelayMs(reconnectAttemptRef.current);
+        const nextAttempt = reconnectAttemptRef.current + 1;
+        reconnectAttemptRef.current = nextAttempt;
+        setReconnectAttempt(nextAttempt);
+        setIsLoading(true);
+        setIsTimeout(false);
+        logger.warn(
+          `[LivePlayer] ${reason}, scheduling reconnect ${nextAttempt}/${LIVE_MAX_RECONNECT_ATTEMPTS} in ${delayMs}ms`
+        );
+        reconnectTimerRef.current = setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (!isMountedRef.current || generationRef.current !== expectedGen) {
+            return;
+          }
+          setReloadNonce((n) => n + 1);
+        }, delayMs);
+      } else {
+        logger.warn(
+          `[LivePlayer] ${reason}, exhausted max reconnect attempts (${LIVE_MAX_RECONNECT_ATTEMPTS})`
+        );
+        setIsLoading(false);
+        setIsTimeout(true);
+      }
+    },
+    []
+  );
+
+  const prevStreamUrlRef = useRef<string | null>(streamUrl);
+  if (prevStreamUrlRef.current !== streamUrl) {
+    prevStreamUrlRef.current = streamUrl;
+    generationRef.current += 1;
+    reconnectAttemptRef.current = 0;
+  }
+  const currentGeneration = generationRef.current;
+
+  // Reset UI reconnect state & timers whenever channel (streamUrl) changes
+  useEffect(() => {
+    setReconnectAttempt(0);
+    setReloadNonce(0);
+    clearTimers();
+  }, [streamUrl, clearTimers]);
+
+  // Arm bounded load timeout for each channel load or reconnect attempt
   useEffect(() => {
     if (timeoutRef.current) {
       clearTimeout(timeoutRef.current);
+      timeoutRef.current = null;
     }
 
+    const expectedGen = currentGeneration;
     setHasStartedPlayback(false);
 
     if (streamUrl) {
       setIsLoading(true);
       setIsTimeout(false);
       timeoutRef.current = setTimeout(() => {
-        setIsTimeout(true);
-        setIsLoading(false);
+        timeoutRef.current = null;
+        scheduleReconnectOrFail(expectedGen, "playback timeout");
       }, PLAYBACK_TIMEOUT);
     } else {
       setIsLoading(false);
@@ -111,53 +202,66 @@ export default function LivePlayer({
     return () => {
       if (timeoutRef.current) {
         clearTimeout(timeoutRef.current);
+        timeoutRef.current = null;
       }
     };
-  }, [streamUrl]);
+  }, [streamUrl, reloadNonce, currentGeneration, scheduleReconnectOrFail]);
 
   const handleLoad = useCallback(() => {
+    if (!isMountedRef.current || generationRef.current !== currentGeneration) {
+      return;
+    }
     // Re-apply after player load so native effects attach to the player's real audio session ID.
     const currentMode = useSettingsStore.getState().audioVolumeMode;
     applyAudioVolumeMode(currentMode)
       .then((result) => {
-        if (isMountedRef.current) {
+        if (isMountedRef.current && generationRef.current === currentGeneration && result !== "stale") {
           useSettingsStore.getState().setAudioVolumeEffectStatus(result);
         }
         logger.info(`[AudioVolume] onLoad applied mode=${currentMode}, result=${result}`);
       })
       .catch(() => {});
-  }, []);
+  }, [currentGeneration]);
 
   const handleReadyForDisplay = useCallback(() => {
-    if (timeoutRef.current) {
-      clearTimeout(timeoutRef.current);
+    if (!isMountedRef.current || generationRef.current !== currentGeneration) {
+      return;
     }
+    clearTimers();
+    reconnectAttemptRef.current = 0;
+    setReconnectAttempt(0);
     setHasStartedPlayback(true);
     setIsLoading(false);
     setIsTimeout(false);
-  }, []);
+  }, [currentGeneration, clearTimers]);
 
-  const handlePlaybackStatusUpdate = (status: AVPlaybackStatus) => {
-    if (status.isLoaded) {
-      if (status.isPlaying) {
-        if (timeoutRef.current) {
-          clearTimeout(timeoutRef.current);
+  const handlePlaybackStatusUpdate = useCallback(
+    (status: AVPlaybackStatus) => {
+      if (!isMountedRef.current || generationRef.current !== currentGeneration) {
+        return;
+      }
+      if (status.isLoaded) {
+        if (status.isPlaying) {
+          clearTimers();
+          reconnectAttemptRef.current = 0;
+          setReconnectAttempt(0);
+          setHasStartedPlayback(true);
+          setIsLoading(false);
+          setIsTimeout(false);
+        } else if (status.isBuffering && !hasStartedPlayback) {
+          setIsLoading(true);
         }
-        setHasStartedPlayback(true);
-        setIsLoading(false);
-        setIsTimeout(false);
-      } else if (status.isBuffering && !hasStartedPlayback) {
-        setIsLoading(true);
+      } else if (status.error) {
+        scheduleReconnectOrFail(currentGeneration, `status error: ${status.error}`);
       }
-    } else if (status.error) {
-      setIsLoading(false);
-      setIsTimeout(true);
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-    }
-    onPlaybackStatusUpdate(status);
-  };
+      onPlaybackStatusUpdate(status);
+    },
+    [currentGeneration, clearTimers, hasStartedPlayback, scheduleReconnectOrFail, onPlaybackStatusUpdate]
+  );
+
+  const handleVideoError = useCallback(() => {
+    scheduleReconnectOrFail(currentGeneration, "video onError");
+  }, [currentGeneration, scheduleReconnectOrFail]);
 
   const showOverlay = Boolean(overlayInfo || channelTitle);
 
@@ -348,6 +452,7 @@ export default function LivePlayer({
       ) : (
         <View style={styles.videoWrapper} collapsable={false}>
           <Video
+            key={`${streamUrl}:${reloadNonce}`}
             ref={video}
             style={styles.video}
             source={stableSource}
@@ -356,10 +461,7 @@ export default function LivePlayer({
             onLoad={handleLoad}
             onReadyForDisplay={handleReadyForDisplay}
             onPlaybackStatusUpdate={handlePlaybackStatusUpdate}
-            onError={() => {
-              setIsTimeout(true);
-              setIsLoading(false);
-            }}
+            onError={handleVideoError}
           />
         </View>
       )}
@@ -374,7 +476,9 @@ export default function LivePlayer({
         >
           <ActivityIndicator size="large" color={Colors.dark.primary} />
           <Text style={[styles.messageText, isTV && { fontSize: typography.body }]}>
-            頻道載入中...
+            {reconnectAttempt > 0
+              ? `頻道重連中（${reconnectAttempt}/${LIVE_MAX_RECONNECT_ATTEMPTS}）...`
+              : "頻道載入中..."}
           </Text>
         </View>
       )}

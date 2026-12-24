@@ -1,5 +1,10 @@
 import {
+  LIVE_MAX_RECONNECT_ATTEMPTS,
+  LIVE_RECONNECT_BASE_DELAY_MS,
+  LIVE_RECONNECT_MAX_DELAY_MS,
+  buildPlayLoadEffectKey,
   clampInitialSeekPosition,
+  getLiveReconnectDelayMs,
   normalizePlayableUri,
   parseSafeNonNegativeInt,
   shouldShowVideoLoadingOverlay,
@@ -93,6 +98,32 @@ describe("playbackHelpers", () => {
       expect(normalizePlayableUri("   ")).toBeNull();
       expect(normalizePlayableUri(undefined)).toBeNull();
       expect(normalizePlayableUri(null)).toBeNull();
+    });
+  });
+
+  describe("buildPlayLoadEffectKey", () => {
+    it("stays identical regardless of title and changes only on playback identity fields", () => {
+      const k1 = buildPlayLoadEffectKey({ source: "lzi", id: "42", episodeIndex: 0, position: 1000 });
+      const k2 = buildPlayLoadEffectKey({ source: "lzi", id: "42", episodeIndex: 0, position: 1000 });
+      expect(k1).toBe(k2);
+
+      // Changing source, id, episodeIndex, or position updates key
+      expect(buildPlayLoadEffectKey({ source: "ffzy", id: "42", episodeIndex: 0, position: 1000 })).not.toBe(k1);
+      expect(buildPlayLoadEffectKey({ source: "lzi", id: "43", episodeIndex: 0, position: 1000 })).not.toBe(k1);
+      expect(buildPlayLoadEffectKey({ source: "lzi", id: "42", episodeIndex: 1, position: 1000 })).not.toBe(k1);
+      expect(buildPlayLoadEffectKey({ source: "lzi", id: "42", episodeIndex: 0, position: 2000 })).not.toBe(k1);
+    });
+  });
+
+  describe("LivePlayer reconnect backoff helpers", () => {
+    it("computes bounded exponential backoff delays with finite max attempts", () => {
+      expect(LIVE_MAX_RECONNECT_ATTEMPTS).toBe(3);
+      expect(getLiveReconnectDelayMs(0)).toBe(LIVE_RECONNECT_BASE_DELAY_MS);
+      expect(getLiveReconnectDelayMs(1)).toBe(2000);
+      expect(getLiveReconnectDelayMs(2)).toBe(4000);
+      expect(getLiveReconnectDelayMs(3)).toBe(LIVE_RECONNECT_MAX_DELAY_MS);
+      expect(getLiveReconnectDelayMs(10)).toBe(LIVE_RECONNECT_MAX_DELAY_MS);
+      expect(getLiveReconnectDelayMs(-1)).toBe(LIVE_RECONNECT_BASE_DELAY_MS);
     });
   });
 });

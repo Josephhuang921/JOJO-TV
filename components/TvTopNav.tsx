@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { View, Text, Pressable, StyleSheet, Platform, AppState } from "react-native";
 import { useRouter } from "expo-router";
 import { Home, Tv, Heart, Search, Settings, LogOut, Play, LucideIcon } from "lucide-react-native";
@@ -127,7 +127,7 @@ interface NavButtonProps {
   fontSize: number;
   lineHeight: number;
   iconSize: number;
-  onPress: () => void;
+  onSelect: (item: NavItemConfig) => void;
   nextFocusLeft?: number;
   nextFocusRight?: number;
   nextFocusUp?: number;
@@ -135,14 +135,14 @@ interface NavButtonProps {
   registerNode: (node: any) => void;
 }
 
-const TvNavButton: React.FC<NavButtonProps> = ({
+const TvNavButton = React.memo<NavButtonProps>(({
   item,
   isActive,
   hasTVPreferredFocus,
   fontSize,
   lineHeight,
   iconSize,
-  onPress,
+  onSelect,
   nextFocusLeft,
   nextFocusRight,
   nextFocusUp,
@@ -151,6 +151,10 @@ const TvNavButton: React.FC<NavButtonProps> = ({
 }) => {
   const [isFocused, setIsFocused] = useState(false);
   const { Icon } = item;
+
+  const handleFocus = useCallback(() => setIsFocused(true), []);
+  const handleBlur = useCallback(() => setIsFocused(false), []);
+  const handlePress = useCallback(() => onSelect(item), [onSelect, item]);
 
   return (
     <Pressable
@@ -162,9 +166,9 @@ const TvNavButton: React.FC<NavButtonProps> = ({
       nextFocusUp={nextFocusUp}
       nextFocusDown={nextFocusDown}
       android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
-      onFocus={() => setIsFocused(true)}
-      onBlur={() => setIsFocused(false)}
-      onPress={onPress}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
+      onPress={handlePress}
       style={({ focused }) => [
         styles.navItem,
         isActive && styles.navItemActive,
@@ -200,9 +204,10 @@ const TvNavButton: React.FC<NavButtonProps> = ({
       }}
     </Pressable>
   );
-};
+});
+TvNavButton.displayName = "TvNavButton";
 
-export const TvTopNav: React.FC<TvTopNavProps> = ({
+export const TvTopNav = React.memo<TvTopNavProps>(({
   activeRoute,
   rightLabel,
   onBeforeNavigate,
@@ -252,15 +257,21 @@ export const TvTopNav: React.FC<TvTopNavProps> = ({
   const navLineHeight = typography.navLineHeight;
   const iconSize = Math.max(15, Math.round(navFontSize * 0.9));
 
-  const handleNavigate = (item: NavItemConfig) => {
-    onBeforeNavigate?.(item.key);
-    if (item.key === activeRoute) return;
-    if (item.key === "home") {
-      router.replace("/");
-    } else {
-      router.push(item.path);
-    }
-  };
+  const handleNavigate = useCallback(
+    (item: NavItemConfig) => {
+      onBeforeNavigate?.(item.key);
+      if (item.key === activeRoute) return;
+      if (item.key === "home") {
+        router.replace("/");
+      } else {
+        router.push(item.path);
+      }
+    },
+    [onBeforeNavigate, activeRoute, router]
+  );
+
+  const handleLogoutFocus = useCallback(() => setLogoutFocused(true), []);
+  const handleLogoutBlur = useCallback(() => setLogoutFocused(false), []);
 
   const hasLogout = Boolean(showLogout && onLogout);
 
@@ -317,7 +328,7 @@ export const TvTopNav: React.FC<TvTopNavProps> = ({
                 fontSize={navFontSize}
                 lineHeight={navLineHeight}
                 iconSize={iconSize}
-                onPress={() => handleNavigate(item)}
+                onSelect={handleNavigate}
                 nextFocusLeft={nextFocusLeft}
                 nextFocusRight={nextFocusRight}
                 nextFocusUp={selfHandle}
@@ -352,8 +363,8 @@ export const TvTopNav: React.FC<TvTopNavProps> = ({
             nextFocusUp={handles.logout}
             nextFocusDown={downTargetHandle}
             android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
-            onFocus={() => setLogoutFocused(true)}
-            onBlur={() => setLogoutFocused(false)}
+            onFocus={handleLogoutFocus}
+            onBlur={handleLogoutBlur}
             onPress={onLogout}
             style={({ focused }) => [
               styles.logoutButton,
@@ -387,7 +398,8 @@ export const TvTopNav: React.FC<TvTopNavProps> = ({
       </View>
     </View>
   );
-};
+});
+TvTopNav.displayName = "TvTopNav";
 
 const styles = StyleSheet.create({
   container: {

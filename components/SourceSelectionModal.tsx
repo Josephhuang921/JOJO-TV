@@ -2,7 +2,7 @@ import React from "react";
 import { View, Text, StyleSheet, Modal, FlatList } from "react-native";
 import Toast from "react-native-toast-message";
 import { StyledButton } from "./StyledButton";
-import useDetailStore from "@/stores/detailStore";
+import useDetailStore, { getSourceFailureStatus } from "@/stores/detailStore";
 import usePlayerStore from "@/stores/playerStore";
 import { Colors } from "@/constants/Colors";
 import { TvSafeArea, useTvLayout } from "@/components/TvSafeArea";
@@ -12,8 +12,16 @@ import Logger from '@/utils/Logger';
 const logger = Logger.withTag('SourceSelectionModal');
 
 export const SourceSelectionModal: React.FC = () => {
-  const { showSourceModal, setShowSourceModal, loadVideo, currentEpisodeIndex, status } = usePlayerStore();
-  const { searchResults, detail, setDetail, failedSources } = useDetailStore();
+  const showSourceModal = usePlayerStore((s) => s.showSourceModal);
+  const setShowSourceModal = usePlayerStore((s) => s.setShowSourceModal);
+  const loadVideo = usePlayerStore((s) => s.loadVideo);
+  const currentEpisodeIndex = usePlayerStore((s) => s.currentEpisodeIndex);
+  const status = usePlayerStore((s) => s.status);
+  const searchResults = useDetailStore((s) => s.searchResults);
+  const detail = useDetailStore((s) => s.detail);
+  const setDetail = useDetailStore((s) => s.setDetail);
+  const failedSources = useDetailStore((s) => s.failedSources);
+  const failedSourceDetails = useDetailStore((s) => s.failedSourceDetails);
   const { margins, typography, spacing } = useTvLayout();
 
   const onSelectSource = (index: number) => {
@@ -108,14 +116,26 @@ export const SourceSelectionModal: React.FC = () => {
               keyExtractor={(item, index) => `source-${item.source}-${index}`}
               renderItem={({ item, index }) => {
                 const isSelected = detail?.source === item.source;
-                const isFailed = failedSources.has(item.source);
+                const failureStatus = getSourceFailureStatus(
+                  item.source,
+                  failedSources,
+                  failedSourceDetails
+                );
+                const isActiveFailed = failureStatus === "active";
+                const isStaleFailed = failureStatus === "stale";
+                const failureLabel = isActiveFailed ? "失效" : isStaleFailed ? "曾失敗" : null;
                 const adBadge = getSourceAdFilterBadge(item.source_name);
                 return (
                   <StyledButton
                     onPress={() => onSelectSource(index)}
                     isSelected={isSelected}
                     hasTVPreferredFocus={isSelected}
-                    style={[styles.sourceItem, { width: cellWidth }, isFailed && styles.sourceItemFailed]}
+                    style={[
+                      styles.sourceItem,
+                      { width: cellWidth },
+                      isActiveFailed && styles.sourceItemFailed,
+                      isStaleFailed && styles.sourceItemStaleFailed,
+                    ]}
                   >
                     <View style={styles.sourceItemContent}>
                       <View style={styles.sourceTitleRow}>
@@ -123,7 +143,7 @@ export const SourceSelectionModal: React.FC = () => {
                           style={[
                             styles.sourceItemText,
                             { fontSize: typography.tag, lineHeight: typography.tagLineHeight },
-                            isFailed && styles.sourceItemTextFailed,
+                            isActiveFailed && styles.sourceItemTextFailed,
                           ]}
                           numberOfLines={1}
                         >
@@ -150,17 +170,18 @@ export const SourceSelectionModal: React.FC = () => {
                           </View>
                         )}
                       </View>
-                      {(item.resolution || isFailed) && (
+                      {(item.resolution || failureLabel) && (
                         <Text
                           style={[
                             styles.sourceMetaText,
                             { fontSize: typography.cardMeta, lineHeight: typography.cardMetaLineHeight },
-                            isFailed && styles.sourceFailedBadgeText,
+                            isActiveFailed && styles.sourceFailedBadgeText,
+                            isStaleFailed && styles.sourceStaleFailedBadgeText,
                           ]}
                           numberOfLines={1}
                         >
-                          {isFailed ? "失效" : item.resolution}
-                          {isFailed && item.resolution ? ` · ${item.resolution}` : ""}
+                          {failureLabel ? failureLabel : item.resolution}
+                          {failureLabel && item.resolution ? ` · ${item.resolution}` : ""}
                         </Text>
                       )}
                     </View>
@@ -215,6 +236,9 @@ const styles = StyleSheet.create({
   sourceItemFailed: {
     opacity: 0.55,
   },
+  sourceItemStaleFailed: {
+    opacity: 0.82,
+  },
   sourceItemContent: {
     alignItems: "center",
     justifyContent: "center",
@@ -266,6 +290,10 @@ const styles = StyleSheet.create({
   },
   sourceFailedBadgeText: {
     color: "#F87171",
+    fontWeight: "600",
+  },
+  sourceStaleFailedBadgeText: {
+    color: "#FBBF24",
     fontWeight: "600",
   },
 });

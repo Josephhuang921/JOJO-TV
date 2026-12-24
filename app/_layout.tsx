@@ -1,5 +1,4 @@
 import { DarkTheme, DefaultTheme, ThemeProvider } from "@react-navigation/native";
-import { useFonts } from "expo-font";
 import { Stack } from "expo-router";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect } from "react";
@@ -17,24 +16,22 @@ import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
 import { computeTvSafeMargins } from "@/constants/TvLayout";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { installGlobalErrorHandlers } from "@/utils/errorLog";
-import Logger from '@/utils/Logger';
-
-const logger = Logger.withTag('RootLayout');
 
 // Install global JS error & unhandled rejection recorders once at module load
 installGlobalErrorHandlers();
 
-// Prevent the splash screen from auto-hiding before asset loading is complete.
-SplashScreen.preventAutoHideAsync();
+// Prevent the splash screen from auto-hiding before root layout mounts.
+SplashScreen.preventAutoHideAsync().catch(() => {});
 
 export default function RootLayout() {
   const colorScheme = "dark";
-  const [loaded, error] = useFonts({
-    SpaceMono: require("../assets/fonts/SpaceMono-Regular.ttf"),
-  });
-  const { loadSettings, remoteInputEnabled, apiBaseUrl } = useSettingsStore();
-  const { startServer, stopServer } = useRemoteControlStore();
-  const { checkLoginStatus, isLoginModalVisible } = useAuthStore();
+  const loadSettings = useSettingsStore((s) => s.loadSettings);
+  const remoteInputEnabled = useSettingsStore((s) => s.remoteInputEnabled);
+  const apiBaseUrl = useSettingsStore((s) => s.apiBaseUrl);
+  const startServer = useRemoteControlStore((s) => s.startServer);
+  const stopServer = useRemoteControlStore((s) => s.stopServer);
+  const checkLoginStatus = useAuthStore((s) => s.checkLoginStatus);
+  const isLoginModalVisible = useAuthStore((s) => s.isLoginModalVisible);
   const showUpdateModal = useUpdateStore((s) => s.showUpdateModal);
   const responsiveConfig = useResponsiveLayout();
   const tvSafeMargins = computeTvSafeMargins(responsiveConfig.screenWidth, responsiveConfig.screenHeight);
@@ -45,6 +42,8 @@ export default function RootLayout() {
     };
     initializeApp();
     initUpdateStore(); // 初始化更新存储
+    // 移除 SpaceMono 字體閘門：不因可選字體載入失敗或延遲阻擋首屏渲染
+    SplashScreen.hideAsync().catch(() => {});
   }, [loadSettings]);
 
   useEffect(() => {
@@ -52,15 +51,6 @@ export default function RootLayout() {
       checkLoginStatus(apiBaseUrl);
     }
   }, [apiBaseUrl, checkLoginStatus]);
-
-  useEffect(() => {
-    if (loaded || error) {
-      SplashScreen.hideAsync();
-      if (error) {
-        logger.warn(`Error in loading fonts: ${error}`);
-      }
-    }
-  }, [loaded, error]);
 
   // 自動更新檢查已關閉（JOJO 改版 v4）：僅允許設定頁手動點擊「檢查更新」。
 
@@ -72,10 +62,6 @@ export default function RootLayout() {
       stopServer();
     }
   }, [remoteInputEnabled, startServer, stopServer, responsiveConfig.deviceType]);
-
-  if (!loaded && !error) {
-    return null;
-  }
 
   return (
     <AppErrorBoundary scope="root">

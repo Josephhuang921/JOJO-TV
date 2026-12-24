@@ -54,7 +54,15 @@ const VideoCardTablet = forwardRef<View, VideoCardTabletProps>(
     const [isPressed, setIsPressed] = useState(false);
 
     const longPressTriggered = useRef(false);
+    const longPressResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const scale = useRef(new Animated.Value(1)).current;
+
+    const clearLongPressResetTimer = useCallback(() => {
+      if (longPressResetTimerRef.current !== null) {
+        clearTimeout(longPressResetTimerRef.current);
+        longPressResetTimerRef.current = null;
+      }
+    }, []);
 
     const handlePress = () => {
       if (longPressTriggered.current) {
@@ -76,6 +84,8 @@ const VideoCardTablet = forwardRef<View, VideoCardTabletProps>(
     };
 
     const handlePressIn = useCallback(() => {
+      clearLongPressResetTimer();
+      longPressTriggered.current = false;
       setIsPressed(true);
       Animated.spring(scale, {
         toValue: 0.96,
@@ -83,17 +93,24 @@ const VideoCardTablet = forwardRef<View, VideoCardTabletProps>(
         stiffness: 300,
         useNativeDriver: true,
       }).start();
-    }, [scale]);
+    }, [scale, clearLongPressResetTimer]);
 
     const handlePressOut = useCallback(() => {
       setIsPressed(false);
+      if (longPressTriggered.current) {
+        clearLongPressResetTimer();
+        longPressResetTimerRef.current = setTimeout(() => {
+          longPressTriggered.current = false;
+          longPressResetTimerRef.current = null;
+        }, 0);
+      }
       Animated.spring(scale, {
         toValue: 1.0,
         damping: 15,
         stiffness: 300,
         useNativeDriver: true,
       }).start();
-    }, [scale]);
+    }, [scale, clearLongPressResetTimer]);
 
     useEffect(() => {
       Animated.timing(fadeAnim, {
@@ -102,32 +119,50 @@ const VideoCardTablet = forwardRef<View, VideoCardTabletProps>(
         delay: Math.random() * 150,
         useNativeDriver: true,
       }).start();
-    }, [fadeAnim]);
+      return () => {
+        clearLongPressResetTimer();
+        longPressTriggered.current = false;
+      };
+    }, [fadeAnim, clearLongPressResetTimer]);
 
     const handleLongPress = () => {
       if (progress === undefined) return;
-
+      clearLongPressResetTimer();
       longPressTriggered.current = true;
 
-      Alert.alert("删除观看记录", `确定要删除"${title}"的观看记录吗？`, [
-        {
-          text: "取消",
-          style: "cancel",
-        },
-        {
-          text: "删除",
-          style: "destructive",
-          onPress: async () => {
-            try {
-              await PlayRecordManager.remove(source, id);
-              onRecordDeleted?.();
-            } catch (error) {
-              logger.info("Failed to delete play record:", error);
-              Alert.alert("错误", "删除观看记录失败，请重试");
-            }
+      Alert.alert(
+        "删除观看记录",
+        `确定要删除"${title}"的观看记录吗？`,
+        [
+          {
+            text: "取消",
+            style: "cancel",
+            onPress: () => {
+              longPressTriggered.current = false;
+            },
           },
-        },
-      ]);
+          {
+            text: "删除",
+            style: "destructive",
+            onPress: async () => {
+              longPressTriggered.current = false;
+              try {
+                await PlayRecordManager.remove(source, id);
+                onRecordDeleted?.();
+              } catch (error) {
+                logger.info("Failed to delete play record:", error);
+                Alert.alert("错误", "删除观看记录失败，请重试");
+              }
+            },
+          },
+        ],
+        {
+          cancelable: true,
+          onDismiss: () => {
+            longPressTriggered.current = false;
+          },
+        }
+      );
     };
 
     const isContinueWatching = progress !== undefined && progress > 0 && progress < 1;
@@ -196,13 +231,13 @@ const VideoCardTablet = forwardRef<View, VideoCardTabletProps>(
 
           <View style={styles.infoContainer}>
             <ThemedText numberOfLines={2} style={styles.title}>{title}</ThemedText>
-            {isContinueWatching && (
-              <View style={styles.infoRow}>
+            <View style={styles.infoRow}>
+              {isContinueWatching ? (
                 <ThemedText style={styles.continueLabel} numberOfLines={1}>
                   第{episodeIndex! + 1}集 已观看 {Math.round((progress || 0) * 100)}%
                 </ThemedText>
-              </View>
-            )}
+              ) : null}
+            </View>
           </View>
         </TouchableOpacity>
       </Animated.View>
@@ -321,11 +356,14 @@ const createTabletStyles = (cardWidth: number, cardHeight: number, spacing: numb
       flexDirection: "row",
       justifyContent: "space-between",
       width: "100%",
+      height: 18,
       marginTop: 2,
+      overflow: "hidden",
     },
     title: {
       fontSize: 15,
       lineHeight: 18,
+      height: 36,
     },
     continueLabel: {
       color: Colors.dark.primary,
