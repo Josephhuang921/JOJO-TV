@@ -1,3 +1,4 @@
+import * as m3u8AdFilter from "../m3u8AdFilter";
 import {
   isM3u8Url,
   resolveUrl,
@@ -5,7 +6,6 @@ import {
   isMasterPlaylist,
   isLivePlaylist,
   filterMediaPlaylist,
-  stripDiscontinuityTags,
   validateMediaPlaylist,
   validateMasterPlaylist,
   processPlaylistRecursive,
@@ -554,7 +554,7 @@ describe("m3u8AdFilter", () => {
     });
   });
 
-  describe("stripDiscontinuityTags (experimental toggle)", () => {
+  describe("v19 disabled stripDiscontinuity option (preserves DISCONTINUITY tags)", () => {
     const sampleVod = [
       "#EXTM3U",
       "#EXT-X-TARGETDURATION:10",
@@ -567,83 +567,120 @@ describe("m3u8AdFilter", () => {
       "#EXT-X-ENDLIST",
     ].join("\n");
 
-    it("strips only #EXT-X-DISCONTINUITY lines and preserves every segment", () => {
-      const { text, stripped } = stripDiscontinuityTags(sampleVod);
-      expect(stripped).toBe(2);
-      expect(text).not.toContain("#EXT-X-DISCONTINUITY");
-      expect(text).toContain("https://cdn.example.com/other/seg_0.ts");
-      expect(text).toContain("https://cdn.example.com/main/seg_3.ts");
+    it("removes stripDiscontinuityTags export", () => {
+      expect((m3u8AdFilter as any).stripDiscontinuityTags).toBeUndefined();
     });
 
-    it("leaves playlist untouched when stripDiscontinuity is false or omitted", () => {
-      const resOff = filterMediaPlaylist(sampleVod, "https://cdn.example.com/index.m3u8");
-      expect(resOff.stats.discontinuityStripped).toBeUndefined();
-      expect(resOff.text).toContain("#EXT-X-DISCONTINUITY");
-    });
+    it("preserves #EXT-X-DISCONTINUITY and #EXT-X-DISCONTINUITY-SEQUENCE tags even when stripDiscontinuity is true", () => {
+      const withSeq = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-DISCONTINUITY-SEQUENCE:3",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(2, 10, "https://cdn.example.com/main/", 0),
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(2, 10, "https://cdn.example.com/other/", 0),
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(2, 10, "https://cdn.example.com/main/", 2),
+        "#EXT-X-ENDLIST",
+      ].join("\n");
 
-    it("strips discontinuity tags and reports stats when enabled, even if Rule 1-4 removes 0 blocks", () => {
-      const resOn = filterMediaPlaylist(sampleVod, "https://cdn.example.com/index.m3u8", {
+      const res = filterMediaPlaylist(withSeq, "https://cdn.example.com/index.m3u8", {
         removeAds: true,
         stripDiscontinuity: true,
       });
-      expect(resOn.stats.removedBlocks).toBe(0);
-      expect(resOn.stats.discontinuityStripped).toBe(2);
-      expect(resOn.text).not.toContain("#EXT-X-DISCONTINUITY");
-      expect(resOn.stats.keptSegments).toBe(6);
+      expect(res.stats.removedBlocks).toBe(0);
+      expect(res.stats.keptSegments).toBe(6);
+      expect((res.stats as any).discontinuityStripped).toBeUndefined();
+      expect(res.text).toContain("#EXT-X-DISCONTINUITY-SEQUENCE:3");
+      const discMatches = res.text.match(/^#EXT-X-DISCONTINUITY$/gm);
+      expect(discMatches).toHaveLength(2);
+      expect(res.text).toContain("https://cdn.example.com/other/seg_0.ts");
+      expect(res.text).toContain("https://cdn.example.com/main/seg_3.ts");
     });
 
-    it("does not strip discontinuity tags on live playlists", () => {
-      const liveText = sampleVod.replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "").replace("\n#EXT-X-ENDLIST", "");
-      const resLive = filterMediaPlaylist(liveText, "https://cdn.example.com/live.m3u8", {
-        removeAds: true,
-        stripDiscontinuity: true,
-      });
-      expect(resLive.stats.isLive).toBe(true);
-      expect(resLive.stats.discontinuityStripped).toBeUndefined();
-      expect(resLive.text).toContain("#EXT-X-DISCONTINUITY");
-    });
-
-    it("marks recursive result as filtered and aggregates discontinuityStripped for master playlists", async () => {
+    it("does not filter or register media/master playlists when stripDiscontinuity is true and Rule 1-4 removes 0 blocks", async () => {
       const master = [
         "#EXTM3U",
-        '#EXT-X-STREAM-INF:BANDWIDTH=1000000',
+        "#EXT-X-STREAM-INF:BANDWIDTH=1000000",
         "variant1.m3u8",
       ].join("\n");
-      const registered: string[] = [];
-      const res = await processPlaylistRecursive("https://cdn.example.com/master.m3u8", {
+      const registerPlaylist = jest.fn(
+        () => "http://127.0.0.1:12346/adfilter/id-1/0123456789abcdef.m3u8"
+      );
+
+      const masterRes = await processPlaylistRecursive("https://cdn.example.com/master.m3u8", {
         removeAds: true,
         stripDiscontinuity: true,
         fetchText: async (url) => ({
           finalUrl: url,
           text: url.includes("master") ? master : sampleVod,
         }),
-        registerPlaylist: (body) => {
-          registered.push(body);
-          return `http://127.0.0.1:12346/adfilter/id-${registered.length}/token.m3u8`;
-        },
+        registerPlaylist,
       });
-      expect(res.filtered).toBe(true);
-      expect(res.stats?.discontinuityStripped).toBe(2);
-      expect(registered.length).toBe(2);
-      expect(registered[0]).not.toContain("#EXT-X-DISCONTINUITY");
+      expect(masterRes.filtered).toBe(false);
+      expect(masterRes.url).toBe("https://cdn.example.com/master.m3u8");
+      expect(masterRes.rewrittenChildren).toBe(0);
+      expect((masterRes.stats as any)?.discontinuityStripped).toBeUndefined();
+      expect(registerPlaylist).not.toHaveBeenCalled();
+
+      const mediaRes = await processPlaylistRecursive("https://cdn.example.com/variant1.m3u8", {
+        removeAds: true,
+        stripDiscontinuity: true,
+        fetchText: async (url) => ({ finalUrl: url, text: sampleVod }),
+        registerPlaylist,
+      });
+      expect(mediaRes.filtered).toBe(false);
+      expect(mediaRes.reason).toBe("unchanged");
+      expect(mediaRes.url).toBe("https://cdn.example.com/variant1.m3u8");
+      expect(registerPlaylist).not.toHaveBeenCalled();
     });
 
-    it("strips #EXT-X-DISCONTINUITY-SEQUENCE alongside #EXT-X-DISCONTINUITY", () => {
-      const withSeq = [
+    it("preserves live guard when stripDiscontinuity is true", async () => {
+      const liveText = sampleVod
+        .replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
+        .replace("\n#EXT-X-ENDLIST", "");
+      const resLive = filterMediaPlaylist(liveText, "https://cdn.example.com/live.m3u8", {
+        removeAds: true,
+        stripDiscontinuity: true,
+      });
+      expect(resLive.stats.isLive).toBe(true);
+      expect(resLive.text).toContain("#EXT-X-DISCONTINUITY");
+
+      const registerPlaylist = jest.fn(() => "http://127.0.0.1:12346/adfilter/x/y.m3u8");
+      const recLive = await processPlaylistRecursive("https://cdn.example.com/live.m3u8", {
+        removeAds: true,
+        stripDiscontinuity: true,
+        fetchText: async (url) => ({ finalUrl: url, text: liveText }),
+        registerPlaylist,
+      });
+      expect(recLive.filtered).toBe(false);
+      expect(recLive.reason).toBe("live");
+      expect(registerPlaylist).not.toHaveBeenCalled();
+    });
+
+    it("still applies Rule 1-4 normally while keeping remaining #EXT-X-DISCONTINUITY tags even if stripDiscontinuity is true", () => {
+      const rule1Playlist = [
         "#EXTM3U",
-        "#EXT-X-DISCONTINUITY-SEQUENCE:3",
+        "#EXT-X-TARGETDURATION:10",
         "#EXT-X-PLAYLIST-TYPE:VOD",
-        makeSegments(2, 10, "https://cdn.example.com/main/", 0),
+        makeSegments(15, 10, "https://cdn.example.com/main/", 0), // 150s
         "#EXT-X-DISCONTINUITY",
-        makeSegments(2, 10, "https://cdn.example.com/main/", 2),
+        makeSegments(2, 10, "https://cdn.example.com/ad/", 0), // 20s removed by Rule 1
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(15, 10, "https://cdn.example.com/main/", 15), // 150s
         "#EXT-X-ENDLIST",
       ].join("\n");
 
-      const { text, stripped } = stripDiscontinuityTags(withSeq);
-      expect(stripped).toBe(2);
-      expect(text).not.toContain("#EXT-X-DISCONTINUITY-SEQUENCE");
-      expect(text).not.toContain("#EXT-X-DISCONTINUITY");
-      expect(text).toContain("seg_3.ts");
+      const res = filterMediaPlaylist(rule1Playlist, "https://cdn.example.com/main/index.m3u8", {
+        removeAds: true,
+        stripDiscontinuity: true,
+      });
+      expect(res.stats.removedBlocks).toBe(1);
+      expect(res.stats.keptSegments).toBe(30);
+      expect(res.text).not.toContain("/ad/seg_");
+      // The remaining discontinuity boundary between kept main blocks is preserved
+      expect(res.text).toContain("#EXT-X-DISCONTINUITY");
     });
   });
 

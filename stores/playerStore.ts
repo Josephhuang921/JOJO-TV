@@ -18,7 +18,6 @@ import {
   recordSourceFailure,
   recordSourceSuccess,
 } from "@/services/sourceHealth";
-import { isMovieHeavenSource } from "@/utils/sourceAdFilter";
 import { MAX_AUTO_SOURCE_SWITCHES } from "@/utils/playbackWatchdog";
 import {
   ALL_SOURCES_FAILED_MESSAGE,
@@ -445,11 +444,9 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       return;
     }
 
-    const { adFilterEnabled, movieHeavenStripEnabled } = useSettingsStore.getState();
+    const { adFilterEnabled } = useSettingsStore.getState();
     const currentDetail = useDetailStore.getState().detail;
-    const stripDiscontinuity = Boolean(
-      adFilterEnabled && movieHeavenStripEnabled && isMovieHeavenSource(currentDetail?.source_name)
-    );
+    const stripDiscontinuity = false; // v19: experiment removed (ExoPlayer stall)
     _attemptStartedAt = Date.now();
     if (!adFilterEnabled || !isM3u8Url(rawUrl)) {
       adFilterService.setActivePlaybackUrl?.(null);
@@ -486,9 +483,6 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         adFilterStatus: {
           filtered: result.filtered,
           removedBlocks: result.stats?.removedBlocks ?? 0,
-          ...(result.stats?.discontinuityStripped
-            ? { discontinuityStripped: result.stats.discontinuityStripped }
-            : {}),
           reason: result.reason,
           episodeIndex: index,
         },
@@ -607,7 +601,24 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
     const snapshotAttemptId = playbackAttemptId;
     const snapshotDurationSec = Math.floor(status.durationMillis / 1000);
 
-    const newPosition = Math.max(0, Math.min(status.positionMillis + duration, status.durationMillis));
+    // v19: cumulative seek base. Rapid left/right presses must accumulate from
+    // the last seek target (status may lag/freeze), and prefer a fresh native
+    // status read when available so a stale store position cannot pin seeks.
+    let basePosition = status.positionMillis;
+    const stateNow = get();
+    if (stateNow.isSeeking && typeof stateNow.lastSeekTargetMs === "number") {
+      basePosition = stateNow.lastSeekTargetMs;
+    } else {
+      try {
+        const fresh = await videoRef?.current?.getStatusAsync?.();
+        if (fresh?.isLoaded && typeof fresh.positionMillis === "number") {
+          basePosition = fresh.positionMillis;
+        }
+      } catch {
+        // fall back to store status
+      }
+    }
+    const newPosition = Math.max(0, Math.min(basePosition + duration, status.durationMillis));
     try {
       await videoRef?.current?.setPositionAsync(newPosition);
     } catch (error) {

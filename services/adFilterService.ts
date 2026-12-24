@@ -211,6 +211,7 @@ const sleepWithAbort = (delayMs: number, signal?: AbortSignal): Promise<void> =>
 
 export interface ResolvePlayableUrlOptions {
   enabled?: boolean;
+  /** @deprecated v19 已停用（移除分段標記在 ExoPlayer 會造成卡頓），傳入 true 亦一律忽略 */
   stripDiscontinuity?: boolean;
   timeoutMs?: number;
   selfCheck?: (localUrl: string, timeoutMs: number) => Promise<boolean>;
@@ -648,7 +649,6 @@ class AdFilterService {
         const result = await processPlaylistRecursive(originalUrl, {
           fetchText,
           removeAds: true,
-          stripDiscontinuity: Boolean(options.stripDiscontinuity),
           maxDepth: 3,
           registerPlaylist: (body: string) => {
             if (timedOut) {
@@ -740,7 +740,6 @@ class AdFilterService {
           `Ad filter applied: reason=${result.reason || "media"} ` +
             `blocks=${result.stats?.origBlocks ?? "?"}->${result.stats?.keptBlocks ?? "?"} ` +
             `removed=${result.stats?.removedBlocks ?? 0} ` +
-            `stripped=${result.stats?.discontinuityStripped ?? 0} ` +
             `segs=${result.stats?.origSegments ?? "?"}->${result.stats?.keptSegments ?? "?"}`
         );
 

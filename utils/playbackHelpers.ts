@@ -59,7 +59,19 @@ export function shouldShowVideoLoadingOverlay(params: {
 export function normalizePlayableUri(url: string | undefined | null): string | null {
   if (typeof url !== "string") return null;
   const trimmed = url.trim();
-  return trimmed.length > 0 ? trimmed : null;
+  if (!trimmed) return null;
+  let normalized = trimmed;
+  try {
+    normalized = decodeURIComponent(trimmed);
+  } catch {
+    // keep raw on malformed escapes
+  }
+  // Local ad-filter proxy URLs may gain/lose query tokens between resolve and
+  // native status events; compare path only so status updates are not frozen.
+  if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(normalized)) {
+    normalized = normalized.split(/[?#]/)[0];
+  }
+  return normalized;
 }
 
 /**

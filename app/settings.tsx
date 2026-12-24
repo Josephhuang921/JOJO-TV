@@ -17,6 +17,7 @@ import { AudioVolumeSection } from "@/components/settings/AudioVolumeSection";
 import { LiveStreamSection } from "@/components/settings/LiveStreamSection";
 import { RemoteInputSection } from "@/components/settings/RemoteInputSection";
 import { UpdateSection } from "@/components/settings/UpdateSection";
+import { TrustDiagnosticsSection } from "@/components/settings/TrustDiagnosticsSection";
 // import { VideoSourceSection } from "@/components/settings/VideoSourceSection";
 import Toast from "react-native-toast-message";
 import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
@@ -70,6 +71,16 @@ export default function SettingsScreen() {
   const [firstSectionHandle, firstSectionRef] = useSingleNodeHandle({ enabled: isTV });
 
   const apiSectionRef = useRef<any>(null);
+  const settingsScrollRef = useRef<any>(null);
+  const sectionOffsetsRef = useRef<Record<string, number>>({});
+  // v19: keep focused section visible; Android focus search alone left the
+  // settings page stuck at the top on the TV box.
+  const scrollToSection = (key: string) => {
+    const y = sectionOffsetsRef.current[key];
+    if (typeof y === "number") {
+      settingsScrollRef.current?.scrollTo?.({ y: Math.max(0, y - 24), animated: true });
+    }
+  };
   const liveStreamSectionRef = useRef<any>(null);
 
   useEffect(() => {
@@ -134,6 +145,7 @@ export default function SettingsScreen() {
   //         onFocus={() => {
   //           setCurrentFocusIndex(0);
   //           setCurrentSection("remote");
+            scrollToSection("remote");
   //         }}
   //       />
   //     ),
@@ -148,6 +160,7 @@ export default function SettingsScreen() {
   //         onFocus={() => {
   //           setCurrentFocusIndex(1);
   //           setCurrentSection("api");
+            scrollToSection("api");
   //         }}
   //       />
   //     ),
@@ -162,6 +175,7 @@ export default function SettingsScreen() {
   //         onFocus={() => {
   //           setCurrentFocusIndex(2);
   //           setCurrentSection("livestream");
+            scrollToSection("livestream");
   //         }}
   //       />
   //     ),
@@ -194,6 +208,7 @@ export default function SettingsScreen() {
           onChanged={markAsChanged}
           onFocus={() => {
             setCurrentSection("adfilter");
+            scrollToSection("adfilter");
           }}
         />
       ),
@@ -205,6 +220,7 @@ export default function SettingsScreen() {
           onChanged={markAsChanged}
           onFocus={() => {
             setCurrentSection("sourceHealth");
+            scrollToSection("sourceHealth");
           }}
         />
       ),
@@ -216,6 +232,7 @@ export default function SettingsScreen() {
           onChanged={markAsChanged}
           onFocus={() => {
             setCurrentSection("audioVolume");
+            scrollToSection("audioVolume");
           }}
         />
       ),
@@ -227,6 +244,7 @@ export default function SettingsScreen() {
           onChanged={markAsChanged}
           onFocus={() => {
             setCurrentSection("remote");
+            scrollToSection("remote");
           }}
         />
       ),
@@ -240,6 +258,7 @@ export default function SettingsScreen() {
           hideDescription={deviceType === "mobile"}
           onFocus={() => {
             setCurrentSection("api");
+            scrollToSection("api");
           }}
         />
       ),
@@ -252,6 +271,7 @@ export default function SettingsScreen() {
           onChanged={markAsChanged}
           onFocus={() => {
             setCurrentSection("livestream");
+            scrollToSection("livestream");
           }}
         />
       ),
@@ -283,7 +303,7 @@ export default function SettingsScreen() {
       {/* 版本資訊 Grouped Card */}
       <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
       <View style={mobileSettingsStyles.versionCard}>
-        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v18（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v19（基於 1.3.14）</Text>
         <Text style={mobileSettingsStyles.versionSub}>
           自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
         </Text>
@@ -408,6 +428,7 @@ export default function SettingsScreen() {
 
   const renderSettingsContent = () => (
     <KeyboardAwareScrollView
+      ref={settingsScrollRef}
       enableOnAndroid={true}
       extraScrollHeight={20}
       keyboardOpeningTime={0}
@@ -424,7 +445,7 @@ export default function SettingsScreen() {
         <View style={isTV ? dynamicStyles.tvContentWidth : dynamicStyles.scrollView}>
           <View style={dynamicStyles.versionBanner}>
             <ThemedText style={dynamicStyles.versionBannerText}>
-              JOJO TV 改版 v18（基於 1.3.14）
+              JOJO TV 改版 v19（基於 1.3.14）
             </ThemedText>
             <ThemedText style={dynamicStyles.versionBannerSub}>
               自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
@@ -432,11 +453,18 @@ export default function SettingsScreen() {
           </View>
 
           {sections.map(item => (
-            <View key={item.key} style={dynamicStyles.itemWrapper}>
+            <View
+              key={item.key}
+              style={dynamicStyles.itemWrapper}
+              onLayout={(e) => {
+                sectionOffsetsRef.current[item.key] = e.nativeEvent.layout.y;
+              }}
+            >
               {item.component}
             </View>
           ))}
 
+          <TrustDiagnosticsSection />
           <View style={dynamicStyles.diagCard}>
             <View style={dynamicStyles.diagHeader}>
               <ThemedText style={dynamicStyles.diagTitle}>最近錯誤診斷（App / JS / 播放）</ThemedText>
@@ -502,7 +530,7 @@ export default function SettingsScreen() {
               text={isLoading ? "儲存中..." : "儲存設定"}
               onPress={handleSave}
               variant="primary"
-              disabled={!hasChanges || isLoading}
+              disabled={isLoading}
               style={[dynamicStyles.saveButton, (!hasChanges || isLoading) && dynamicStyles.disabledButton]}
             />
           </View>

@@ -149,11 +149,8 @@ const TvNavButton = React.memo<NavButtonProps>(({
   nextFocusDown,
   registerNode,
 }) => {
-  const [isFocused, setIsFocused] = useState(false);
   const { Icon } = item;
 
-  const handleFocus = useCallback(() => setIsFocused(true), []);
-  const handleBlur = useCallback(() => setIsFocused(false), []);
   const handlePress = useCallback(() => onSelect(item), [onSelect, item]);
 
   return (
@@ -166,20 +163,18 @@ const TvNavButton = React.memo<NavButtonProps>(({
       nextFocusUp={nextFocusUp}
       nextFocusDown={nextFocusDown}
       android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
-      onFocus={handleFocus}
-      onBlur={handleBlur}
       onPress={handlePress}
       style={({ focused }) => [
         styles.navItem,
         isActive && styles.navItemActive,
-        (focused || isFocused) && styles.navItemFocused,
+        focused && styles.navItemFocused,
       ]}
       accessibilityRole="tab"
       accessibilityState={{ selected: isActive }}
       accessibilityLabel={item.label}
     >
       {({ focused }) => {
-        const activeFocused = focused || isFocused;
+        const activeFocused = focused;
         const labelColor = activeFocused
           ? "#FFFFFF"
           : isActive
@@ -221,7 +216,6 @@ export const TvTopNav = React.memo<TvTopNavProps>(({
 }) => {
   const router = useRouter();
   const { typography, spacing } = useTvLayout();
-  const [logoutFocused, setLogoutFocused] = useState(false);
   const { handles, refFor } = useNodeHandles<TvTopNavRoute | "logout">();
   const lastReportedHandlesRef = useRef<TvTopNavHandles | null>(null);
 
@@ -270,8 +264,6 @@ export const TvTopNav = React.memo<TvTopNavProps>(({
     [onBeforeNavigate, activeRoute, router]
   );
 
-  const handleLogoutFocus = useCallback(() => setLogoutFocused(true), []);
-  const handleLogoutBlur = useCallback(() => setLogoutFocused(false), []);
 
   const hasLogout = Boolean(showLogout && onLogout);
 
@@ -363,17 +355,17 @@ export const TvTopNav = React.memo<TvTopNavProps>(({
             nextFocusUp={handles.logout}
             nextFocusDown={downTargetHandle}
             android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
-            onFocus={handleLogoutFocus}
-            onBlur={handleLogoutBlur}
+            
+            
             onPress={onLogout}
             style={({ focused }) => [
               styles.logoutButton,
-              (focused || logoutFocused) && styles.logoutButtonFocused,
+              focused && styles.logoutButtonFocused,
             ]}
             accessibilityLabel="登出"
           >
             {({ focused }) => {
-              const activeFocused = focused || logoutFocused;
+              const activeFocused = focused;
               return (
                 <>
                   <LogOut size={iconSize} color={activeFocused ? "#FFFFFF" : Colors.dark.textMuted} />
@@ -459,8 +451,9 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   navItemActive: {
-    backgroundColor: "rgba(0, 187, 94, 0.14)",
-    borderColor: "rgba(52, 211, 153, 0.28)",
+    // v19: active route is underline + green text only; green fill means focused.
+    backgroundColor: "transparent",
+    borderColor: "transparent",
   },
   navItemFocused: {
     backgroundColor: "rgba(0, 187, 94, 0.34)",

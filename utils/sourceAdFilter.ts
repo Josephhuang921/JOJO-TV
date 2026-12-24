@@ -17,12 +17,6 @@ export function isAdFilterFriendlySource(sourceName?: string | null): boolean {
   return FRIENDLY_KEYWORDS.some((kw) => normalized.includes(kw));
 }
 
-export function isMovieHeavenSource(sourceName?: string | null): boolean {
-  const normalized = normalizeSourceName(sourceName);
-  if (!normalized) return false;
-  return HARD_KEYWORDS.some((kw) => normalized.includes(kw));
-}
-
 export function getSourceAdFilterBadge(sourceName?: string | null): SourceAdFilterBadge {
   const normalized = normalizeSourceName(sourceName);
   if (!normalized) return null;

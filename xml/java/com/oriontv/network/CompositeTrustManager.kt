@@ -1,6 +1,9 @@
 package com.oriontv.network
 
 import android.content.Context
+import java.net.Socket
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.X509ExtendedTrustManager
 import android.util.Log
 import com.oriontv.R
 import java.security.KeyStore
@@ -27,7 +30,7 @@ import javax.net.ssl.X509TrustManager
 class CompositeTrustManager(
   private val systemTrustManager: X509TrustManager,
   private val customTrustManager: X509TrustManager?
-) : X509TrustManager {
+) : X509ExtendedTrustManager() {
 
   private val mergedAcceptedIssuers: Array<X509Certificate> = run {
     val combined = LinkedHashSet<X509Certificate>()
@@ -59,11 +62,70 @@ class CompositeTrustManager(
     return mergedAcceptedIssuers.clone()
   }
 
+  // v19: extended trust manager so host-aware checks are invoked by
+  // OkHttp/Conscrypt; fallback logic identical to the two-arg version.
+  @Throws(CertificateException::class)
+  override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+    checkServerTrustedInternal(chain, authType, (socket?.remoteSocketAddress as? java.net.InetSocketAddress)?.hostString)
+  }
+
+  @Throws(CertificateException::class)
+  override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+    checkServerTrustedInternal(chain, authType, engine?.peerHost)
+  }
+
+  @Throws(CertificateException::class)
+  override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
+    systemTrustManager.checkClientTrusted(chain as Array<X509Certificate>?, authType)
+  }
+
+  @Throws(CertificateException::class)
+  override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
+    systemTrustManager.checkClientTrusted(chain as Array<X509Certificate>?, authType)
+  }
+
+  @Throws(CertificateException::class)
+  private fun checkServerTrustedInternal(chain: Array<out X509Certificate>?, authType: String?, host: String?) {
+    try {
+      systemTrustManager.checkServerTrusted(chain as Array<X509Certificate>?, authType)
+    } catch (systemException: CertificateException) {
+      val custom = customTrustManager ?: run {
+        recordFailure(host, systemException)
+        throw systemException
+      }
+      try {
+        custom.checkServerTrusted(chain as Array<X509Certificate>?, authType)
+      } catch (_: CertificateException) {
+        recordFailure(host, systemException)
+        throw systemException
+      }
+    }
+  }
+
+  private fun recordFailure(host: String?, e: CertificateException) {
+    lastFailureHost = host
+    lastFailureType = e.javaClass.simpleName + ": " + (e.message ?: "")
+    Log.w(TAG, "checkServerTrusted failed host=$host type=${e.javaClass.simpleName}")
+  }
+
   companion object {
     private const val TAG = "CompositeTrustManager"
 
     @Volatile
     private var instance: CompositeTrustManager? = null
+    @Volatile var customRootsLoaded: Int = 0
+    @Volatile var loadError: String? = null
+    @Volatile var lastFailureHost: String? = null
+    @Volatile var lastFailureType: String? = null
+
+    @JvmStatic
+    fun getDiagnostics(): String {
+      val inst = instance
+      val issuers = try { inst?.getAcceptedIssuers()?.size ?: 0 } catch (_: Throwable) { 0 }
+      return "enabled=${inst != null};customRoots=$customRootsLoaded;acceptedIssuers=$issuers;" +
+        "loadError=${loadError ?: "none"};lastFailureHost=${lastFailureHost ?: "none"};" +
+        "lastFailure=${lastFailureType ?: "none"}"
+    }
 
     @JvmStatic
     fun getOrCreate(context: Context): CompositeTrustManager {
@@ -115,14 +177,17 @@ class CompositeTrustManager(
           }
         }
 
+        customRootsLoaded = certCount
         if (certCount == 0) {
+          loadError = "no custom CA certificates in res/raw"
           Log.w(TAG, "No custom CA certificates loaded from res/raw")
           null
         } else {
           loadTrustManager(keyStore)
         }
       } catch (t: Throwable) {
-        Log.w(TAG, "Failed to load custom trust anchors; falling back to system store only", t)
+        loadError = t.javaClass.simpleName + ": " + (t.message ?: "")
+        Log.e(TAG, "Failed to load custom trust anchors; falling back to system store only", t)
         null
       }
     }

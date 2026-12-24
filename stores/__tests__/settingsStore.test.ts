@@ -153,7 +153,7 @@ describe("settingsStore audioVolumeMode default & persistence", () => {
   });
 });
 
-describe("settingsStore v17 sourceHealthSortingEnabled & movieHeavenStripEnabled", () => {
+describe("settingsStore v17/v19 sourceHealthSortingEnabled & legacy movieHeavenStripEnabled auto-disable", () => {
   beforeEach(() => {
     mockStorage.clear();
     useSettingsStore.setState({
@@ -176,36 +176,106 @@ describe("settingsStore v17 sourceHealthSortingEnabled & movieHeavenStripEnabled
     await useSettingsStore.getState().loadSettings();
     expect(useSettingsStore.getState().sourceHealthSortingEnabled).toBe(true);
     expect(useSettingsStore.getState().movieHeavenStripEnabled).toBe(false);
+    expect((useSettingsStore.getState() as any).setMovieHeavenStripEnabled).toBeUndefined();
   });
 
-  it("persists setSourceHealthSortingEnabled and setMovieHeavenStripEnabled immediately", async () => {
+  it("persists setSourceHealthSortingEnabled immediately", async () => {
     useSettingsStore.getState().setSourceHealthSortingEnabled(false);
-    await Promise.resolve();
-    await Promise.resolve();
-    useSettingsStore.getState().setMovieHeavenStripEnabled(true);
     await Promise.resolve();
     await Promise.resolve();
 
     let persisted = JSON.parse(mockStorage.get("mytv_settings") || "{}");
     expect(persisted.sourceHealthSortingEnabled).toBe(false);
-    expect(persisted.movieHeavenStripEnabled).toBe(true);
 
     // Reload verifies persistence
-    useSettingsStore.setState({ sourceHealthSortingEnabled: true, movieHeavenStripEnabled: false });
+    useSettingsStore.setState({ sourceHealthSortingEnabled: true });
     await useSettingsStore.getState().loadSettings();
     expect(useSettingsStore.getState().sourceHealthSortingEnabled).toBe(false);
-    expect(useSettingsStore.getState().movieHeavenStripEnabled).toBe(true);
 
     useSettingsStore.getState().setSourceHealthSortingEnabled(true);
-    await Promise.resolve();
-    await Promise.resolve();
-    useSettingsStore.getState().setMovieHeavenStripEnabled(false);
     await Promise.resolve();
     await Promise.resolve();
 
     persisted = JSON.parse(mockStorage.get("mytv_settings") || "{}");
     expect(persisted.sourceHealthSortingEnabled).toBe(true);
+  });
+
+  it("auto-disables legacy movieHeavenStripEnabled=true on SettingsManager.get and loadSettings and writes back false without clobbering adFilterEnabled", async () => {
+    // Simulate upgraded user (v17/v18) who had opted into adFilter AND enabled movieHeavenStripEnabled
+    mockStorage.set(
+      "mytv_settings",
+      JSON.stringify({
+        apiBaseUrl: "https://luna.example.com",
+        adFilterEnabled: true,
+        adFilterV3OptIn: true,
+        sourceHealthSortingEnabled: false,
+        movieHeavenStripEnabled: true,
+      })
+    );
+
+    const loaded = await SettingsManager.get();
+    expect(loaded.movieHeavenStripEnabled).toBe(false);
+    expect(loaded.adFilterEnabled).toBe(true);
+    expect(loaded.adFilterV3OptIn).toBe(true);
+    expect(loaded.sourceHealthSortingEnabled).toBe(false);
+    expect(loaded.apiBaseUrl).toBe("https://luna.example.com");
+
+    const persistedAfterGet = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(persistedAfterGet.movieHeavenStripEnabled).toBe(false);
+    expect(persistedAfterGet.adFilterEnabled).toBe(true);
+    expect(persistedAfterGet.adFilterV3OptIn).toBe(true);
+
+    // Also verify loadSettings path with legacy true in storage and stale true in store memory
+    mockStorage.set(
+      "mytv_settings",
+      JSON.stringify({
+        apiBaseUrl: "https://luna.example.com",
+        adFilterEnabled: true,
+        adFilterV3OptIn: true,
+        movieHeavenStripEnabled: true,
+      })
+    );
+    useSettingsStore.setState({ movieHeavenStripEnabled: true });
+
+    await useSettingsStore.getState().loadSettings();
+    expect(useSettingsStore.getState().movieHeavenStripEnabled).toBe(false);
+    expect(useSettingsStore.getState().adFilterEnabled).toBe(true);
+
+    const persistedAfterLoad = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(persistedAfterLoad.movieHeavenStripEnabled).toBe(false);
+    expect(persistedAfterLoad.adFilterEnabled).toBe(true);
+  });
+
+  it("forces movieHeavenStripEnabled=false even when legacy v1/v2 adFilter migration also triggers or save attempts true", async () => {
+    mockStorage.set(
+      "mytv_settings",
+      JSON.stringify({
+        apiBaseUrl: "https://luna.example.com",
+        adFilterEnabled: true,
+        movieHeavenStripEnabled: true,
+      })
+    );
+
+    const loaded = await SettingsManager.get();
+    expect(loaded.adFilterEnabled).toBe(false);
+    expect(loaded.adFilterV3OptIn).toBe(false);
+    expect(loaded.movieHeavenStripEnabled).toBe(false);
+
+    const persisted = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(persisted.adFilterEnabled).toBe(false);
     expect(persisted.movieHeavenStripEnabled).toBe(false);
+
+    // Direct save attempt with movieHeavenStripEnabled: true must still write false
+    await SettingsManager.save({ movieHeavenStripEnabled: true });
+    const afterDirectSave = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(afterDirectSave.movieHeavenStripEnabled).toBe(false);
+
+    // saveSettings must also force false even if memory state was manually mutated
+    useSettingsStore.setState({ movieHeavenStripEnabled: true });
+    await useSettingsStore.getState().saveSettings();
+    expect(useSettingsStore.getState().movieHeavenStripEnabled).toBe(false);
+    const afterStoreSave = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(afterStoreSave.movieHeavenStripEnabled).toBe(false);
   });
 });
 
@@ -249,7 +319,7 @@ describe("settingsStore & SettingsManager v18 concurrency, safety, generation & 
       await Promise.all([
         SettingsManager.save({ adFilterEnabled: true, adFilterV3OptIn: true }),
         SettingsManager.save({ sourceHealthSortingEnabled: false }),
-        SettingsManager.save({ movieHeavenStripEnabled: true }),
+        SettingsManager.save({ remoteInputEnabled: true }),
         SettingsManager.save({ m3uUrl: "https://iptv.example.com/first.m3u" }),
         SettingsManager.save({ m3uUrl: "https://iptv.example.com/second.m3u" }),
       ]);
@@ -261,7 +331,8 @@ describe("settingsStore & SettingsManager v18 concurrency, safety, generation & 
     expect(persisted.apiBaseUrl).toBe("https://luna.example.com");
     expect(persisted.adFilterEnabled).toBe(true);
     expect(persisted.sourceHealthSortingEnabled).toBe(false);
-    expect(persisted.movieHeavenStripEnabled).toBe(true);
+    expect(persisted.remoteInputEnabled).toBe(true);
+    expect(persisted.movieHeavenStripEnabled).toBe(false);
     // Strict call order preserved
     expect(persisted.m3uUrl).toBe("https://iptv.example.com/second.m3u");
   });
@@ -284,11 +355,12 @@ describe("settingsStore & SettingsManager v18 concurrency, safety, generation & 
 
     // Subsequent save after transient failure still works (queue not poisoned)
     await expect(
-      SettingsManager.save({ movieHeavenStripEnabled: true })
+      SettingsManager.save({ remoteInputEnabled: true })
     ).resolves.toBeUndefined();
     const afterRecovery = JSON.parse(mockStorage.get("mytv_settings") || "{}");
     expect(afterRecovery.apiBaseUrl).toBe("https://precious.example.com");
-    expect(afterRecovery.movieHeavenStripEnabled).toBe(true);
+    expect(afterRecovery.remoteInputEnabled).toBe(true);
+    expect(afterRecovery.movieHeavenStripEnabled).toBe(false);
 
     // Case 2: Corrupted JSON in storage -> save aborts without overwriting
     mockStorage.set("mytv_settings", "{corrupted_json");

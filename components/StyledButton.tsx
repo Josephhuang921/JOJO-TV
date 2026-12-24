@@ -163,7 +163,7 @@ export const StyledButton = forwardRef<View, StyledButtonProps>(
         <Pressable
           {...rest}
           disabled={disabled}
-          focusable={focusable !== false && !disabled}
+          focusable={focusable !== false && (Platform.isTV || !disabled)}
           android_ripple={Platform.isTV || deviceType !== "tv" ? TRANSPARENT_RIPPLE : TV_LINK_RIPPLE}
           ref={ref}
           onFocus={handleFocus}
@@ -172,7 +172,7 @@ export const StyledButton = forwardRef<View, StyledButtonProps>(
             baseStyles.button,
             vStyles.button,
             isSelected && (vStyles.selectedButton ?? baseStyles.selectedButton),
-            (focused || isFocused) && (vStyles.focusedButton ?? baseStyles.focusedButton),
+            focused && (vStyles.focusedButton ?? baseStyles.focusedButton),
           ]}
         >
           {text ? (

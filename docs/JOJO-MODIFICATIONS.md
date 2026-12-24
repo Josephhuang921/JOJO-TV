@@ -1126,3 +1126,10 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 5. remoteInputEnabled：新裝預設關；已開啟者設定保留、設定頁可開關。
 6. 手機列表 windowing 快速滑動、detail 多集分組、PlayerControls 進度更新不卡。
 - **APK 資訊（監督者補）**：Gradle assembleRelease BUILD SUCCESSFUL 7m10s。APK JOJO-TV-v18.apk 66,330,677 bytes、com.oriontv、versionCode 18、versionName 1.3.14、簽名 SHA-256 fac61745… 與 v17 相同；Manifest 含 WAKE_LOCK/usesCleartextTraffic/networkSecurityConfig，resources 含 raw/certum_trusted_network_ca、raw/certum_trusted_root_ca、raw/isrg_root_x1、xml/network_security_config。已上傳 gdrive「TV APK」（rclone 清單大小相符）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v18.apk（HEAD 200、Content-Length 相符）。
+
+## v19（2026-12-24 緊急修復 v18 真機迴歸）
+- 設定頁：焦點移動主動 scrollTo section、儲存鈕無變更也可聚焦；頂欄 active 只底線+綠字、focused 才綠底，移除本地 isFocused 殘留高亮（TvTopNav/StyledButton 信任 Pressable focused）。
+- ffzy SSL：CompositeTrustManager 改 extends X509TrustManagerExtensions（host 版 checkServerTrusted，系統先、自訂後，皆失敗拋原例外，不 trust-all）；診斷可見化（TrustDiagnosticsSection + ffzy TLS 自檢 + AudioVolumeModule.getTrustDiagnostics bridge）。
+- 電影天堂實驗模式移除：刪 DISCONTINUITY 標記在 ExoPlayer 卡頓、實驗失敗；舊設定開啟者升級強制關閉。
+- seek：累加基準（lastSeekTarget）+ seek 前 getStatusAsync 取即時位置；本機代理 URL normalize 忽略 query，避免 status guard 凍結位置。
+- versionCode 19。

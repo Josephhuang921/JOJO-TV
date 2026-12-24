@@ -170,6 +170,17 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   @ReactMethod
+  fun getTrustDiagnostics(promise: Promise) {
+    try {
+      // Ensure the composite manager exists so diagnostics reflect real state.
+      com.oriontv.network.CompositeTrustManager.getOrCreate(reactApplicationContext)
+      promise.resolve(com.oriontv.network.CompositeTrustManager.getDiagnostics())
+    } catch (t: Throwable) {
+      promise.resolve("enabled=false;loadError=" + t.javaClass.simpleName)
+    }
+  }
+
+  @ReactMethod
   fun release(promise: Promise) {
     val mySeq = commandSeq.incrementAndGet()
     try {

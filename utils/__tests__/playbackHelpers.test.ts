@@ -98,6 +98,10 @@ describe("playbackHelpers", () => {
       expect(normalizePlayableUri("   ")).toBeNull();
       expect(normalizePlayableUri(undefined)).toBeNull();
       expect(normalizePlayableUri(null)).toBeNull();
+      // v19 local proxy: query token differences must not freeze status updates
+      expect(normalizePlayableUri("http://127.0.0.1:12346/adfilter/1/a.m3u8?token=x")).toBe(
+        normalizePlayableUri("http://127.0.0.1:12346/adfilter/1/a.m3u8")
+      );
     });
   });
 

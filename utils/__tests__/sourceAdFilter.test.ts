@@ -1,7 +1,7 @@
+import * as sourceAdFilter from "../sourceAdFilter";
 import {
   getSourceAdFilterBadge,
   isAdFilterFriendlySource,
-  isMovieHeavenSource,
 } from "../sourceAdFilter";
 
 describe("sourceAdFilter", () => {
@@ -17,13 +17,11 @@ describe("sourceAdFilter", () => {
     expect(getSourceAdFilterBadge("ikun")).toBe("可去廣告");
   });
 
-  it("classifies hard-to-filter sources and movie heaven matcher", () => {
+  it("classifies hard-to-filter sources and removes experimental isMovieHeavenSource export", () => {
     expect(isAdFilterFriendlySource("电影天堂")).toBe(false);
-    expect(isMovieHeavenSource("电影天堂资源")).toBe(true);
-    expect(isMovieHeavenSource("電影天堂")).toBe(true);
-    expect(isMovieHeavenSource("量子资源")).toBe(false);
     expect(getSourceAdFilterBadge("电影天堂资源")).toBe("廣告難去除");
     expect(getSourceAdFilterBadge("電影天堂")).toBe("廣告難去除");
+    expect((sourceAdFilter as any).isMovieHeavenSource).toBeUndefined();
   });
 
   it("returns null / false for unknown or empty source names", () => {

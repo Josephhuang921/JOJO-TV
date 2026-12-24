@@ -215,13 +215,7 @@ function PlayScreenInner() {
       return;
     }
 
-    if ((adFilterStatus.discontinuityStripped ?? 0) > 0) {
-      Toast.show({
-        type: "info",
-        text1: `實驗模式：已移除 ${adFilterStatus.discontinuityStripped} 個分段標記`,
-        visibilityTime: 2500,
-      });
-    } else if (adFilterStatus.filtered && adFilterStatus.removedBlocks > 0) {
+    if (adFilterStatus.filtered && adFilterStatus.removedBlocks > 0) {
       Toast.show({
         type: "success",
         text1: `已去廣告 ${adFilterStatus.removedBlocks} 段`,

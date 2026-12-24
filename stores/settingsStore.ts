@@ -59,6 +59,7 @@ interface SettingsState {
   adFilterEnabled: boolean;
   adFilterV3OptIn: boolean;
   sourceHealthSortingEnabled: boolean;
+  /** @deprecated v19 已移除電影天堂實驗模式（ExoPlayer 卡頓），強制恆為 false，供平行批次清理前過渡相容。 */
   movieHeavenStripEnabled: boolean;
   audioVolumeMode: AudioVolumeMode;
   audioVolumeEffectStatus: string | null;
@@ -80,7 +81,6 @@ interface SettingsState {
   setRemoteInputEnabled: (enabled: boolean) => void;
   setAdFilterEnabled: (enabled: boolean) => void;
   setSourceHealthSortingEnabled: (enabled: boolean) => void;
-  setMovieHeavenStripEnabled: (enabled: boolean) => void;
   setAudioVolumeMode: (mode: AudioVolumeMode) => void;
   setAudioVolumeEffectStatus: (status: string | null) => void;
   saveSettings: () => Promise<void>;
@@ -111,6 +111,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   },
   loadSettings: async () => {
     const settings = await SettingsManager.get();
+    if (settings.movieHeavenStripEnabled === true) {
+      SettingsManager.save({ movieHeavenStripEnabled: false }).catch((error) =>
+        logger.info("Failed to reset legacy movieHeavenStripEnabled:", error)
+      );
+    }
     set({
       apiBaseUrl: settings.apiBaseUrl,
       m3uUrl: settings.m3uUrl,
@@ -118,7 +123,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       adFilterEnabled: settings.adFilterV3OptIn === true && settings.adFilterEnabled === true,
       adFilterV3OptIn: settings.adFilterV3OptIn === true,
       sourceHealthSortingEnabled: settings.sourceHealthSortingEnabled !== false,
-      movieHeavenStripEnabled: settings.movieHeavenStripEnabled === true,
+      movieHeavenStripEnabled: false,
       audioVolumeMode: normalizeAudioVolumeMode(settings.audioVolumeMode),
       videoSource: settings.videoSource || {
         enabledAll: true,
@@ -208,13 +213,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       logger.info("Failed to persist sourceHealthSortingEnabled:", error)
     );
   },
-  setMovieHeavenStripEnabled: (enabled) => {
-    set({ movieHeavenStripEnabled: enabled });
-    // 電影天堂實驗模式開關點擊即持久化，不依賴設定頁「儲存設定」按鈕
-    SettingsManager.save({ movieHeavenStripEnabled: enabled }).catch((error) =>
-      logger.info("Failed to persist movieHeavenStripEnabled:", error)
-    );
-  },
   setAudioVolumeMode: (mode) => {
     const normalized = normalizeAudioVolumeMode(mode);
     set({ audioVolumeMode: normalized });
@@ -233,7 +231,6 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       adFilterEnabled,
       adFilterV3OptIn,
       sourceHealthSortingEnabled,
-      movieHeavenStripEnabled,
       audioVolumeMode,
       videoSource,
     } = get();
@@ -267,7 +264,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       adFilterEnabled,
       adFilterV3OptIn,
       sourceHealthSortingEnabled,
-      movieHeavenStripEnabled,
+      movieHeavenStripEnabled: false,
       audioVolumeMode: normalizeAudioVolumeMode(audioVolumeMode),
       videoSource,
     });
@@ -277,7 +274,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     api.setBaseUrl(processedApiBaseUrl);
     if (processedApiBaseUrl) {
       // Also update the URL in the state so the input field shows the processed URL
-      set({ isModalVisible: false, apiBaseUrl: processedApiBaseUrl });
+      set({ isModalVisible: false, apiBaseUrl: processedApiBaseUrl, movieHeavenStripEnabled: false });
       await get().fetchServerConfig();
     } else {
       serverConfigGeneration += 1;
@@ -285,6 +282,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       set({
         isModalVisible: false,
         apiBaseUrl: "",
+        movieHeavenStripEnabled: false,
         serverConfig: null,
         serverConfigError: null,
         serverConfigUrl: null,

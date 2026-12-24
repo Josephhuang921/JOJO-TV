@@ -46,6 +46,7 @@ export interface AppSettings {
   /** v3 一次性遷移旗標：使用者在 v3 手動開啟廣告過濾後才為 true，否則一律關閉。 */
   adFilterV3OptIn?: boolean;
   sourceHealthSortingEnabled?: boolean;
+  /** @deprecated v19 已移除電影天堂實驗模式（ExoPlayer 卡頓），強制恆為 false，保留欄位僅供舊設定遷移回寫關閉。 */
   movieHeavenStripEnabled?: boolean;
   audioVolumeMode?: AudioVolumeMode;
   videoSource: {
@@ -383,11 +384,16 @@ export class SettingsManager {
 
   private static parseSettingsDataStrict(data: string | null | undefined): {
     settings: AppSettings;
-    needsMigrationWrite: boolean;
+    needsAdFilterMigration: boolean;
+    needsMovieHeavenMigration: boolean;
   } {
     const defaultSettings = this.createDefaultSettings();
     if (data === null || data === undefined) {
-      return { settings: defaultSettings, needsMigrationWrite: false };
+      return {
+        settings: defaultSettings,
+        needsAdFilterMigration: false,
+        needsMovieHeavenMigration: false,
+      };
     }
     const parsed = JSON.parse(data);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -395,6 +401,8 @@ export class SettingsManager {
     }
     const optedIn = parsed.adFilterV3OptIn === true;
     const effectiveAdFilterEnabled = optedIn ? parsed.adFilterEnabled === true : false;
+    const needsAdFilterMigration = !optedIn && parsed.adFilterEnabled === true;
+    const needsMovieHeavenMigration = Boolean(parsed.movieHeavenStripEnabled);
     const result: AppSettings = {
       ...defaultSettings,
       ...parsed,
@@ -402,22 +410,38 @@ export class SettingsManager {
       adFilterEnabled: effectiveAdFilterEnabled,
       adFilterV3OptIn: optedIn,
       sourceHealthSortingEnabled: parsed.sourceHealthSortingEnabled !== false,
-      movieHeavenStripEnabled: parsed.movieHeavenStripEnabled === true,
+      movieHeavenStripEnabled: false,
       audioVolumeMode: normalizeAudioVolumeMode(parsed.audioVolumeMode),
     };
     return {
       settings: result,
-      needsMigrationWrite: !optedIn && parsed.adFilterEnabled === true,
+      needsAdFilterMigration,
+      needsMovieHeavenMigration,
     };
   }
 
   static async get(): Promise<AppSettings> {
     try {
       const data = await AsyncStorage.getItem(STORAGE_KEYS.SETTINGS);
-      const { settings, needsMigrationWrite } = this.parseSettingsDataStrict(data);
-      // 一次性遷移：舊版 v1/v2 曾存 adFilterEnabled=true 但尚未 opt-in，回寫關閉以免重複判定
-      if (needsMigrationWrite) {
-        await this.save({ adFilterEnabled: false, adFilterV3OptIn: false });
+      const { settings, needsAdFilterMigration, needsMovieHeavenMigration } =
+        this.parseSettingsDataStrict(data);
+      // 一次性遷移：
+      // 1) 舊版 v1/v2 曾存 adFilterEnabled=true 但尚未 opt-in，回寫關閉以免重複判定
+      // 2) 舊版 v17/v18 曾開 movieHeavenStripEnabled=true，升級 v19 後強制回寫關閉（保留 adFilterEnabled）
+      const migrationPatch: Partial<AppSettings> = {};
+      if (needsAdFilterMigration) {
+        migrationPatch.adFilterEnabled = false;
+        migrationPatch.adFilterV3OptIn = false;
+      }
+      if (needsMovieHeavenMigration) {
+        migrationPatch.movieHeavenStripEnabled = false;
+      }
+      if (Object.keys(migrationPatch).length > 0) {
+        try {
+          await this.save(migrationPatch);
+        } catch (saveError) {
+          logger.info("Failed to persist migrated settings:", saveError);
+        }
       }
       return settings;
     } catch (error) {
@@ -437,7 +461,11 @@ export class SettingsManager {
       // 嚴格讀取舊設定：若底層讀取或解析失敗，直接中止不寫入，避免將既有設定洗成預設值
       const data = await AsyncStorage.getItem(STORAGE_KEYS.SETTINGS);
       const { settings: currentSettings } = this.parseSettingsDataStrict(data);
-      const updatedSettings = { ...currentSettings, ...settings };
+      const updatedSettings: AppSettings = {
+        ...currentSettings,
+        ...settings,
+        movieHeavenStripEnabled: false,
+      };
       await AsyncStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(updatedSettings));
     } finally {
       const next = this.writeWaiters.shift();

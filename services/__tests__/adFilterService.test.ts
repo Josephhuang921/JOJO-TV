@@ -576,5 +576,43 @@ describe("adFilterService", () => {
       expect(timestamps[1] - timestamps[0]).toBeGreaterThanOrEqual(15);
       expect(timestamps[2] - timestamps[1]).toBeGreaterThanOrEqual(30);
     });
+
+    it("ignores stripDiscontinuity: true in v19 and falls back to original URL unchanged when Rule 1-4 removes 0 blocks", async () => {
+      const rawUrl = "https://cdn.example.com/dytt/index.m3u8";
+      const playlistNoRuleMatch = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXTINF:10.0,\nmain/s0.ts",
+        "#EXTINF:10.0,\nmain/s1.ts",
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.0,\nother/s0.ts",
+        "#EXTINF:10.0,\nother/s1.ts",
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.0,\nmain/s2.ts",
+        "#EXTINF:10.0,\nmain/s3.ts",
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      jest.spyOn(global, "fetch" as any).mockResolvedValue({
+        ok: true,
+        status: 200,
+        url: rawUrl,
+        text: async () => playlistNoRuleMatch,
+      });
+
+      const res = await adFilterService.resolvePlayableUrl(rawUrl, {
+        enabled: true,
+        stripDiscontinuity: true,
+        selfCheck: async () => true,
+      });
+
+      expect(res.filtered).toBe(false);
+      expect(res.reason).toBe("unchanged");
+      expect(res.url).toBe(rawUrl);
+      expect(res.stats?.removedBlocks).toBe(0);
+      expect((res.stats as any)?.discontinuityStripped).toBeUndefined();
+      expect(adFilterService.getCacheSize()).toBe(0);
+    });
   });
 });
