@@ -1330,3 +1330,68 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 1. 手機版首頁／搜尋／收藏捲動流暢度與海報佔位圖顯示。
 2. 手機版底部 Tab 切換（無頁面重複堆疊）與膠囊選中態視覺。
 3. 確認 TV 端既有焦點鏈、seek、設定頁捲動無迴歸（待後續建置上機）。
+
+---
+
+## v26（2026-12-25）TV 邊界對齊（縮小 safe margin）與來源聚合／逾時／錯誤分類修復
+
+> 本輪僅修改程式碼、測試與文件；**未建置 APK、未上傳、未推 GitHub、未 bump `versionCode`、未 commit**。焦點鏈核心、seek、設定頁捲動、廣告過濾預設關、自動更新關均未更動；`TvSafeArea` 非 TV passthrough 未更動。
+
+### 一、TV 邊界對齊（縮小 safe margin）
+- **問題**：JOJO 回報 TV 版上方與左方未對齊螢幕邊界、畫面感覺被縮小。原 `constants/TvLayout.ts` 設定 `ratio h 0.04 / v 0.035`、`bounds h[24,96] v[16,54]`，導致 960x540 機上盒四周留白過寬。
+- **修改**：
+  - `constants/TvLayout.ts`：`TV_SAFE_MARGIN_RATIO` 調整為 `{ horizontal: 0.025, vertical: 0.025 }`；`TV_SAFE_MARGIN_BOUNDS` 調整為 `{ horizontal: { min: 16, max: 64 }, vertical: { min: 12, max: 36 } }`；左右一致、上下一致。
+  - 內距 `gridPaddingH` 維持原值（960x540 為 `12dp`、1280x720 為 `13dp`、1920x1080 為 `16dp`），大於卡片 `scale 1.06` 放大單側溢出量（約 `3.4–6.8dp`），確保焦點外框與放大不被裁切；可用內容寬度增加（960x540 +28dp、1280x720 +38dp、1920x1080 +58dp），頂欄 `TvTopNav` 時鐘／登出空間更充裕不溢出。
+  - `constants/__tests__/TvLayout.test.ts`：同步更新三種解析度與上下限 clamp 期望值，並新增斷言確保 960x540 邊距符合目標及 `gridPaddingH` 足夠容納 `1.06` 焦點放大不裁切。
+
+| 解析度（dp） | 調整前 左右 / 上下 | 調整後 左右 / 上下 | 內容寬度變化 |
+| --- | --- | --- | --- |
+| 960 × 540（機上盒） | 38 / 19 | **24 / 14** | 884 → 912（+28） |
+| 1280 × 720 | 51 / 25 | **32 / 18** | 1178 → 1216（+38） |
+| 1920 × 1080 | 77 / 38 | **48 / 27** | 1766 → 1824（+58） |
+| 400 × 300（下限 clamp） | 24 / 16 | **16 / 12** | — |
+| 3840 × 2160（上限 clamp） | 96 / 54 | **64 / 36** | — |
+
+### 二、來源聚合診斷與修復
+- **LunaTV API 實測抽樣**：本機容器 `moontv-core:3002` 之 `/api/server-config` 回 200（`LUNA TV` / `kvrocks` / `Version 100.1.3`），但 `/api/search/resources`、`/api/search`、`/api/search/one` 皆回 **401 Unauthorized**（依規定不探測/不讀取憑證），故本次以程式碼路徑分析與單元測試驗證為主。
+- **診斷根因**：
+  1. `stores/detailStore.ts` 標準搜尋無並發上限與單一來源逾時保護，且會等待所有來源及最長 4 秒的 m3u8 解析度探測完成才更新可用來源。
+  2. `services/api.ts` 與 `detailStore.ts` 使用嚴格 `item.title === query` 過濾，空白/全形標點/大小寫差異會誤丟可用來源。
+  3. `preferredSource` 模式下，`detailStore.init()` 仍等待背景 `api.searchVideos()` 完成（無 `signal`、無逾時）；偏好源失敗時若 `/api/search` 回空，未退回逐源搜尋。
+  4. 錯誤訊息未區分逾時/網路錯誤/401/無結果/部分失敗（且為簡體中文），`app/detail.tsx` 錯誤頁缺少「重試」按鈕，也未同步顯示失效標籤。
+  5. 健康排序 `sortBySourceHealth` 與 `getNextAvailableSource` 不會移除來源（僅排序與自動換源暫時略過 10 分鐘內失敗源），`SourceSelectionModal` 亦無 `disabled`，手動選源不被阻擋。
+- **修法**：
+  - `services/api.ts`：新增 `normalizeTitleForMatch()`（去頭尾與多餘空白、全形標點轉半形、不分大小寫），套用於 `searchVideo`；`searchVideos` 補上可選 `signal?: AbortSignal`。
+  - `stores/detailStore.ts`：
+    - 新增並發上限 `SOURCE_SEARCH_CONCURRENCY = 5`、單源逾時 `10_000ms`、聚合搜尋逾時 `12_000ms`、瞬時網路錯誤自動重試一次（200ms 延遲；逾時/401/取消不重試）。
+    - 來源一到達即先行合併（僅先等本機 `loadSourceHealth()`），m3u8 解析度改為背景非阻塞回填；手動選源（`isDetailUserSelected`）不被後到來源覆寫；預設 `detail` 優先選有集數的來源。
+    - `preferredSource` 成功時立即結束 `loading` 並於背景合併其他來源（以 `allSourcesLoaded` 標示）；失敗或回空時先試 `/api/search`（帶逾時），仍無結果且非 401 則退回逐源搜尋。
+    - 新增錯誤分類與繁體中文訊息（`no_enabled_sources` / `timeout` / `network` / `unauthorized` / `partial_error` / `no_results` / `unknown`）及 `errorReason` / `searchStats`；有任一可用來源時不因部分來源逾時或錯誤報整體失敗。
+  - `app/detail.tsx`：錯誤頁（TV/手機/平板）顯示具體錯誤原因並新增「重試」按鈕；來源清單同步顯示「失效」/「曾失敗」標籤（不設 `disabled`，手動選源不受阻擋）。
+- **新增測試**：`stores/__tests__/detailStore.test.ts` 新增 6 條測試涵蓋背景後到合併不覆寫手動選源、部分逾時仍保留可用源、全部失敗原因分類、並發上限控制與標題正規化。
+
+### 三、找不到源時自動擴大搜尋（v26 補完）
+- **新增 `services/searchVariants.ts`**：純 TypeScript、無 RN 相依之查詢變體產生器（精簡雙向簡繁對照表 598 對影視常見字，無冗餘字典、排除 `台/后/干/里` 等易歧義字）：
+  1. 原名（`trim`）
+  2. 去季/集後綴（`第X季`、`第X部`、`第X集`、`Season X`、`SXX`、`SXXEYY`、`EPxx`、`Part X`，含括號型與裸後綴）
+  3. 去括號副標與多餘空白/標點
+  4. 對以上各層依序產生簡體／繁體雙向轉換
+  - 全程以 `normalizeTitleForMatch` 去重、跳過空字串，並設預設上限 `DEFAULT_MAX_SEARCH_VARIANTS = 8`。
+- **`stores/detailStore.ts`**：
+  - 僅在 `reason === "no_results"`（且非 `401 unauthorized`、非 `timeout`、非 `no_enabled_sources`）時啟動 `runExpandedVariantSearch`，涵蓋標準搜尋與 `preferredSource` 退回兩條路徑。
+  - 上限與逾時：`EXPANDED_SEARCH_MAX_VARIANTS = 8`（原名除外最多 7 個變體）、`EXPANDED_SEARCH_TIMEOUT_MS = 20_000` 總時間預算；尊重 `AbortSignal`；任一變體回 `401` 立即中止並回報 `unauthorized`。
+  - 每個變體先試 `api.searchVideos(variant)`，無可用劇集源時再重用已快取的 `enabledResources` 逐源搜尋 `api.searchVideo(variant)`（沿用並發上限與逾時保護）。
+  - 找到可用源（含 `episodes.length > 0`）即停止擴大；全程合併去重（依 `source`）、健康排序、不覆寫手動已選（`isDetailUserSelected`）；新增 `expandedQuery` 記錄命中變體。
+  - 只有全部變體用盡或逾時仍無結果才回報 `no_results`。
+- **搜尋頁評估與決定（`app/search.tsx`）**：
+  - 評估結果：**適用且已一併套用**（低風險、僅 ~30 行、不動任何 TV 焦點鏈或佈局）。搜尋頁原本僅打一次 `api.searchVideos(term)`，使用者輸入繁體或帶季數片名時容易回空。
+  - 做法：原詞回空時依序嘗試 `generateSearchVariants(term, { maxVariants: 5 }).slice(1)`（預算 `12_000ms`，加上 `searchRequestIdRef` 防過期回應覆寫）；命中即停止並保留原詞作為歷史與快照鍵，結果數提示「已自動改以『…』擴大搜尋」；網路/401 錯誤直接中止並顯示重試。
+- **新增測試**：
+  - `services/__tests__/searchVariants.test.ts`（8 條）：字典完整性（無重複/無同字/精簡規模）、去季集/括號/標點、簡繁雙向、去重、上限、空輸入。
+  - `stores/__tests__/detailStore.test.ts`（新增 7 條）：`no_results` 擴大命中即停、逐源退回合併與健康排序、401/逾時/無啟用源不擴大、變體遇 401 立即中止、空集數跨變體合併補齊、全失敗才報錯與時間預算中止、`preferredSource` 退回路徑擴大。
+
+### 待真機驗證（v26）
+1. 960x540 機上盒目視確認左/右 24dp、上/下 14dp 是否貼齊邊界且無 overscan 切邊；頂欄 `TvTopNav` 時鐘/登出與左側分類列不溢出；卡片聚焦放大（1.06）與邊框完整不被裁切。
+2. 確認先前「找不到源／顯示錯誤」的影片能更快顯示可用源，並持續背景合併其餘來源；全失敗時錯誤訊息能具體呈現原因且「重試」可重新觸發。
+3. 確認「失效」/「曾失敗」標籤的來源在詳情頁與換源彈窗皆仍可手動點擊切換；手機/平板版面與捲動無迴歸。
+4. 實機測試繁體片名或帶「第X季／（副標）」片名於詳情頁與搜尋頁是否能自動擴大搜尋並順利命中片源。

@@ -9,13 +9,13 @@
  */
 
 export const TV_SAFE_MARGIN_RATIO = {
-  horizontal: 0.04,
-  vertical: 0.035,
+  horizontal: 0.025,
+  vertical: 0.025,
 } as const;
 
 export const TV_SAFE_MARGIN_BOUNDS = {
-  horizontal: { min: 24, max: 96 },
-  vertical: { min: 16, max: 54 },
+  horizontal: { min: 16, max: 64 },
+  vertical: { min: 12, max: 36 },
 } as const;
 
 export const TV_POSTER_COLUMNS = 6;
@@ -116,8 +116,8 @@ export const clamp = (value: number, min: number, max: number): number => {
 
 /**
  * Compute TV overscan-safe margins:
- * - Left/right: ~4% of viewport width, clamped to [24, 96]
- * - Top/bottom: ~3.5% of viewport height, clamped to [16, 54]
+ * - Left/right: ~2.5% of viewport width, clamped to [16, 64]
+ * - Top/bottom: ~2.5% of viewport height, clamped to [12, 36]
  */
 export function computeTvSafeMargins(screenWidth: number, screenHeight: number): TvSafeMargins {
   const safeW = Number.isFinite(screenWidth) && screenWidth > 0 ? screenWidth : 1920;

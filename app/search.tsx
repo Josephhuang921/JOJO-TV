@@ -5,6 +5,7 @@ import { ThemedText } from "@/components/ThemedText";
 import VideoCard from "@/components/VideoCard";
 import VideoLoadingAnimation from "@/components/VideoLoadingAnimation";
 import { api, SearchResult } from "@/services/api";
+import { generateSearchVariants } from "@/services/searchVariants";
 import { SearchHistoryManager } from "@/services/storage";
 import { Search, QrCode, X } from "lucide-react-native";
 import { StyledButton } from "@/components/StyledButton";
@@ -29,6 +30,8 @@ import Logger from '@/utils/Logger';
 
 const logger = Logger.withTag('SearchScreen');
 const SEARCH_RESTORE_KEY = "search:results";
+const SEARCH_EXPAND_MAX_VARIANTS = 5;
+const SEARCH_EXPAND_TIMEOUT_MS = 12_000;
 
 function SearchScreenInner() {
   const initialSnapshot = useListStateStore.getState().searchSnapshot;
@@ -38,6 +41,8 @@ function SearchScreenInner() {
   const [error, setError] = useState<string | null>(null);
   const [errorKind, setErrorKind] = useState<"empty" | "error" | null>(null);
   const [lastSearchedTerm, setLastSearchedTerm] = useState(initialSnapshot.keyword);
+  const [expandedFromTerm, setExpandedFromTerm] = useState<string | null>(null);
+  const searchRequestIdRef = useRef(0);
   const [searchHistory, setSearchHistory] = useState<string[]>([]);
   const [focusRestoreSignal, setFocusRestoreSignal] = useState(0);
   const textInputRef = useRef<TextInput>(null);
@@ -105,15 +110,43 @@ function SearchScreenInner() {
       setKeyword(term);
     }
     setLastSearchedTerm(term);
+    setExpandedFromTerm(null);
+    const requestId = ++searchRequestIdRef.current;
     Keyboard.dismiss();
     setLoading(true);
     setError(null);
     setErrorKind(null);
     try {
       const response = await api.searchVideos(term);
-      const safeResults = Array.isArray(response?.results) ? response.results : [];
+      if (requestId !== searchRequestIdRef.current) return;
+      let safeResults = Array.isArray(response?.results) ? response.results : [];
+      let matchedVariant: string | null = null;
+
+      if (safeResults.length === 0) {
+        const fallbackVariants = generateSearchVariants(term, {
+          maxVariants: SEARCH_EXPAND_MAX_VARIANTS,
+        }).slice(1);
+        const deadline = Date.now() + SEARCH_EXPAND_TIMEOUT_MS;
+        for (const variant of fallbackVariants) {
+          if (requestId !== searchRequestIdRef.current || Date.now() >= deadline) break;
+          const variantResponse = await api.searchVideos(variant);
+          if (requestId !== searchRequestIdRef.current) return;
+          const variantResults = Array.isArray(variantResponse?.results)
+            ? variantResponse.results
+            : [];
+          if (variantResults.length > 0) {
+            safeResults = variantResults;
+            matchedVariant = variant;
+            break;
+          }
+        }
+      }
+
+      if (requestId !== searchRequestIdRef.current) return;
+
       if (safeResults.length > 0) {
         setResults(safeResults);
+        setExpandedFromTerm(matchedVariant);
         useListStateStore.getState().saveSearchSnapshot(term, safeResults);
         useListStateStore.getState().clearListState(SEARCH_RESTORE_KEY);
         try {
@@ -124,16 +157,21 @@ function SearchScreenInner() {
         }
       } else {
         setResults([]);
+        setExpandedFromTerm(null);
         useListStateStore.getState().saveSearchSnapshot(term, []);
         setError("沒有找到相關內容");
         setErrorKind("empty");
       }
     } catch (err) {
+      if (requestId !== searchRequestIdRef.current) return;
+      setExpandedFromTerm(null);
       setError("搜尋失敗，請檢查網路後重試");
       setErrorKind("error");
       logger.info("Search failed:", err);
     } finally {
-      setLoading(false);
+      if (requestId === searchRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -344,7 +382,9 @@ function SearchScreenInner() {
         <>
           {results.length > 0 && (
             <ThemedText style={dynamicStyles.resultCountText}>
-              找到 {results.length} 筆結果
+              {expandedFromTerm
+                ? `找到 ${results.length} 筆結果（已自動改以「${expandedFromTerm}」擴大搜尋）`
+                : `找到 ${results.length} 筆結果`}
             </ThemedText>
           )}
           <CustomScrollView
@@ -503,7 +543,11 @@ function SearchScreenInner() {
             </View>
           ) : (
             <>
-              <Text style={mobileSearchStyles.resultCount}>找到 {results.length} 筆結果</Text>
+              <Text style={mobileSearchStyles.resultCount}>
+                {expandedFromTerm
+                  ? `找到 ${results.length} 筆結果（已自動改以「${expandedFromTerm}」擴大搜尋）`
+                  : `找到 ${results.length} 筆結果`}
+              </Text>
               <CustomScrollView
                 data={results}
                 renderItem={renderItem}

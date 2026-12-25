@@ -13,13 +13,17 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
   },
 }));
 
-jest.mock("@/services/api", () => ({
-  api: {
-    searchVideo: jest.fn(async () => ({ results: [] })),
-    searchVideos: jest.fn(async () => ({ results: [] })),
-    getResources: jest.fn(async () => []),
-  },
-}));
+jest.mock("@/services/api", () => {
+  const actual = jest.requireActual("@/services/api");
+  return {
+    ...actual,
+    api: {
+      searchVideo: jest.fn(async () => ({ results: [] })),
+      searchVideos: jest.fn(async () => ({ results: [] })),
+      getResources: jest.fn(async () => []),
+    },
+  };
+});
 
 jest.mock("@/services/m3u8", () => ({
   getResolutionFromM3U8: jest.fn(async () => null),
@@ -40,7 +44,7 @@ jest.mock("@/services/storage", () => ({
   },
 }));
 
-import { api } from "@/services/api";
+import { api, normalizeTitleForMatch } from "@/services/api";
 import { useSettingsStore } from "@/stores/settingsStore";
 import {
   _resetSourceHealthMemoryCache,
@@ -48,7 +52,12 @@ import {
   recordSourceSuccess,
 } from "@/services/sourceHealth";
 import useDetailStore, {
+  EXPANDED_SEARCH_MAX_VARIANTS,
+  EXPANDED_SEARCH_TIMEOUT_MS,
   FAILED_SOURCE_ACTIVE_TTL_MS,
+  SOURCE_SEARCH_CONCURRENCY,
+  classifySourceSearchError,
+  formatSourceSearchErrorMessage,
   getSourceFailureStatus,
   parseResolutionHeight,
 } from "../detailStore";
@@ -526,5 +535,523 @@ describe("detailStore A2", () => {
         tExpired
       )
     ).toBeNull();
+  });
+});
+
+describe("detailStore v26 source aggregation", () => {
+  beforeEach(() => {
+    mockStorage.clear();
+    _resetSourceHealthMemoryCache();
+    jest.clearAllMocks();
+    (useSettingsStore.getState as jest.Mock).mockReturnValue({
+      videoSource: { enabledAll: true, sources: {} },
+      adFilterEnabled: false,
+      sourceHealthSortingEnabled: true,
+    });
+  });
+
+  it("merges late-arriving background sources without overwriting manually selected source", async () => {
+    let resolveBg!: (val: { results: any[] }) => void;
+
+    (api.searchVideo as jest.Mock).mockResolvedValueOnce({
+      results: [
+        {
+          id: 10,
+          source: "pref",
+          source_name: "偏好來源",
+          title: "大明王朝",
+          poster: "",
+          year: "2007",
+          episodes: ["https://example.com/pref-1.m3u8"],
+        },
+      ],
+    });
+    (api.searchVideos as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveBg = resolve;
+        })
+    );
+
+    await useDetailStore.getState().init("大明王朝", "pref", "10");
+
+    // Preferred source is immediately playable without waiting for background merge
+    expect(useDetailStore.getState().loading).toBe(false);
+    expect(useDetailStore.getState().allSourcesLoaded).toBe(false);
+    expect(useDetailStore.getState().detail?.source).toBe("pref");
+
+    // User explicitly locks selection to pref
+    await useDetailStore.getState().setDetail(useDetailStore.getState().detail!, {
+      userSelected: true,
+    });
+
+    // Late background search returns another source (with minor fullwidth whitespace/colon diff)
+    resolveBg({
+      results: [
+        {
+          id: 20,
+          source: "lateSrc",
+          source_name: "後到來源",
+          title: "  大明王朝 ",
+          poster: "",
+          year: "2007",
+          episodes: ["https://example.com/late-1.m3u8"],
+        },
+      ],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(useDetailStore.getState().allSourcesLoaded).toBe(true);
+    expect(useDetailStore.getState().searchResults.map((r) => r.source)).toEqual(
+      expect.arrayContaining(["pref", "lateSrc"])
+    );
+    // Manual selection must NOT be overwritten by late arrival
+    expect(useDetailStore.getState().detail?.source).toBe("pref");
+    expect(useDetailStore.getState().error).toBeNull();
+  });
+
+  it("keeps available sources when some sources time out or fail", async () => {
+    (api.getResources as jest.Mock).mockResolvedValueOnce([
+      { key: "okSrc", name: "正常源" },
+      { key: "timeoutSrc", name: "逾時源" },
+      { key: "netErrSrc", name: "錯誤源" },
+    ]);
+    (api.searchVideo as jest.Mock).mockImplementation(async (_q: string, key: string) => {
+      if (key === "okSrc") {
+        return {
+          results: [
+            {
+              id: 1,
+              source: "okSrc",
+              source_name: "正常源",
+              title: "繁花",
+              poster: "",
+              year: "2023",
+              episodes: ["https://example.com/ok.m3u8"],
+            },
+          ],
+        };
+      }
+      if (key === "timeoutSrc") {
+        const err = new Error("Request timed out");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      throw new TypeError("Network request failed");
+    });
+
+    await useDetailStore.getState().init("繁花");
+
+    const state = useDetailStore.getState();
+    expect(state.error).toBeNull();
+    expect(state.errorReason).toBeNull();
+    expect(state.searchResults.map((r) => r.source)).toEqual(["okSrc"]);
+    expect(state.detail?.source).toBe("okSrc");
+    expect(state.searchStats?.succeededWithResults).toBe(1);
+    expect(state.searchStats?.timedOut).toBe(1);
+    expect(state.searchStats?.networkErrors).toBe(1);
+  });
+
+  it("classifies all-failed search reasons accurately (timeout, network, unauthorized, no_results, partial_error)", () => {
+    expect(
+      classifySourceSearchError({
+        total: 0,
+        succeededWithResults: 0,
+        succeededEmpty: 0,
+        timedOut: 0,
+        networkErrors: 0,
+        unauthorizedErrors: 0,
+        otherErrors: 0,
+      })
+    ).toBe("no_enabled_sources");
+
+    expect(
+      classifySourceSearchError({
+        total: 3,
+        succeededWithResults: 0,
+        succeededEmpty: 0,
+        timedOut: 3,
+        networkErrors: 0,
+        unauthorizedErrors: 0,
+        otherErrors: 0,
+      })
+    ).toBe("timeout");
+    expect(formatSourceSearchErrorMessage("某片", "timeout")).toContain("逾時");
+
+    expect(
+      classifySourceSearchError({
+        total: 2,
+        succeededWithResults: 0,
+        succeededEmpty: 0,
+        timedOut: 0,
+        networkErrors: 2,
+        unauthorizedErrors: 0,
+        otherErrors: 0,
+      })
+    ).toBe("network");
+    expect(formatSourceSearchErrorMessage("某片", "network")).toContain("網路錯誤");
+
+    expect(
+      classifySourceSearchError({
+        total: 2,
+        succeededWithResults: 0,
+        succeededEmpty: 1,
+        timedOut: 0,
+        networkErrors: 0,
+        unauthorizedErrors: 1,
+        otherErrors: 0,
+      })
+    ).toBe("unauthorized");
+    expect(formatSourceSearchErrorMessage("某片", "unauthorized")).toContain("401");
+
+    expect(
+      classifySourceSearchError({
+        total: 4,
+        succeededWithResults: 0,
+        succeededEmpty: 4,
+        timedOut: 0,
+        networkErrors: 0,
+        unauthorizedErrors: 0,
+        otherErrors: 0,
+      })
+    ).toBe("no_results");
+    expect(
+      formatSourceSearchErrorMessage("某片", "no_results", {
+        total: 4,
+        succeededWithResults: 0,
+        succeededEmpty: 4,
+        timedOut: 0,
+        networkErrors: 0,
+        unauthorizedErrors: 0,
+        otherErrors: 0,
+      })
+    ).toContain("4 個");
+
+    expect(
+      classifySourceSearchError({
+        total: 3,
+        succeededWithResults: 0,
+        succeededEmpty: 1,
+        timedOut: 1,
+        networkErrors: 1,
+        unauthorizedErrors: 0,
+        otherErrors: 0,
+      })
+    ).toBe("partial_error");
+    expect(
+      formatSourceSearchErrorMessage("某片", "partial_error", {
+        total: 3,
+        succeededWithResults: 0,
+        succeededEmpty: 1,
+        timedOut: 1,
+        networkErrors: 1,
+        unauthorizedErrors: 0,
+        otherErrors: 0,
+      })
+    ).toContain("逾時 1");
+  });
+
+  it("sets classified errorReason when all sources fail during init()", async () => {
+    (api.getResources as jest.Mock).mockResolvedValueOnce([
+      { key: "s1", name: "來源1" },
+      { key: "s2", name: "來源2" },
+    ]);
+    (api.searchVideo as jest.Mock).mockImplementation(async () => {
+      const err = new Error("timed out");
+      err.name = "TimeoutError";
+      throw err;
+    });
+
+    await useDetailStore.getState().init("超時測試片");
+
+    expect(useDetailStore.getState().searchResults).toHaveLength(0);
+    expect(useDetailStore.getState().errorReason).toBe("timeout");
+    expect(useDetailStore.getState().error).toContain("逾時");
+  });
+
+  it("caps concurrent per-source search requests to SOURCE_SEARCH_CONCURRENCY", async () => {
+    const resources = Array.from({ length: 12 }, (_, i) => ({
+      key: `src_${i}`,
+      name: `來源 ${i}`,
+    }));
+    let active = 0;
+    let maxActive = 0;
+
+    (api.getResources as jest.Mock).mockResolvedValueOnce(resources);
+    (api.searchVideo as jest.Mock).mockImplementation(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active -= 1;
+      return { results: [] };
+    });
+
+    await useDetailStore.getState().init("並發測試");
+
+    expect(maxActive).toBeLessThanOrEqual(SOURCE_SEARCH_CONCURRENCY);
+    expect(maxActive).toBeGreaterThan(1);
+    expect(useDetailStore.getState().errorReason).toBe("no_results");
+  });
+
+  it("normalizes title whitespace, fullwidth punctuation, and case for matching", () => {
+    expect(normalizeTitleForMatch("  Re：從零開始！ ")).toBe("re:從零開始!");
+    expect(normalizeTitleForMatch("RE:從零開始!")).toBe("re:從零開始!");
+    expect(normalizeTitleForMatch("怪奇物語（第四季）")).toBe("怪奇物語(第四季)");
+    expect(normalizeTitleForMatch("怪奇物語(第四季)")).toBe("怪奇物語(第四季)");
+  });
+});
+
+describe("detailStore v26 expanded search", () => {
+  beforeEach(() => {
+    mockStorage.clear();
+    _resetSourceHealthMemoryCache();
+    jest.clearAllMocks();
+    (useSettingsStore.getState as jest.Mock).mockReturnValue({
+      videoSource: { enabledAll: true, sources: {} },
+      adFilterEnabled: false,
+      sourceHealthSortingEnabled: true,
+    });
+  });
+
+  it("expands variants on no_results via aggregate search, stops once usable source is found, and clears error", async () => {
+    (api.getResources as jest.Mock).mockResolvedValueOnce([{ key: "s1", name: "來源1" }]);
+    (api.searchVideo as jest.Mock).mockResolvedValue({ results: [] });
+    (api.searchVideos as jest.Mock).mockImplementation(async (query: string) => {
+      if (query === "怪奇物語") {
+        return {
+          results: [
+            {
+              id: 101,
+              source: "s1",
+              source_name: "來源1",
+              title: "怪奇物語",
+              poster: "",
+              year: "2022",
+              episodes: ["https://example.com/ep1.m3u8"],
+            },
+          ],
+        };
+      }
+      return { results: [] };
+    });
+
+    await useDetailStore.getState().init("怪奇物語 第四季");
+
+    const state = useDetailStore.getState();
+    expect(state.error).toBeNull();
+    expect(state.errorReason).toBeNull();
+    expect(state.expandedQuery).toBe("怪奇物語");
+    expect(state.searchResults).toHaveLength(1);
+    expect(state.detail?.source).toBe("s1");
+    // Stopped immediately on first matching variant instead of burning remaining variants
+    expect(api.searchVideos).toHaveBeenCalledTimes(1);
+    expect(api.searchVideos).toHaveBeenCalledWith("怪奇物語", expect.anything());
+  });
+
+  it("expands via per-source searchVideo when aggregate returns empty, deduplicates, and sorts by health", async () => {
+    const now = Date.now();
+    for (let i = 0; i < 4; i++) {
+      await recordSourceFailure("slowSrc", "慢源", "network", now);
+      await recordSourceSuccess("fastSrc", "快源", 900, now);
+    }
+
+    (api.getResources as jest.Mock).mockResolvedValueOnce([
+      { key: "slowSrc", name: "慢源" },
+      { key: "fastSrc", name: "快源" },
+    ]);
+    (api.searchVideos as jest.Mock).mockResolvedValue({ results: [] });
+    (api.searchVideo as jest.Mock).mockImplementation(async (query: string, key: string) => {
+      if (query === "庆余年") {
+        return {
+          results: [
+            {
+              id: key === "slowSrc" ? 1 : 2,
+              source: key,
+              source_name: key === "slowSrc" ? "慢源" : "快源",
+              title: "庆余年",
+              poster: "",
+              year: "2019",
+              episodes: [`https://example.com/${key}.m3u8`],
+            },
+          ],
+        };
+      }
+      return { results: [] };
+    });
+
+    await useDetailStore.getState().init("慶餘年");
+
+    const state = useDetailStore.getState();
+    expect(state.error).toBeNull();
+    expect(state.expandedQuery).toBe("庆余年");
+    expect(state.searchResults.map((r) => r.source)).toEqual(["fastSrc", "slowSrc"]);
+    expect(state.detail?.source).toBe("fastSrc");
+    // Should only call getResources once and reuse cached list for variants
+    expect(api.getResources).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not expand search when failure reason is unauthorized (401), timeout, or no_enabled_sources", async () => {
+    // 1. 401 unauthorized
+    (api.getResources as jest.Mock).mockResolvedValueOnce([{ key: "s1", name: "來源1" }]);
+    (api.searchVideo as jest.Mock).mockRejectedValueOnce(new Error("UNAUTHORIZED"));
+    await useDetailStore.getState().init("慶餘年 第二季");
+    expect(useDetailStore.getState().errorReason).toBe("unauthorized");
+    expect(api.searchVideos).not.toHaveBeenCalled();
+
+    // 2. timeout
+    jest.clearAllMocks();
+    (api.getResources as jest.Mock).mockResolvedValueOnce([{ key: "s1", name: "來源1" }]);
+    (api.searchVideo as jest.Mock).mockImplementationOnce(async () => {
+      const err = new Error("timed out");
+      err.name = "TimeoutError";
+      throw err;
+    });
+    await useDetailStore.getState().init("慶餘年 第二季");
+    expect(useDetailStore.getState().errorReason).toBe("timeout");
+    expect(api.searchVideos).not.toHaveBeenCalled();
+
+    // 3. no_enabled_sources
+    jest.clearAllMocks();
+    (api.getResources as jest.Mock).mockResolvedValueOnce([]);
+    await useDetailStore.getState().init("慶餘年 第二季");
+    expect(useDetailStore.getState().errorReason).toBe("no_enabled_sources");
+    expect(api.searchVideos).not.toHaveBeenCalled();
+  });
+
+  it("aborts variant expansion immediately if a variant returns 401 unauthorized", async () => {
+    (api.getResources as jest.Mock).mockResolvedValueOnce([{ key: "s1", name: "來源1" }]);
+    (api.searchVideo as jest.Mock).mockResolvedValue({ results: [] });
+    (api.searchVideos as jest.Mock).mockRejectedValueOnce(new Error("UNAUTHORIZED"));
+
+    await useDetailStore.getState().init("慶餘年 第二季（精編版）");
+
+    expect(useDetailStore.getState().errorReason).toBe("unauthorized");
+    expect(useDetailStore.getState().searchResults).toHaveLength(0);
+    expect(api.searchVideos).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps searching variants when earlier variant only returns empty-episode results and merges deduplicated results", async () => {
+    (api.getResources as jest.Mock).mockResolvedValueOnce([{ key: "s1", name: "來源1" }]);
+    (api.searchVideo as jest.Mock).mockResolvedValue({ results: [] });
+    (api.searchVideos as jest.Mock).mockImplementation(async (query: string) => {
+      if (query === "慶餘年") {
+        return {
+          results: [
+            {
+              id: 1,
+              source: "s1",
+              source_name: "來源1",
+              title: "慶餘年",
+              poster: "",
+              year: "2024",
+              episodes: [],
+            },
+          ],
+        };
+      }
+      if (query === "庆余年") {
+        return {
+          results: [
+            {
+              id: 1,
+              source: "s1",
+              source_name: "來源1",
+              title: "庆余年",
+              poster: "",
+              year: "2024",
+              episodes: ["https://example.com/s1-ep1.m3u8"],
+            },
+            {
+              id: 2,
+              source: "s2",
+              source_name: "來源2",
+              title: "庆余年",
+              poster: "",
+              year: "2024",
+              episodes: ["https://example.com/s2-ep1.m3u8"],
+            },
+          ],
+        };
+      }
+      return { results: [] };
+    });
+
+    await useDetailStore.getState().init("慶餘年 第二季（精編版）");
+
+    const state = useDetailStore.getState();
+    expect(state.error).toBeNull();
+    expect(state.expandedQuery).toBe("庆余年");
+    expect(state.searchResults.map((r) => r.source)).toEqual(["s1", "s2"]);
+    expect(state.searchResults[0].episodes).toHaveLength(1);
+    expect(state.detail?.episodes).toHaveLength(1);
+  });
+
+  it("reports no_results only after all bounded variants fail, and respects expanded timeout budget", async () => {
+    (api.getResources as jest.Mock).mockResolvedValueOnce([{ key: "s1", name: "來源1" }]);
+    (api.searchVideo as jest.Mock).mockResolvedValue({ results: [] });
+    (api.searchVideos as jest.Mock).mockResolvedValue({ results: [] });
+
+    await useDetailStore.getState().init("慶餘年 第二季（精編版）");
+
+    expect(useDetailStore.getState().errorReason).toBe("no_results");
+    expect(useDetailStore.getState().expandedQuery).toBeNull();
+    // Original query skipped, remaining calls capped at EXPANDED_SEARCH_MAX_VARIANTS - 1
+    expect((api.searchVideos as jest.Mock).mock.calls.length).toBeLessThanOrEqual(
+      EXPANDED_SEARCH_MAX_VARIANTS - 1
+    );
+
+    // Timeout budget stop check
+    jest.clearAllMocks();
+    const realNow = Date.now;
+    let fakeNow = 1_000_000;
+    const nowSpy = jest.spyOn(Date, "now").mockImplementation(() => fakeNow);
+    try {
+      (api.getResources as jest.Mock).mockResolvedValueOnce([{ key: "s1", name: "來源1" }]);
+      (api.searchVideo as jest.Mock).mockResolvedValue({ results: [] });
+      (api.searchVideos as jest.Mock).mockImplementation(async () => {
+        fakeNow += EXPANDED_SEARCH_TIMEOUT_MS + 1;
+        return { results: [] };
+      });
+
+      await useDetailStore.getState().init("慶餘年 第二季（精編版）");
+
+      expect(useDetailStore.getState().errorReason).toBe("no_results");
+      expect(api.searchVideos).toHaveBeenCalledTimes(1);
+    } finally {
+      nowSpy.mockRestore();
+      Date.now = realNow;
+    }
+  });
+
+  it("expands variants in preferredSource fallback path when aggregate and per-source return no_results", async () => {
+    (api.getResources as jest.Mock).mockResolvedValueOnce([{ key: "s1", name: "來源1" }]);
+    (api.searchVideo as jest.Mock).mockResolvedValue({ results: [] });
+    (api.searchVideos as jest.Mock).mockImplementation(async (query: string) => {
+      if (query === "进击的巨人") {
+        return {
+          results: [
+            {
+              id: 77,
+              source: "s1",
+              source_name: "來源1",
+              title: "进击的巨人",
+              poster: "",
+              year: "2023",
+              episodes: ["https://example.com/aot.m3u8"],
+            },
+          ],
+        };
+      }
+      return { results: [] };
+    });
+
+    await useDetailStore.getState().init("進擊的巨人", "pref", "99");
+
+    const state = useDetailStore.getState();
+    expect(state.error).toBeNull();
+    expect(state.expandedQuery).toBe("进击的巨人");
+    expect(state.searchResults).toHaveLength(1);
+    expect(state.detail?.id).toBe(77);
   });
 });

@@ -1,4 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { normalizeTitleForMatch } from "./searchVariants";
+
+export { normalizeTitleForMatch };
 
 // region: --- Interface Definitions ---
 export interface DoubanItem {
@@ -340,9 +343,9 @@ export class API {
     return response.json();
   }
 
-  async searchVideos(query: string): Promise<{ results: SearchResult[] }> {
+  async searchVideos(query: string, signal?: AbortSignal): Promise<{ results: SearchResult[] }> {
     const url = `/api/search?q=${encodeURIComponent(query)}`;
-    const response = await this._fetch(url);
+    const response = await this._fetch(url, signal ? { signal } : {});
     return response.json();
   }
 
@@ -351,7 +354,14 @@ export class API {
     const response = await this._fetch(url, { signal });
     const data = await response.json();
     const list = Array.isArray(data?.results) ? data.results : [];
-    return { results: list.filter((item: any) => item?.title === query) };
+    const normalizedQuery = normalizeTitleForMatch(query);
+    return {
+      results: list.filter(
+        (item: any) =>
+          typeof item?.title === "string" &&
+          normalizeTitleForMatch(item.title) === normalizedQuery
+      ),
+    };
   }
 
   async getResources(signal?: AbortSignal): Promise<ApiSite[]> {

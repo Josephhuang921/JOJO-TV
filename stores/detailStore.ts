@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { SearchResult, api } from "@/services/api";
+import { ApiSite, SearchResult, api, normalizeTitleForMatch } from "@/services/api";
+import { generateSearchVariants } from "@/services/searchVariants";
 import { getResolutionFromM3U8 } from "@/services/m3u8";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { FavoriteManager } from "@/services/storage";
@@ -33,6 +34,300 @@ const stablePrioritizeAdFilterSources = <T extends { source_name?: string }>(
 };
 
 export const FAILED_SOURCE_ACTIVE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+export const SOURCE_SEARCH_CONCURRENCY = 5;
+export const SOURCE_SEARCH_TIMEOUT_MS = 10_000;
+export const SOURCE_SEARCH_ALL_TIMEOUT_MS = 12_000;
+export const SOURCE_SEARCH_RETRY_DELAY_MS = 200;
+export const EXPANDED_SEARCH_MAX_VARIANTS = 8;
+export const EXPANDED_SEARCH_TIMEOUT_MS = 20_000;
+
+export type SourceSearchFailureReason =
+  | "no_enabled_sources"
+  | "no_results"
+  | "timeout"
+  | "network"
+  | "unauthorized"
+  | "partial_error"
+  | "unknown";
+
+export interface SourceSearchStats {
+  total: number;
+  succeededWithResults: number;
+  succeededEmpty: number;
+  timedOut: number;
+  networkErrors: number;
+  unauthorizedErrors: number;
+  otherErrors: number;
+}
+
+type SingleSearchOutcome =
+  | "ok_with_results"
+  | "ok_empty"
+  | "timeout"
+  | "network"
+  | "unauthorized"
+  | "other_error"
+  | "aborted";
+
+export function createEmptySourceSearchStats(): SourceSearchStats {
+  return {
+    total: 0,
+    succeededWithResults: 0,
+    succeededEmpty: 0,
+    timedOut: 0,
+    networkErrors: 0,
+    unauthorizedErrors: 0,
+    otherErrors: 0,
+  };
+}
+
+function recordOutcome(stats: SourceSearchStats, outcome: SingleSearchOutcome): void {
+  if (outcome === "aborted") return;
+  stats.total += 1;
+  switch (outcome) {
+    case "ok_with_results":
+      stats.succeededWithResults += 1;
+      break;
+    case "ok_empty":
+      stats.succeededEmpty += 1;
+      break;
+    case "timeout":
+      stats.timedOut += 1;
+      break;
+    case "network":
+      stats.networkErrors += 1;
+      break;
+    case "unauthorized":
+      stats.unauthorizedErrors += 1;
+      break;
+    case "other_error":
+    default:
+      stats.otherErrors += 1;
+      break;
+  }
+}
+
+export function classifySourceSearchError(stats: SourceSearchStats): SourceSearchFailureReason {
+  if (stats.total <= 0) {
+    return "no_enabled_sources";
+  }
+  if (stats.unauthorizedErrors > 0 && stats.succeededWithResults === 0) {
+    return "unauthorized";
+  }
+  if (
+    stats.timedOut > 0 &&
+    stats.succeededEmpty === 0 &&
+    stats.networkErrors === 0 &&
+    stats.otherErrors === 0
+  ) {
+    return "timeout";
+  }
+  if (
+    stats.networkErrors > 0 &&
+    stats.succeededEmpty === 0 &&
+    stats.timedOut === 0 &&
+    stats.otherErrors === 0
+  ) {
+    return "network";
+  }
+  if (stats.timedOut + stats.networkErrors + stats.otherErrors > 0) {
+    return "partial_error";
+  }
+  if (stats.succeededEmpty > 0) {
+    return "no_results";
+  }
+  return "unknown";
+}
+
+export function formatSourceSearchErrorMessage(
+  query: string,
+  reason: SourceSearchFailureReason,
+  stats?: SourceSearchStats | null
+): string {
+  switch (reason) {
+    case "no_enabled_sources":
+      return "目前沒有啟用的影片來源，請前往設定頁檢查";
+    case "unauthorized":
+      return "登入狀態已過期或未授權（401），請重新登入後重試";
+    case "timeout":
+      return `搜尋「${query}」時來源全部逾時，請稍後重試`;
+    case "network":
+      return `搜尋「${query}」時發生網路錯誤，無法連線至來源，請檢查網路後重試`;
+    case "partial_error": {
+      const parts: string[] = [];
+      if (stats?.timedOut) parts.push(`逾時 ${stats.timedOut}`);
+      const otherErrCount = (stats?.networkErrors || 0) + (stats?.otherErrors || 0);
+      if (otherErrCount) parts.push(`錯誤 ${otherErrCount}`);
+      if (stats?.succeededEmpty) parts.push(`無結果 ${stats.succeededEmpty}`);
+      const suffix = parts.length > 0 ? `（${parts.join("、")}）` : "";
+      return `未找到「${query}」的可用來源${suffix}，請點擊重試`;
+    }
+    case "no_results":
+      return stats && stats.total > 0
+        ? `所有來源（共 ${stats.total} 個）皆未找到「${query}」，請嘗試其他關鍵字或重試`
+        : `未找到「${query}」的可用播放源，請嘗試其他關鍵字或重試`;
+    case "unknown":
+    default:
+      return `搜尋「${query}」失敗，請稍後重試`;
+  }
+}
+
+function createTimeoutAbortError(): Error {
+  const err = new Error("SOURCE_SEARCH_TIMEOUT");
+  err.name = "TimeoutError";
+  return err;
+}
+
+function classifyFetchError(
+  error: unknown,
+  didTimeout: boolean,
+  outerAborted: boolean
+): SingleSearchOutcome {
+  if (outerAborted) {
+    return "aborted";
+  }
+  if (didTimeout) {
+    return "timeout";
+  }
+  const errObj = error as { name?: string; message?: string } | null;
+  const name = typeof errObj?.name === "string" ? errObj.name : "";
+  const message = typeof errObj?.message === "string" ? errObj.message : "";
+  if (name === "TimeoutError") {
+    return "timeout";
+  }
+  if (message === "UNAUTHORIZED" || /\b401\b/.test(message)) {
+    return "unauthorized";
+  }
+  if (name === "AbortError" || /timeout|timed\s*out/i.test(message)) {
+    return "timeout";
+  }
+  if (
+    name === "TypeError" ||
+    /network|fetch|econnrefused|enotfound|etimedout|socket|failed to connect/i.test(message)
+  ) {
+    return "network";
+  }
+  return "other_error";
+}
+
+async function runWithTimeout<T>(
+  outerSignal: AbortSignal,
+  timeoutMs: number,
+  task: (signal: AbortSignal) => Promise<T>
+): Promise<{ ok: true; value: T } | { ok: false; outcome: SingleSearchOutcome; error: unknown }> {
+  if (outerSignal.aborted) {
+    return { ok: false, outcome: "aborted", error: new Error("ABORTED") };
+  }
+
+  const childController = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let rejectRace: ((err: unknown) => void) | null = null;
+
+  const onOuterAbort = () => {
+    childController.abort();
+    rejectRace?.(new Error("ABORTED"));
+  };
+
+  outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+
+  const racePromise = new Promise<never>((_, reject) => {
+    rejectRace = reject;
+    timer = setTimeout(() => {
+      timedOut = true;
+      childController.abort();
+      reject(createTimeoutAbortError());
+    }, timeoutMs);
+  });
+
+  try {
+    const value = await Promise.race([task(childController.signal), racePromise]);
+    return { ok: true, value };
+  } catch (error) {
+    const outcome = classifyFetchError(error, timedOut, outerSignal.aborted);
+    return { ok: false, outcome, error };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    outerSignal.removeEventListener("abort", onOuterAbort);
+  }
+}
+
+async function delayWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  let nextIndex = 0;
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      await worker(items[idx], idx);
+    }
+  });
+
+  await Promise.all(workers);
+}
+
+function matchesNormalizedTitle(candidateTitle: unknown, targetQuery: string): boolean {
+  if (typeof candidateTitle !== "string") return false;
+  const normalizedTarget = normalizeTitleForMatch(targetQuery);
+  if (!normalizedTarget) return false;
+  return normalizeTitleForMatch(candidateTitle) === normalizedTarget;
+}
+
+function matchesAnyNormalizedTitle(candidateTitle: unknown, targetQueries: string[]): boolean {
+  if (typeof candidateTitle !== "string") return false;
+  const normalizedCandidate = normalizeTitleForMatch(candidateTitle);
+  if (!normalizedCandidate) return false;
+  return targetQueries.some((target) => {
+    const normalizedTarget = normalizeTitleForMatch(target);
+    return Boolean(normalizedTarget) && normalizedCandidate === normalizedTarget;
+  });
+}
+
+function mergeSourceSearchStats(a: SourceSearchStats, b: SourceSearchStats): SourceSearchStats {
+  return {
+    total: a.total + b.total,
+    succeededWithResults: a.succeededWithResults + b.succeededWithResults,
+    succeededEmpty: a.succeededEmpty + b.succeededEmpty,
+    timedOut: a.timedOut + b.timedOut,
+    networkErrors: a.networkErrors + b.networkErrors,
+    unauthorizedErrors: a.unauthorizedErrors + b.unauthorizedErrors,
+    otherErrors: a.otherErrors + b.otherErrors,
+  };
+}
+
+function hasUsableEpisodeSource(results: SearchResultWithResolution[]): boolean {
+  return results.some((r) => Array.isArray(r.episodes) && r.episodes.length > 0);
+}
+
+function pickDefaultDetail(
+  results: SearchResultWithResolution[]
+): SearchResultWithResolution | null {
+  if (results.length === 0) return null;
+  const firstWithEpisodes = results.find((r) => r.episodes && r.episodes.length > 0);
+  return firstWithEpisodes ?? results[0];
+}
 
 export interface FailedSourceInfo {
   source: string;
@@ -105,6 +400,9 @@ interface DetailState {
   isDetailUserSelected: boolean;
   loading: boolean;
   error: string | null;
+  errorReason: SourceSearchFailureReason | null;
+  searchStats: SourceSearchStats | null;
+  expandedQuery: string | null;
   allSourcesLoaded: boolean;
   controller: AbortController | null;
   isFavorited: boolean;
@@ -132,6 +430,9 @@ const useDetailStore = create<DetailState>((set, get) => ({
   isDetailUserSelected: false,
   loading: true,
   error: null,
+  errorReason: null,
+  searchStats: null,
+  expandedQuery: null,
   allSourcesLoaded: false,
   controller: null,
   isFavorited: false,
@@ -156,6 +457,9 @@ const useDetailStore = create<DetailState>((set, get) => ({
       detail: null,
       isDetailUserSelected: false,
       error: null,
+      errorReason: null,
+      searchStats: null,
+      expandedQuery: null,
       allSourcesLoaded: false,
       controller: newController,
       failedSources: new Set(),
@@ -165,57 +469,133 @@ const useDetailStore = create<DetailState>((set, get) => ({
     const { videoSource } = useSettingsStore.getState();
     loadSourceHealth().catch(() => {});
 
-    const processAndSetResults = async (results: SearchResult[], merge = false) => {
+    const sortResults = (list: SearchResultWithResolution[]) => {
+      const settings = useSettingsStore.getState();
+      const adFilterEnabled = Boolean(settings.adFilterEnabled);
+      const healthEnabled = settings.sourceHealthSortingEnabled !== false;
+      return healthEnabled
+        ? sortBySourceHealth(list, getCachedSourceHealthMap(), {
+            enabled: true,
+            adFilterEnabled,
+          })
+        : stablePrioritizeAdFilterSources(list, adFilterEnabled);
+    };
+
+    const probeResolutionsInBackground = (results: SearchResult[]) => {
+      const resolutionTargets = results.filter(
+        (r) => r.episodes && r.episodes.length > 0
+      );
+      if (resolutionTargets.length === 0) return;
+
       const resolutionStart = performance.now();
-      logger.info(`[PERF] Resolution detection START - processing ${results.length} sources`);
-      
-      const resultsWithResolution = await Promise.all(
-        results.map(async (searchResult) => {
-          let resolution;
+      logger.info(`[PERF] Resolution detection START (background) - ${resolutionTargets.length} sources`);
+
+      void Promise.all(
+        resolutionTargets.map(async (searchResult) => {
+          let resolution: string | null | undefined;
           const m3u8Start = performance.now();
           try {
-            if (searchResult.episodes && searchResult.episodes.length > 0) {
-              resolution = await getResolutionFromM3U8(searchResult.episodes[0], signal);
-            }
+            resolution = await getResolutionFromM3U8(searchResult.episodes[0], signal);
           } catch (e) {
             if ((e as Error).name !== "AbortError") {
               logger.info(`Failed to get resolution for ${searchResult.source_name}`, e);
             }
+            return;
           }
           const m3u8End = performance.now();
-          logger.info(`[PERF] M3U8 resolution for ${searchResult.source_name}: ${(m3u8End - m3u8Start).toFixed(2)}ms (${resolution || 'failed'})`);
-          return { ...searchResult, resolution };
-        })
-      );
-      
-      const resolutionEnd = performance.now();
-      logger.info(`[PERF] Resolution detection COMPLETE - took ${(resolutionEnd - resolutionStart).toFixed(2)}ms`);
+          logger.info(
+            `[PERF] M3U8 resolution for ${searchResult.source_name}: ${(m3u8End - m3u8Start).toFixed(2)}ms (${resolution || "failed"})`
+          );
 
-      if (signal.aborted) return;
+          if (signal.aborted || !resolution) return;
+
+          set((state) => {
+            let changed = false;
+            const nextSearchResults = state.searchResults.map((r) => {
+              if (r.source === searchResult.source && r.resolution !== resolution) {
+                changed = true;
+                return { ...r, resolution };
+              }
+              return r;
+            });
+            if (!changed) return state;
+            const nextDetail =
+              state.detail && state.detail.source === searchResult.source
+                ? { ...state.detail, resolution }
+                : state.detail;
+            return {
+              searchResults: nextSearchResults,
+              sources: nextSearchResults.map((r) => ({
+                source: r.source,
+                source_name: r.source_name,
+                resolution: r.resolution,
+              })),
+              detail: nextDetail,
+            };
+          });
+        })
+      ).finally(() => {
+        const resolutionEnd = performance.now();
+        logger.info(
+          `[PERF] Resolution detection COMPLETE - took ${(resolutionEnd - resolutionStart).toFixed(2)}ms`
+        );
+      });
+    };
+
+    const processAndSetResults = async (results: SearchResult[], merge = false) => {
+      if (signal.aborted || results.length === 0) return;
 
       await loadSourceHealth().catch(() => {});
       if (signal.aborted) return;
 
       set((state) => {
-        const existingSources = new Set(state.searchResults.map((r) => r.source));
-        const newResults = resultsWithResolution.filter((r) => !existingSources.has(r.source));
-        const combinedResults = merge
-          ? [...state.searchResults, ...newResults]
-          : resultsWithResolution;
-        const settings = useSettingsStore.getState();
-        const adFilterEnabled = Boolean(settings.adFilterEnabled);
-        const healthEnabled = settings.sourceHealthSortingEnabled !== false;
-        const finalResults = healthEnabled
-          ? sortBySourceHealth(combinedResults, getCachedSourceHealthMap(), {
-              enabled: true,
-              adFilterEnabled,
-            })
-          : stablePrioritizeAdFilterSources(combinedResults, adFilterEnabled);
+        const incomingBySource = new Map<string, SearchResultWithResolution>();
+        for (const item of results) {
+          if (!item || !item.source) continue;
+          const existing = incomingBySource.get(item.source);
+          if (
+            !existing ||
+            ((!existing.episodes || existing.episodes.length === 0) &&
+              item.episodes &&
+              item.episodes.length > 0)
+          ) {
+            incomingBySource.set(item.source, { ...item, resolution: undefined });
+          }
+        }
+
+        let combinedResults: SearchResultWithResolution[];
+        if (merge) {
+          const existingMap = new Map<string, SearchResultWithResolution>();
+          for (const r of state.searchResults) {
+            existingMap.set(r.source, r);
+          }
+          combinedResults = state.searchResults.map((existing) => {
+            const incoming = incomingBySource.get(existing.source);
+            if (
+              incoming &&
+              (!existing.episodes || existing.episodes.length === 0) &&
+              incoming.episodes &&
+              incoming.episodes.length > 0
+            ) {
+              return { ...incoming, resolution: existing.resolution };
+            }
+            return existing;
+          });
+          for (const [src, incoming] of incomingBySource.entries()) {
+            if (!existingMap.has(src)) {
+              combinedResults.push(incoming);
+            }
+          }
+        } else {
+          combinedResults = Array.from(incomingBySource.values());
+        }
+
+        const finalResults = sortResults(combinedResults);
 
         const nextDetail =
           state.isDetailUserSelected && state.detail
             ? finalResults.find((r) => r.source === state.detail?.source) ?? state.detail
-            : finalResults[0] ?? null;
+            : pickDefaultDetail(finalResults);
 
         return {
           searchResults: finalResults,
@@ -225,178 +605,556 @@ const useDetailStore = create<DetailState>((set, get) => ({
             resolution: r.resolution,
           })),
           detail: nextDetail,
+          ...(finalResults.length > 0 ? { error: null, errorReason: null } : {}),
         };
       });
+
+      probeResolutionsInBackground(results);
     };
 
+    const searchOneResourceWithRetry = async (
+      resource: ApiSite,
+      queryText: string,
+      timeoutMs: number = SOURCE_SEARCH_TIMEOUT_MS
+    ): Promise<{ outcome: SingleSearchOutcome; results: SearchResult[] }> => {
+      const searchStart = performance.now();
+      let result = await runWithTimeout(signal, timeoutMs, (childSignal) =>
+        api.searchVideo(queryText, resource.key, childSignal)
+      );
+
+      // Retry once on transient network errors (never on abort, timeout, or 401)
+      if (!result.ok && result.outcome === "network" && !signal.aborted) {
+        logger.warn(`[RETRY] Source "${resource.name}" hit network error, retrying once...`);
+        const shouldContinue = await delayWithSignal(SOURCE_SEARCH_RETRY_DELAY_MS, signal);
+        if (!shouldContinue) {
+          return { outcome: "aborted", results: [] };
+        }
+        result = await runWithTimeout(signal, timeoutMs, (childSignal) =>
+          api.searchVideo(queryText, resource.key, childSignal)
+        );
+      }
+
+      const searchEnd = performance.now();
+      if (result.ok) {
+        const list = Array.isArray(result.value?.results) ? result.value.results : [];
+        logger.info(
+          `[PERF] API searchVideo (${resource.name}, "${queryText}") took ${(searchEnd - searchStart).toFixed(2)}ms, results: ${list.length}`
+        );
+        return {
+          outcome: list.length > 0 ? "ok_with_results" : "ok_empty",
+          results: list,
+        };
+      }
+
+      if (result.outcome !== "aborted") {
+        logger.error(
+          `[ERROR] Failed to fetch from ${resource.name} (${result.outcome}) in ${(searchEnd - searchStart).toFixed(2)}ms:`,
+          result.error
+        );
+      }
+      return { outcome: result.outcome, results: [] };
+    };
+
+    const runStandardResourceSearch = async (
+      queryText: string = q,
+      options: {
+        skipSourceKey?: string;
+        preloadedResources?: ApiSite[];
+        perSourceTimeoutMs?: number;
+      } = {}
+    ): Promise<{
+      stats: SourceSearchStats;
+      totalResults: number;
+      resourcesError: SingleSearchOutcome | null;
+      enabledResources: ApiSite[];
+    }> => {
+      const { skipSourceKey, preloadedResources, perSourceTimeoutMs = SOURCE_SEARCH_TIMEOUT_MS } =
+        options;
+      const stats = createEmptySourceSearchStats();
+      let enabledResources: ApiSite[];
+
+      if (preloadedResources) {
+        enabledResources = preloadedResources.filter(
+          (r) => !skipSourceKey || r.key !== skipSourceKey
+        );
+      } else {
+        const resourcesStart = performance.now();
+        logger.info(`[PERF] API getResources START - query: "${queryText}"`);
+
+        const resourcesRes = await runWithTimeout(
+          signal,
+          perSourceTimeoutMs,
+          (childSignal) => api.getResources(childSignal)
+        );
+        if (!resourcesRes.ok) {
+          if (resourcesRes.outcome === "aborted") {
+            return { stats, totalResults: 0, resourcesError: "aborted", enabledResources: [] };
+          }
+          logger.error(
+            `[ERROR] Failed to get resources (${resourcesRes.outcome}):`,
+            resourcesRes.error
+          );
+          return {
+            stats,
+            totalResults: 0,
+            resourcesError: resourcesRes.outcome,
+            enabledResources: [],
+          };
+        }
+
+        const allResources = Array.isArray(resourcesRes.value) ? resourcesRes.value : [];
+        const resourcesEnd = performance.now();
+        logger.info(
+          `[PERF] API getResources END - took ${(resourcesEnd - resourcesStart).toFixed(2)}ms, resources: ${allResources.length}`
+        );
+
+        enabledResources = (
+          videoSource.enabledAll
+            ? allResources
+            : allResources.filter((r) => videoSource.sources[r.key])
+        ).filter((r) => !skipSourceKey || r.key !== skipSourceKey);
+      }
+
+      logger.info(`[PERF] Enabled resources: ${enabledResources.length} (query: "${queryText}")`);
+      if (enabledResources.length === 0) {
+        return { stats, totalResults: 0, resourcesError: null, enabledResources };
+      }
+
+      let firstResultFound = get().searchResults.length > 0;
+      let totalResults = 0;
+
+      await runWithConcurrency(enabledResources, SOURCE_SEARCH_CONCURRENCY, async (resource) => {
+        if (signal.aborted) return;
+        const { outcome, results } = await searchOneResourceWithRetry(
+          resource,
+          queryText,
+          perSourceTimeoutMs
+        );
+        if (signal.aborted || outcome === "aborted") return;
+
+        recordOutcome(stats, outcome);
+        if (outcome === "ok_with_results" && results.length > 0) {
+          totalResults += results.length;
+          logger.info(
+            `[SUCCESS] Source "${resource.name}" found ${results.length} results for "${queryText}"`
+          );
+          await processAndSetResults(results, true);
+          if (!firstResultFound && !signal.aborted) {
+            set({ loading: false });
+            firstResultFound = true;
+            logger.info(
+              `[SUCCESS] First result found from "${resource.name}", stopping loading indicator`
+            );
+          }
+        } else if (outcome === "ok_empty") {
+          logger.warn(`[WARN] Source "${resource.name}" returned 0 results for "${queryText}"`);
+        }
+      });
+
+      return { stats, totalResults, resourcesError: null, enabledResources };
+    };
+
+    const runSearchVideosWithTimeout = async (
+      queryText: string = q,
+      timeoutMs: number = SOURCE_SEARCH_ALL_TIMEOUT_MS
+    ) =>
+      runWithTimeout(signal, timeoutMs, (childSignal) =>
+        api.searchVideos(queryText, childSignal)
+      );
+
+    const runExpandedVariantSearch = async (
+      initialStats: SourceSearchStats,
+      preloadedResources?: ApiSite[]
+    ): Promise<{
+      found: boolean;
+      unauthorized: boolean;
+      matchedVariant: string | null;
+      stats: SourceSearchStats;
+    }> => {
+      const fallbackVariants = generateSearchVariants(q, {
+        maxVariants: EXPANDED_SEARCH_MAX_VARIANTS,
+      }).slice(1);
+      if (fallbackVariants.length === 0) {
+        return { found: false, unauthorized: false, matchedVariant: null, stats: initialStats };
+      }
+
+      const deadline = Date.now() + EXPANDED_SEARCH_TIMEOUT_MS;
+      let combinedStats = { ...initialStats };
+      let cachedResources = preloadedResources;
+      let firstMatchedVariant: string | null = null;
+
+      logger.info(
+        `[EXPAND] Starting variant search for "${q}" with ${fallbackVariants.length} variants: ${JSON.stringify(fallbackVariants)}`
+      );
+
+      for (const variant of fallbackVariants) {
+        if (signal.aborted || Date.now() >= deadline) {
+          logger.warn(`[EXPAND] Stopped variant search (aborted=${signal.aborted})`);
+          break;
+        }
+
+        const aggRemainingMs = deadline - Date.now();
+        if (aggRemainingMs <= 0) break;
+
+        const aggRes = await runSearchVideosWithTimeout(
+          variant,
+          Math.min(SOURCE_SEARCH_ALL_TIMEOUT_MS, aggRemainingMs)
+        );
+        if (signal.aborted || (!aggRes.ok && aggRes.outcome === "aborted")) {
+          return { found: false, unauthorized: false, matchedVariant: null, stats: combinedStats };
+        }
+        if (!aggRes.ok && aggRes.outcome === "unauthorized") {
+          recordOutcome(combinedStats, "unauthorized");
+          return { found: false, unauthorized: true, matchedVariant: null, stats: combinedStats };
+        }
+
+        if (aggRes.ok) {
+          const safeResults = Array.isArray(aggRes.value?.results) ? aggRes.value.results : [];
+          const matched = safeResults.filter((item) =>
+            matchesAnyNormalizedTitle(item?.title, [variant, q])
+          );
+          if (matched.length > 0) {
+            recordOutcome(combinedStats, "ok_with_results");
+            logger.info(
+              `[EXPAND] Variant "${variant}" matched ${matched.length} aggregate results`
+            );
+            await processAndSetResults(matched, true);
+            if (!firstMatchedVariant) {
+              firstMatchedVariant = variant;
+            }
+            if (!signal.aborted && hasUsableEpisodeSource(get().searchResults)) {
+              set({ loading: false, expandedQuery: variant, error: null, errorReason: null });
+              return {
+                found: true,
+                unauthorized: false,
+                matchedVariant: variant,
+                stats: combinedStats,
+              };
+            }
+          } else {
+            recordOutcome(combinedStats, "ok_empty");
+          }
+        } else {
+          recordOutcome(combinedStats, aggRes.outcome);
+        }
+
+        if (signal.aborted || Date.now() >= deadline) break;
+
+        // Per-source fallback for this variant (reuses preloaded resource list when available)
+        if (cachedResources && cachedResources.length === 0) {
+          continue;
+        }
+        const perSourceRemainingMs = deadline - Date.now();
+        if (perSourceRemainingMs <= 0) break;
+
+        const std = await runStandardResourceSearch(variant, {
+          preloadedResources: cachedResources,
+          perSourceTimeoutMs: Math.min(SOURCE_SEARCH_TIMEOUT_MS, perSourceRemainingMs),
+        });
+        if (!cachedResources && std.resourcesError === null) {
+          cachedResources = std.enabledResources;
+        }
+        if (signal.aborted || std.resourcesError === "aborted") {
+          return { found: false, unauthorized: false, matchedVariant: null, stats: combinedStats };
+        }
+        combinedStats = mergeSourceSearchStats(combinedStats, std.stats);
+
+        if (
+          std.resourcesError === "unauthorized" ||
+          (std.stats.unauthorizedErrors > 0 && get().searchResults.length === 0)
+        ) {
+          return { found: false, unauthorized: true, matchedVariant: null, stats: combinedStats };
+        }
+
+        if (std.totalResults > 0) {
+          if (!firstMatchedVariant) {
+            firstMatchedVariant = variant;
+          }
+          if (!signal.aborted && hasUsableEpisodeSource(get().searchResults)) {
+            set({ loading: false, expandedQuery: variant, error: null, errorReason: null });
+            return {
+              found: true,
+              unauthorized: false,
+              matchedVariant: variant,
+              stats: combinedStats,
+            };
+          }
+        }
+      }
+
+      if (!signal.aborted && get().searchResults.length > 0) {
+        set({
+          loading: false,
+          expandedQuery: firstMatchedVariant,
+          error: null,
+          errorReason: null,
+        });
+        return {
+          found: true,
+          unauthorized: false,
+          matchedVariant: firstMatchedVariant,
+          stats: combinedStats,
+        };
+      }
+
+      return { found: false, unauthorized: false, matchedVariant: null, stats: combinedStats };
+    };
+
+    let backgroundMergeRunning = false;
+
     try {
-      // Optimization for favorite navigation
+      // Optimization for favorite / card navigation
       if (preferredSource && id) {
         const searchPreferredStart = performance.now();
         logger.info(`[PERF] API searchVideo (preferred) START - source: ${preferredSource}, query: "${q}"`);
-        
-        let preferredResult: SearchResult[] = [];
-        let preferredSearchError: any = null;
-        
-        try {
-          const response = await api.searchVideo(q, preferredSource, signal);
-          preferredResult = response.results;
-        } catch (error) {
-          preferredSearchError = error;
-          logger.error(`[ERROR] API searchVideo (preferred) FAILED - source: ${preferredSource}, error:`, error);
-        }
-        
+
+        const preferredRes = await runWithTimeout(signal, SOURCE_SEARCH_TIMEOUT_MS, (childSignal) =>
+          api.searchVideo(q, preferredSource, childSignal)
+        );
+        const preferredResult =
+          preferredRes.ok && Array.isArray(preferredRes.value?.results)
+            ? preferredRes.value.results
+            : [];
+        const preferredOutcome: SingleSearchOutcome = preferredRes.ok
+          ? preferredResult.length > 0
+            ? "ok_with_results"
+            : "ok_empty"
+          : preferredRes.outcome;
+
         const searchPreferredEnd = performance.now();
-        logger.info(`[PERF] API searchVideo (preferred) END - took ${(searchPreferredEnd - searchPreferredStart).toFixed(2)}ms, results: ${preferredResult.length}, error: ${!!preferredSearchError}`);
-        
+        logger.info(
+          `[PERF] API searchVideo (preferred) END - took ${(searchPreferredEnd - searchPreferredStart).toFixed(2)}ms, results: ${preferredResult.length}, outcome: ${preferredOutcome}`
+        );
+
         if (signal.aborted) return;
-        
-        // 检查preferred source结果
+
         if (preferredResult.length > 0) {
           logger.info(`[SUCCESS] Preferred source "${preferredSource}" found ${preferredResult.length} results for "${q}"`);
           await processAndSetResults(preferredResult, false);
           set({ loading: false });
-        } else {
-          // 降级策略：preferred source失败时立即尝试所有源
-          if (preferredSearchError) {
-            logger.warn(`[FALLBACK] Preferred source "${preferredSource}" failed with error, trying all sources immediately`);
-          } else {
-            logger.warn(`[FALLBACK] Preferred source "${preferredSource}" returned 0 results for "${q}", trying all sources immediately`);
-          }
-          
-          // 立即尝试所有源，不再依赖后台搜索
-          const fallbackStart = performance.now();
-          logger.info(`[PERF] FALLBACK search (all sources) START - query: "${q}"`);
-          
-          try {
-            const { results: allResults } = await api.searchVideos(q);
-            const safeAllResults = Array.isArray(allResults) ? allResults : [];
-            const fallbackEnd = performance.now();
-            logger.info(`[PERF] FALLBACK search END - took ${(fallbackEnd - fallbackStart).toFixed(2)}ms, total results: ${safeAllResults.length}`);
-            
-            const filteredResults = safeAllResults.filter(item => item?.title === q);
-            logger.info(`[FALLBACK] Filtered results: ${filteredResults.length} matches for "${q}"`);
-            
-            if (filteredResults.length > 0) {
-              logger.info(`[SUCCESS] FALLBACK search found results, proceeding with ${filteredResults[0].source_name}`);
-              await processAndSetResults(filteredResults, false);
-              set({ loading: false });
-            } else {
-              logger.error(`[ERROR] FALLBACK search found no matching results for "${q}"`);
-              set({ 
-                error: `未找到 "${q}" 的播放源，请检查标题或稍后重试`,
-                loading: false 
-              });
+
+          // Background merge of remaining sources: never blocks initial playback or overwrites manual selection
+          backgroundMergeRunning = true;
+          void (async () => {
+            const searchAllStart = performance.now();
+            logger.info(`[PERF] API searchVideos (background) START`);
+            try {
+              const bgRes = await runSearchVideosWithTimeout();
+              if (signal.aborted) return;
+              if (bgRes.ok) {
+                const safeAllResults = Array.isArray(bgRes.value?.results)
+                  ? bgRes.value.results
+                  : [];
+                const matched = safeAllResults.filter((item) =>
+                  matchesNormalizedTitle(item?.title, q)
+                );
+                const searchAllEnd = performance.now();
+                logger.info(
+                  `[PERF] API searchVideos (background) END - took ${(searchAllEnd - searchAllStart).toFixed(2)}ms, total: ${safeAllResults.length}, matched: ${matched.length}`
+                );
+                if (matched.length > 0) {
+                  await processAndSetResults(matched, true);
+                }
+              } else if (bgRes.outcome !== "aborted") {
+                logger.warn(
+                  `[WARN] Background search failed (${bgRes.outcome}), keeping preferred source:`,
+                  bgRes.error
+                );
+              }
+            } catch (backgroundError) {
+              logger.warn(`[WARN] Background search threw, keeping preferred source:`, backgroundError);
+            } finally {
+              if (!signal.aborted) {
+                set({ allSourcesLoaded: true });
+              }
             }
-          } catch (fallbackError) {
-            logger.error(`[ERROR] FALLBACK search FAILED:`, fallbackError);
-            set({ 
-              error: `搜索失败：${fallbackError instanceof Error ? fallbackError.message : '网络错误，请稍后重试'}`,
-              loading: false 
-            });
+          })();
+        } else {
+          // Fallback: preferred source failed or returned empty
+          const stats = createEmptySourceSearchStats();
+          recordOutcome(stats, preferredOutcome);
+
+          logger.warn(
+            `[FALLBACK] Preferred source "${preferredSource}" returned ${preferredOutcome}, trying aggregate search`
+          );
+
+          const fallbackStart = performance.now();
+          const fallbackRes = await runSearchVideosWithTimeout();
+          if (signal.aborted) return;
+
+          let fallbackFiltered: SearchResult[] = [];
+          let fallbackOutcome: SingleSearchOutcome = "other_error";
+          if (fallbackRes.ok) {
+            const safeAllResults = Array.isArray(fallbackRes.value?.results)
+              ? fallbackRes.value.results
+              : [];
+            fallbackFiltered = safeAllResults.filter((item) =>
+              matchesNormalizedTitle(item?.title, q)
+            );
+            fallbackOutcome = fallbackFiltered.length > 0 ? "ok_with_results" : "ok_empty";
+            logger.info(
+              `[PERF] FALLBACK search END - took ${(performance.now() - fallbackStart).toFixed(2)}ms, total: ${safeAllResults.length}, matched: ${fallbackFiltered.length}`
+            );
+          } else {
+            fallbackOutcome = fallbackRes.outcome;
+            logger.error(`[ERROR] FALLBACK search FAILED (${fallbackOutcome}):`, fallbackRes.error);
           }
-        }
-        
-        // 后台搜索（如果preferred source成功的话）
-        if (preferredResult.length > 0) {
-          const searchAllStart = performance.now();
-          logger.info(`[PERF] API searchVideos (background) START`);
-          
-          try {
-            const { results: allResults } = await api.searchVideos(q);
-            const safeAllResults = Array.isArray(allResults) ? allResults : [];
-            
-            const searchAllEnd = performance.now();
-            logger.info(`[PERF] API searchVideos (background) END - took ${(searchAllEnd - searchAllStart).toFixed(2)}ms, results: ${safeAllResults.length}`);
-            
+
+          if (fallbackFiltered.length > 0) {
+            await processAndSetResults(fallbackFiltered, false);
+            set({ loading: false });
+          } else if (fallbackOutcome === "unauthorized" || preferredOutcome === "unauthorized") {
+            recordOutcome(stats, fallbackOutcome);
+            const reason: SourceSearchFailureReason = "unauthorized";
+            set({
+              error: formatSourceSearchErrorMessage(q, reason, stats),
+              errorReason: reason,
+              searchStats: stats,
+              loading: false,
+            });
+          } else {
+            // Second-tier fallback: query individual resources with bounded concurrency & timeout
+            const skipKey = preferredOutcome === "ok_empty" ? preferredSource : undefined;
+            const std = await runStandardResourceSearch(q, { skipSourceKey: skipKey });
             if (signal.aborted) return;
-            await processAndSetResults(safeAllResults.filter(item => item?.title === q), true);
-          } catch (backgroundError) {
-            logger.warn(`[WARN] Background search failed, but preferred source already succeeded:`, backgroundError);
+
+            if (std.totalResults === 0 && get().searchResults.length === 0) {
+              recordOutcome(stats, fallbackOutcome);
+              const combinedStats: SourceSearchStats =
+                std.stats.total > 0 ? mergeSourceSearchStats(stats, std.stats) : stats;
+              const reason =
+                std.resourcesError && std.resourcesError !== "aborted" && std.stats.total === 0
+                  ? std.resourcesError === "unauthorized"
+                    ? "unauthorized"
+                    : std.resourcesError === "timeout"
+                    ? "timeout"
+                    : std.resourcesError === "network"
+                    ? "network"
+                    : classifySourceSearchError(combinedStats)
+                  : classifySourceSearchError(combinedStats);
+
+              if (reason === "no_results") {
+                const expanded = await runExpandedVariantSearch(
+                  combinedStats,
+                  std.resourcesError === null ? std.enabledResources : undefined
+                );
+                if (signal.aborted) return;
+                if (expanded.found) {
+                  set({ searchStats: expanded.stats });
+                } else {
+                  const finalReason: SourceSearchFailureReason = expanded.unauthorized
+                    ? "unauthorized"
+                    : "no_results";
+                  set({
+                    error: formatSourceSearchErrorMessage(q, finalReason, expanded.stats),
+                    errorReason: finalReason,
+                    searchStats: expanded.stats,
+                    loading: false,
+                  });
+                }
+              } else {
+                set({
+                  error: formatSourceSearchErrorMessage(q, reason, combinedStats),
+                  errorReason: reason,
+                  searchStats: combinedStats,
+                  loading: false,
+                });
+              }
+            }
           }
         }
       } else {
-        // Standard navigation: fetch resources, then fetch details one by one
-        const resourcesStart = performance.now();
-        logger.info(`[PERF] API getResources START - query: "${q}"`);
-        
-        try {
-          const rawResources = await api.getResources(signal);
-          const allResources = Array.isArray(rawResources) ? rawResources : [];
-          
-          const resourcesEnd = performance.now();
-          logger.info(`[PERF] API getResources END - took ${(resourcesEnd - resourcesStart).toFixed(2)}ms, resources: ${allResources.length}`);
-          
-          const enabledResources = videoSource.enabledAll
-            ? allResources
-            : allResources.filter((r) => videoSource.sources[r.key]);
+        // Standard navigation: fetch resources, then search with bounded concurrency & per-source timeout
+        const { stats, totalResults, resourcesError, enabledResources } =
+          await runStandardResourceSearch(q);
+        if (signal.aborted) return;
 
-          logger.info(`[PERF] Enabled resources: ${enabledResources.length}/${allResources.length}`);
-          
-          if (enabledResources.length === 0) {
-            logger.error(`[ERROR] No enabled resources available for search`);
-            set({ 
-              error: "没有可用的视频源，请检查设置或联系管理员",
-              loading: false 
-            });
-            return;
-          }
-
-          let firstResultFound = false;
-          let totalResults = 0;
-          const searchPromises = enabledResources.map(async (resource) => {
-            try {
-              const searchStart = performance.now();
-              const { results } = await api.searchVideo(q, resource.key, signal);
-              const searchEnd = performance.now();
-              logger.info(`[PERF] API searchVideo (${resource.name}) took ${(searchEnd - searchStart).toFixed(2)}ms, results: ${results.length}`);
-              
-              if (results.length > 0) {
-                totalResults += results.length;
-                logger.info(`[SUCCESS] Source "${resource.name}" found ${results.length} results for "${q}"`);
-                await processAndSetResults(results, true);
-                if (!firstResultFound) {
-                  set({ loading: false }); // Stop loading indicator on first result
-                  firstResultFound = true;
-                  logger.info(`[SUCCESS] First result found from "${resource.name}", stopping loading indicator`);
-                }
-              } else {
-                logger.warn(`[WARN] Source "${resource.name}" returned 0 results for "${q}"`);
-              }
-            } catch (error) {
-              logger.error(`[ERROR] Failed to fetch from ${resource.name}:`, error);
-            }
-          });
-
-          await Promise.all(searchPromises);
-          
-          // 检查是否找到任何结果
-          if (totalResults === 0) {
-            logger.error(`[ERROR] All sources returned 0 results for "${q}"`);
-            set({ 
-              error: `未找到 "${q}" 的播放源，请尝试其他关键词或稍后重试`,
-              loading: false 
-            });
-          } else {
-            logger.info(`[SUCCESS] Standard search completed, total results: ${totalResults}`);
-          }
-        } catch (resourceError) {
-          logger.error(`[ERROR] Failed to get resources:`, resourceError);
-          set({ 
-            error: `获取视频源失败：${resourceError instanceof Error ? resourceError.message : '网络错误，请稍后重试'}`,
-            loading: false 
+        if (resourcesError) {
+          if (resourcesError === "aborted") return;
+          const reason: SourceSearchFailureReason =
+            resourcesError === "unauthorized"
+              ? "unauthorized"
+              : resourcesError === "timeout"
+              ? "timeout"
+              : resourcesError === "network"
+              ? "network"
+              : "unknown";
+          set({
+            error: formatSourceSearchErrorMessage(q, reason, stats),
+            errorReason: reason,
+            searchStats: stats,
+            loading: false,
           });
           return;
+        }
+
+        if (stats.total === 0 && totalResults === 0) {
+          logger.error(`[ERROR] No enabled resources available for search`);
+          const reason: SourceSearchFailureReason = "no_enabled_sources";
+          set({
+            error: formatSourceSearchErrorMessage(q, reason, stats),
+            errorReason: reason,
+            searchStats: stats,
+            loading: false,
+          });
+          return;
+        }
+
+        if (totalResults === 0 && get().searchResults.length === 0) {
+          const reason = classifySourceSearchError(stats);
+          if (reason === "no_results") {
+            const expanded = await runExpandedVariantSearch(stats, enabledResources);
+            if (signal.aborted) return;
+            if (expanded.found) {
+              logger.info(
+                `[SUCCESS] Expanded search found sources for "${q}" via "${expanded.matchedVariant}"`
+              );
+              set({ searchStats: expanded.stats });
+            } else {
+              const finalReason: SourceSearchFailureReason = expanded.unauthorized
+                ? "unauthorized"
+                : "no_results";
+              logger.error(
+                `[ERROR] All sources and variants returned 0 results for "${q}" (reason: ${finalReason})`,
+                expanded.stats
+              );
+              set({
+                error: formatSourceSearchErrorMessage(q, finalReason, expanded.stats),
+                errorReason: finalReason,
+                searchStats: expanded.stats,
+                loading: false,
+              });
+            }
+          } else {
+            logger.error(
+              `[ERROR] All sources returned 0 results for "${q}" (reason: ${reason})`,
+              stats
+            );
+            set({
+              error: formatSourceSearchErrorMessage(q, reason, stats),
+              errorReason: reason,
+              searchStats: stats,
+              loading: false,
+            });
+          }
+        } else {
+          logger.info(
+            `[SUCCESS] Standard search completed, total results: ${totalResults}, stats: ${JSON.stringify(stats)}`
+          );
+          set({ searchStats: stats });
         }
       }
 
       const favoriteCheckStart = performance.now();
       const finalState = get();
-      
-      // 最终检查：如果所有搜索都完成但仍然没有结果
+
       if (finalState.searchResults.length === 0 && !finalState.error) {
         logger.error(`[ERROR] All search attempts completed but no results found for "${q}"`);
-        set({ error: `未找到 "${q}" 的播放源，请检查标题拼写或稍后重试` });
+        const reason: SourceSearchFailureReason = "no_results";
+        set({
+          error: formatSourceSearchErrorMessage(q, reason, finalState.searchStats),
+          errorReason: reason,
+        });
       } else if (finalState.searchResults.length > 0) {
         logger.info(`[SUCCESS] DetailStore.init completed successfully with ${finalState.searchResults.length} sources`);
       }
@@ -406,7 +1164,9 @@ const useDetailStore = create<DetailState>((set, get) => ({
         logger.info(`[INFO] Checking favorite status for source: ${source}, id: ${id}`);
         try {
           const isFavorited = await FavoriteManager.isFavorited(source, id.toString());
-          set({ isFavorited });
+          if (!signal.aborted) {
+            set({ isFavorited });
+          }
           logger.info(`[INFO] Favorite status: ${isFavorited}`);
         } catch (favoriteError) {
           logger.warn(`[WARN] Failed to check favorite status:`, favoriteError);
@@ -414,24 +1174,36 @@ const useDetailStore = create<DetailState>((set, get) => ({
       } else {
         logger.warn(`[WARN] No detail found after all search attempts for "${q}"`);
       }
-      
+
       const favoriteCheckEnd = performance.now();
       logger.info(`[PERF] Favorite check took ${(favoriteCheckEnd - favoriteCheckStart).toFixed(2)}ms`);
-      
     } catch (e) {
       if ((e as Error).name !== "AbortError") {
         logger.error(`[ERROR] DetailStore.init caught unexpected error:`, e);
-        const errorMessage = e instanceof Error ? e.message : "获取数据失败";
-        set({ error: `搜索失败：${errorMessage}` });
+        const reason = classifyFetchError(e, false, false);
+        const mappedReason: SourceSearchFailureReason =
+          reason === "timeout"
+            ? "timeout"
+            : reason === "network"
+            ? "network"
+            : reason === "unauthorized"
+            ? "unauthorized"
+            : "unknown";
+        set({
+          error: formatSourceSearchErrorMessage(q, mappedReason),
+          errorReason: mappedReason,
+        });
       } else {
         logger.info(`[INFO] DetailStore.init aborted by user`);
       }
     } finally {
-      if (!signal.aborted) {
+      if (!signal.aborted && !backgroundMergeRunning) {
         set({ loading: false, allSourcesLoaded: true });
         logger.info(`[INFO] DetailStore.init cleanup completed`);
+      } else if (!signal.aborted && backgroundMergeRunning) {
+        set({ loading: false });
       }
-      
+
       const perfEnd = performance.now();
       logger.info(`[PERF] DetailStore.init COMPLETE - total time: ${(perfEnd - perfStart).toFixed(2)}ms`);
     }

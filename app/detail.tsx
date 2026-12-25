@@ -8,7 +8,10 @@ import { ThemedView } from "@/components/ThemedView";
 import { ThemedText } from "@/components/ThemedText";
 import { StyledButton } from "@/components/StyledButton";
 import VideoLoadingAnimation from "@/components/VideoLoadingAnimation";
-import useDetailStore, { SearchResultWithResolution } from "@/stores/detailStore";
+import useDetailStore, {
+  SearchResultWithResolution,
+  getSourceFailureStatus,
+} from "@/stores/detailStore";
 import { FontAwesome } from "@expo/vector-icons";
 import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
 import { getCommonResponsiveStyles } from "@/utils/ResponsiveStyles";
@@ -150,6 +153,16 @@ function DetailScreenInner() {
   const abort = useDetailStore((s) => s.abort);
   const isFavorited = useDetailStore((s) => s.isFavorited);
   const toggleFavorite = useDetailStore((s) => s.toggleFavorite);
+  const failedSources = useDetailStore((s) => s.failedSources);
+  const failedSourceDetails = useDetailStore((s) => s.failedSourceDetails);
+
+  const handleRetry = useCallback(() => {
+    if (q) {
+      setPlayRecordState(null);
+      setSelectedEpisodeGroup(0);
+      init(q, source, id);
+    }
+  }, [q, source, id, init]);
 
   const detailOwnerKey =
     detail?.source && detail.id != null ? `${detail.source}+${detail.id.toString()}` : "";
@@ -278,16 +291,47 @@ function DetailScreenInner() {
           <ResponsiveHeader title="詳情" showBackButton />
           <View style={mobileDetailStyles.centerState}>
             <Text style={mobileDetailStyles.errorText}>{error}</Text>
+            {q ? (
+              <TouchableOpacity
+                style={mobileDetailStyles.retryButton}
+                activeOpacity={0.8}
+                onPress={handleRetry}
+                accessibilityRole="button"
+              >
+                <Text style={mobileDetailStyles.retryButtonText}>重試</Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
         </ResponsiveNavigation>
       );
     }
     const content = (
-      <ThemedView style={[commonStyles.center, { flex: 1 }]}>
-        <ThemedText type="subtitle" style={[commonStyles.textMedium, { textAlign: "center", marginBottom: 16 }]}>
+      <ThemedView style={[commonStyles.center, { flex: 1, paddingHorizontal: 24 }]}>
+        <ThemedText
+          type="subtitle"
+          style={[commonStyles.textMedium, { textAlign: "center", marginBottom: 20 }]}
+        >
           {error}
         </ThemedText>
-        {isTV && <StyledButton text="返回" variant="primary" hasTVPreferredFocus onPress={() => router.back()} />}
+        <View style={tvStyles.errorActions}>
+          {q ? (
+            <StyledButton
+              text="重試"
+              variant="primary"
+              hasTVPreferredFocus={isTV}
+              onPress={handleRetry}
+              style={tvStyles.errorActionButton}
+            />
+          ) : null}
+          {isTV && (
+            <StyledButton
+              text="返回"
+              hasTVPreferredFocus={!q}
+              onPress={() => router.back()}
+              style={tvStyles.errorActionButton}
+            />
+          )}
+        </View>
       </ThemedView>
     );
 
@@ -562,12 +606,26 @@ function DetailScreenInner() {
             <View style={tvStyles.wrapGrid}>
               {searchResults.map((item, index) => {
                 const isSelected = detail?.source === item.source;
+                const failureStatus = getSourceFailureStatus(
+                  item.source,
+                  failedSources,
+                  failedSourceDetails
+                );
+                const failureLabel =
+                  failureStatus === "active"
+                    ? "失效"
+                    : failureStatus === "stale"
+                    ? "曾失敗"
+                    : null;
                 return (
                   <StyledButton
                     key={`${item.source}-${index}`}
                     onPress={() => handleSelectSource(item)}
                     isSelected={isSelected}
-                    style={tvStyles.sourceButton}
+                    style={[
+                      tvStyles.sourceButton,
+                      failureStatus === "active" && tvStyles.sourceButtonFailed,
+                    ]}
                   >
                     <ThemedText
                       style={[
@@ -588,6 +646,20 @@ function DetailScreenInner() {
                       <View style={[tvStyles.badge, tvStyles.resBadge]}>
                         <Text style={[tvStyles.badgeText, { fontSize: tvLayout.typography.cardMeta }]}>
                           {item.resolution}
+                        </Text>
+                      </View>
+                    )}
+                    {failureLabel && (
+                      <View
+                        style={[
+                          tvStyles.badge,
+                          failureStatus === "active"
+                            ? tvStyles.failedBadge
+                            : tvStyles.staleFailedBadge,
+                        ]}
+                      >
+                        <Text style={[tvStyles.badgeText, { fontSize: tvLayout.typography.cardMeta }]}>
+                          {failureLabel}
                         </Text>
                       </View>
                     )}
@@ -776,6 +848,17 @@ function DetailScreenInner() {
               {searchResults.map((item, index) => {
                 const isSelected = detail?.source === item.source;
                 const isLast = index === searchResults.length - 1;
+                const failureStatus = getSourceFailureStatus(
+                  item.source,
+                  failedSources,
+                  failedSourceDetails
+                );
+                const failureLabel =
+                  failureStatus === "active"
+                    ? "失效"
+                    : failureStatus === "stale"
+                    ? "曾失敗"
+                    : null;
                 return (
                   <View key={`${item.source}-${index}`}>
                     <TouchableOpacity
@@ -807,6 +890,18 @@ function DetailScreenInner() {
                           {item.resolution ? (
                             <View style={mobileDetailStyles.resBadge}>
                               <Text style={mobileDetailStyles.resBadgeText}>{item.resolution}</Text>
+                            </View>
+                          ) : null}
+                          {failureLabel ? (
+                            <View
+                              style={[
+                                mobileDetailStyles.resBadge,
+                                failureStatus === "active"
+                                  ? tvStyles.failedBadge
+                                  : tvStyles.staleFailedBadge,
+                              ]}
+                            >
+                              <Text style={mobileDetailStyles.resBadgeText}>{failureLabel}</Text>
                             </View>
                           ) : null}
                         </View>
@@ -1135,6 +1230,9 @@ const tvStyles = StyleSheet.create({
   sourceButton: {
     minHeight: 46,
   },
+  sourceButtonFailed: {
+    opacity: 0.72,
+  },
   sourceButtonText: {
     color: "#FFFFFF",
     fontWeight: "600",
@@ -1149,12 +1247,26 @@ const tvStyles = StyleSheet.create({
   resBadge: {
     backgroundColor: "rgba(59, 130, 246, 0.35)",
   },
+  failedBadge: {
+    backgroundColor: "rgba(239, 68, 68, 0.45)",
+  },
+  staleFailedBadge: {
+    backgroundColor: "rgba(245, 158, 11, 0.4)",
+  },
   selectedBadge: {
     backgroundColor: "rgba(0,0,0,0.28)",
   },
   badgeText: {
     color: "#FFFFFF",
     fontWeight: "700",
+  },
+  errorActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 16,
+  },
+  errorActionButton: {
+    minWidth: 120,
   },
   episodeGroupButton: {
     paddingHorizontal: 12,
@@ -1332,6 +1444,21 @@ const mobileDetailStyles = StyleSheet.create({
     color: IOSTheme.colors.secondaryLabel,
     fontSize: IOSTheme.typography.subhead.fontSize,
     textAlign: "center",
+  },
+  retryButton: {
+    marginTop: 18,
+    minWidth: 120,
+    height: 44,
+    paddingHorizontal: 24,
+    borderRadius: IOSTheme.radii.pill,
+    backgroundColor: IOSTheme.colors.accent,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  retryButtonText: {
+    color: IOSTheme.colors.label,
+    fontSize: IOSTheme.typography.headline.fontSize,
+    fontWeight: "600",
   },
   heroRow: {
     flexDirection: "row",

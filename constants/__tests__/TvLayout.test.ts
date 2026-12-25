@@ -10,38 +10,46 @@ import {
 
 describe("TvLayout", () => {
   describe("computeTvSafeMargins", () => {
-    it("computes ~4% horizontal and ~3.5% vertical margins for 1920x1080", () => {
+    it("computes ~2.5% horizontal and ~2.5% vertical margins for 1920x1080", () => {
       const margins = computeTvSafeMargins(1920, 1080);
-      expect(margins.horizontal).toBe(77);
-      expect(margins.vertical).toBe(38);
-      expect(margins.contentWidth).toBe(1920 - 77 * 2);
-      expect(margins.contentHeight).toBe(1080 - 38 * 2);
+      expect(margins.horizontal).toBe(48);
+      expect(margins.vertical).toBe(27);
+      expect(margins.contentWidth).toBe(1920 - 48 * 2);
+      expect(margins.contentHeight).toBe(1080 - 27 * 2);
       expect(margins.left).toBe(margins.right);
       expect(margins.top).toBe(margins.bottom);
     });
 
-    it("computes ~4% horizontal and ~3.5% vertical margins for 960x540 (xhdpi Android TV)", () => {
+    it("computes ~2.5% horizontal and ~2.5% vertical margins for 960x540 (xhdpi Android TV)", () => {
       const margins = computeTvSafeMargins(960, 540);
-      expect(margins.horizontal).toBe(38);
-      expect(margins.vertical).toBe(19);
-      expect(margins.contentWidth).toBe(960 - 38 * 2);
-      expect(margins.contentHeight).toBe(540 - 19 * 2);
+      expect(margins.horizontal).toBe(24);
+      expect(margins.vertical).toBe(14);
+      expect(margins.vertical).toBeGreaterThanOrEqual(12);
+      expect(margins.vertical).toBeLessThanOrEqual(16);
+      expect(margins.left).toBe(margins.right);
+      expect(margins.top).toBe(margins.bottom);
+      expect(margins.contentWidth).toBe(960 - 24 * 2);
+      expect(margins.contentHeight).toBe(540 - 14 * 2);
     });
 
     it("computes reasonable margins for 1280x720 (hdpi Android TV)", () => {
       const margins = computeTvSafeMargins(1280, 720);
-      expect(margins.horizontal).toBe(51);
-      expect(margins.vertical).toBe(25);
+      expect(margins.horizontal).toBe(32);
+      expect(margins.vertical).toBe(18);
+      expect(margins.left).toBe(margins.right);
+      expect(margins.top).toBe(margins.bottom);
+      expect(margins.contentWidth).toBe(1280 - 32 * 2);
+      expect(margins.contentHeight).toBe(720 - 18 * 2);
     });
 
     it("clamps margins at minimum and maximum bounds", () => {
       const tiny = computeTvSafeMargins(400, 300);
-      expect(tiny.horizontal).toBe(24);
-      expect(tiny.vertical).toBe(16);
+      expect(tiny.horizontal).toBe(16);
+      expect(tiny.vertical).toBe(12);
 
       const fourK = computeTvSafeMargins(3840, 2160);
-      expect(fourK.horizontal).toBe(96);
-      expect(fourK.vertical).toBe(54);
+      expect(fourK.horizontal).toBe(64);
+      expect(fourK.vertical).toBe(36);
     });
   });
 
@@ -86,6 +94,10 @@ describe("TvLayout", () => {
         expect(layout.fullGrid.usableWidth + layout.fullGrid.horizontalPadding * 2).toBe(
           layout.margins.contentWidth
         );
+
+        // Ensure card focus scale (1.06) fits within grid horizontal padding without clipping
+        const focusOverflowEachSide = Math.ceil((layout.homeGrid.slotWidth * 0.06) / 2);
+        expect(layout.spacing.gridPaddingH).toBeGreaterThan(focusOverflowEachSide);
       }
     });
 
