@@ -1230,7 +1230,8 @@ const CustomScrollView: React.FC<CustomScrollViewProps> = ({
         onScrollEndDrag={handleScrollEnd}
         onMomentumScrollEnd={handleScrollEnd}
         onContentSizeChange={handleContentSizeChange}
-        scrollEventThrottle={16}
+        scrollEventThrottle={isMobile ? 32 : 16}
+        removeClippedSubviews={isMobile}
         showsVerticalScrollIndicator={responsiveConfig.deviceType !== "tv"}
       >
         {topSpacerHeight > 0 ? <View style={{ height: topSpacerHeight }} /> : null}

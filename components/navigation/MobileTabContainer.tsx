@@ -33,21 +33,20 @@ const MobileTabContainer: React.FC<MobileTabContainerProps> = ({
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
 
-  const handleTabPress = (route: string) => {
-    if (route === "/") {
-      router.push("/");
-    } else {
-      router.push(route as any);
-    }
-  };
-
   const isTabActive = (route: string) => {
     if (route === "/" && pathname === "/") return true;
     if (route !== "/" && pathname === route) return true;
     return false;
   };
 
-  const bottomPadding = Math.max(insets.bottom, 6);
+  const handleTabPress = (route: string) => {
+    if (isTabActive(route)) {
+      return;
+    }
+    router.replace(route as any);
+  };
+
+  const bottomPadding = Math.max(insets.bottom, 8);
 
   return (
     <View style={styles.container}>
@@ -64,12 +63,14 @@ const MobileTabContainer: React.FC<MobileTabContainerProps> = ({
               key={tab.key}
               style={styles.tab}
               onPress={() => handleTabPress(tab.route)}
-              activeOpacity={0.65}
+              activeOpacity={0.7}
               accessibilityRole="tab"
               accessibilityState={{ selected: isActive }}
               accessibilityLabel={tab.label}
             >
-              <IconComponent size={24} color={tintColor} strokeWidth={isActive ? 2.2 : 1.8} />
+              <View style={[styles.iconWrap, isActive && styles.iconWrapActive]}>
+                <IconComponent size={20} color={tintColor} strokeWidth={isActive ? 2.3 : 1.8} />
+              </View>
               <Text
                 style={[
                   styles.tabLabel,
@@ -99,7 +100,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     backgroundColor: IOSTheme.colors.tabBarBackground,
     borderTopWidth: IOSTheme.hairlineWidth,
-    borderTopColor: IOSTheme.colors.separator,
+    borderTopColor: "rgba(255, 255, 255, 0.14)",
     paddingTop: 6,
     paddingHorizontal: 8,
   },
@@ -110,13 +111,21 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    height: IOSTheme.spacing.tabBarHeight - 6,
     minHeight: IOSTheme.spacing.minTouchTarget,
+    paddingVertical: 2,
+  },
+  iconWrap: {
+    paddingHorizontal: 14,
+    paddingVertical: 4,
+    borderRadius: IOSTheme.radii.pill,
+  },
+  iconWrapActive: {
+    backgroundColor: IOSTheme.colors.accentMuted,
   },
   tabLabel: {
     fontSize: IOSTheme.typography.tabLabel.fontSize,
     lineHeight: IOSTheme.typography.tabLabel.lineHeight,
-    marginTop: 3,
+    marginTop: 2,
   },
 });
 

@@ -1,12 +1,11 @@
-import React, { useState, useEffect, useRef, forwardRef, useCallback } from "react";
-import { View, Text, Image, StyleSheet, TouchableOpacity, Alert, Animated } from "react-native";
+import React, { useState, useEffect, useRef, forwardRef, useCallback, useMemo } from "react";
+import { View, Text, Image, StyleSheet, TouchableOpacity, Alert } from "react-native";
 import { useRouter } from "expo-router";
-import { Star, Play } from "lucide-react-native";
+import { Star, Play, Film } from "lucide-react-native";
 import { PlayRecordManager } from "@/services/storage";
 import { API } from "@/services/api";
 import { IOSTheme } from "@/constants/IOSTheme";
 import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
-import { DeviceUtils } from "@/utils/DeviceUtils";
 import Logger from "@/utils/Logger";
 
 const logger = Logger.withTag("VideoCardMobile");
@@ -57,7 +56,7 @@ const VideoCardMobile = React.memo(
     const layout = useResponsiveLayout();
     const cardWidth = propCardWidth ?? layout.cardWidth;
     const cardHeight = propCardHeight ?? layout.cardHeight;
-    const [fadeAnim] = useState(() => new Animated.Value(0));
+    const [failedPosterUri, setFailedPosterUri] = useState<string | null>(null);
 
     const longPressTriggered = useRef(false);
     const longPressResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -105,16 +104,11 @@ const VideoCardMobile = React.memo(
     };
 
     useEffect(() => {
-      Animated.timing(fadeAnim, {
-        toValue: 1,
-        duration: DeviceUtils.getAnimationDuration(260),
-        useNativeDriver: true,
-      }).start();
       return () => {
         clearLongPressResetTimer();
         longPressTriggered.current = false;
       };
-    }, [fadeAnim, clearLongPressResetTimer]);
+    }, [clearLongPressResetTimer]);
 
     const handleLongPress = () => {
       if (progress === undefined) return;
@@ -156,30 +150,55 @@ const VideoCardMobile = React.memo(
       );
     };
 
+    const posterUri = useMemo(
+      () => (poster ? api.getImageProxyUrl(poster) : ""),
+      [api, poster]
+    );
+    const posterSource = useMemo(
+      () => (posterUri ? { uri: posterUri } : undefined),
+      [posterUri]
+    );
+    const handleImageError = useCallback(() => {
+      if (posterUri) {
+        setFailedPosterUri(posterUri);
+      }
+    }, [posterUri]);
+    const showPlaceholder = !posterUri || failedPosterUri === posterUri;
+
     const isContinueWatching = progress !== undefined && progress > 0 && progress < 1;
     const metaParts = [year, sourceName].filter(Boolean) as string[];
     const metaLine = metaParts.join(" · ");
 
     return (
-      <Animated.View style={[styles.wrapper, { width: cardWidth, opacity: fadeAnim }]} ref={ref}>
+      <View style={[styles.wrapper, { width: cardWidth }]} ref={ref}>
         <TouchableOpacity
           onPress={handlePress}
           onPressIn={handlePressIn}
           onPressOut={handlePressOut}
           onLongPress={handleLongPress}
           style={styles.pressable}
-          activeOpacity={0.75}
+          activeOpacity={0.8}
           delayLongPress={650}
         >
           <View style={[styles.posterFrame, { width: cardWidth, height: cardHeight }]}>
-            <Image
-              source={{ uri: api.getImageProxyUrl(poster) }}
-              style={styles.poster}
-              resizeMethod="resize"
-              fadeDuration={0}
-            />
+            {showPlaceholder ? (
+              <View style={styles.placeholder}>
+                <Film size={24} color={IOSTheme.colors.tertiaryLabel} />
+                <Text style={styles.placeholderTitle} numberOfLines={2}>
+                  {title}
+                </Text>
+              </View>
+            ) : (
+              <Image
+                source={posterSource}
+                style={styles.poster}
+                resizeMethod="resize"
+                fadeDuration={0}
+                onError={handleImageError}
+              />
+            )}
 
-            {/* 評分 badge（半透明黑底白字小 pill） */}
+            {/* 評分 badge（iOS 毛玻璃感深底小 pill） */}
             {rate ? (
               <View style={styles.ratingPill}>
                 <Star size={10} color={IOSTheme.colors.warning} fill={IOSTheme.colors.warning} />
@@ -189,7 +208,7 @@ const VideoCardMobile = React.memo(
               </View>
             ) : null}
 
-            {/* 繼續觀看标识 */}
+            {/* 繼續觀看標識 */}
             {isContinueWatching && (
               <View style={styles.continuePill}>
                 <Play size={9} color={IOSTheme.colors.accent} fill={IOSTheme.colors.accent} />
@@ -227,7 +246,7 @@ const VideoCardMobile = React.memo(
             </View>
           </View>
         </TouchableOpacity>
-      </Animated.View>
+      </View>
     );
   }
   )
@@ -245,6 +264,8 @@ const styles = StyleSheet.create({
   posterFrame: {
     borderRadius: IOSTheme.radii.poster,
     backgroundColor: IOSTheme.colors.groupedBackground,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(255, 255, 255, 0.1)",
     overflow: "hidden",
   },
   poster: {
@@ -252,14 +273,31 @@ const styles = StyleSheet.create({
     height: "100%",
     resizeMode: "cover",
   },
+  placeholder: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 10,
+    gap: 8,
+    backgroundColor: IOSTheme.colors.secondaryBackground,
+  },
+  placeholderTitle: {
+    color: IOSTheme.colors.secondaryLabel,
+    fontSize: 11,
+    lineHeight: 15,
+    textAlign: "center",
+    fontWeight: "500",
+  },
   ratingPill: {
     position: "absolute",
     top: 6,
     right: 6,
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: IOSTheme.colors.overlayPill,
+    backgroundColor: "rgba(18, 18, 22, 0.78)",
     borderRadius: IOSTheme.radii.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(255, 255, 255, 0.16)",
     paddingHorizontal: 6,
     paddingVertical: 3,
     gap: 3,
@@ -276,8 +314,10 @@ const styles = StyleSheet.create({
     left: 6,
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: IOSTheme.colors.overlayPill,
+    backgroundColor: "rgba(18, 18, 22, 0.78)",
     borderRadius: IOSTheme.radii.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(10, 132, 255, 0.4)",
     paddingHorizontal: 6,
     paddingVertical: 3,
     gap: 3,
@@ -292,13 +332,13 @@ const styles = StyleSheet.create({
     left: 6,
     right: 6,
     bottom: 6,
-    height: 3,
+    height: 3.5,
     borderRadius: IOSTheme.radii.pill,
     backgroundColor: "rgba(255, 255, 255, 0.25)",
     overflow: "hidden",
   },
   progressFill: {
-    height: 3,
+    height: 3.5,
     borderRadius: IOSTheme.radii.pill,
     backgroundColor: IOSTheme.colors.accent,
   },
@@ -312,7 +352,7 @@ const styles = StyleSheet.create({
     height: 34,
     fontWeight: "600",
     color: IOSTheme.colors.label,
-    letterSpacing: -0.1,
+    letterSpacing: -0.15,
   },
   metaRow: {
     marginTop: 2,
@@ -331,6 +371,7 @@ const styles = StyleSheet.create({
     lineHeight: IOSTheme.typography.caption1.lineHeight,
     color: IOSTheme.colors.accent,
     fontWeight: "500",
+    fontVariant: ["tabular-nums"],
   },
 });
 

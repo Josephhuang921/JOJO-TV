@@ -151,10 +151,10 @@ describe("JOJO v4 focus, playback stability, and crash-guard checks", () => {
     expect(src).not.toContain("useTVEventHandler");
   });
 
-  it("settings version banners display JOJO TV 改版 v24（基於 1.3.14）", () => {
-    expect(readRepoFile("app/settings.tsx")).toContain("JOJO TV 改版 v24（基於 1.3.14）");
+  it("settings version banners display JOJO TV 改版 v25（基於 1.3.14）", () => {
+    expect(readRepoFile("app/settings.tsx")).toContain("JOJO TV 改版 v25（基於 1.3.14）");
     expect(readRepoFile("components/settings/UpdateSection.tsx")).toContain(
-      "JOJO TV 改版 v24（基於 1.3.14）"
+      "JOJO TV 改版 v25（基於 1.3.14）"
     );
   });
 
