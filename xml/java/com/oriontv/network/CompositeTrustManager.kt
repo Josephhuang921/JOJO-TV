@@ -1,19 +1,23 @@
 package com.oriontv.network
 
 import android.content.Context
-import java.net.Socket
-import javax.net.ssl.SSLEngine
-import javax.net.ssl.X509ExtendedTrustManager
+import android.net.http.X509TrustManagerExtensions
 import android.util.Log
 import com.oriontv.R
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509ExtendedTrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -23,6 +27,8 @@ import javax.net.ssl.X509TrustManager
  * - checkServerTrusted tries the system trust manager first, falls back to the
  *   custom KeyStore trust manager on CertificateException, and rethrows the
  *   original system exception if both reject the chain.
+ * - Covers 2-arg, Socket, SSLEngine, and X509TrustManagerExtensions 3-arg
+ *   (host String) entry points with invocation counters and failure telemetry.
  * - getAcceptedIssuers returns the merged array so OkHttp's certificate chain
  *   cleaner recognizes both system and bundled trust anchors.
  * - Never trusts arbitrary certificates and never disables hostname verification.
@@ -39,6 +45,20 @@ class CompositeTrustManager(
     combined.toTypedArray()
   }
 
+  private val systemExtensions: X509TrustManagerExtensions? = try {
+    X509TrustManagerExtensions(systemTrustManager)
+  } catch (_: Throwable) {
+    null
+  }
+
+  private val customExtensions: X509TrustManagerExtensions? = customTrustManager?.let { tm ->
+    try {
+      X509TrustManagerExtensions(tm)
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
   @Throws(CertificateException::class)
   override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {
     systemTrustManager.checkClientTrusted(chain, authType)
@@ -46,66 +66,157 @@ class CompositeTrustManager(
 
   @Throws(CertificateException::class)
   override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
-    try {
-      systemTrustManager.checkServerTrusted(chain, authType)
-    } catch (systemException: CertificateException) {
-      val custom = customTrustManager ?: throw systemException
-      try {
-        custom.checkServerTrusted(chain, authType)
-      } catch (_: CertificateException) {
-        throw systemException
-      }
-    }
+    checkServerTrustedInternal(chain, authType, null, "2arg")
   }
 
   override fun getAcceptedIssuers(): Array<X509Certificate> {
     return mergedAcceptedIssuers.clone()
   }
 
-  // v19: extended trust manager so host-aware checks are invoked by
-  // OkHttp/Conscrypt; fallback logic identical to the two-arg version.
+  // Host-aware overloads invoked by OkHttp/Conscrypt/X509TrustManagerExtensions.
   @Throws(CertificateException::class)
   override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
-    checkServerTrustedInternal(chain, authType, (socket?.remoteSocketAddress as? java.net.InetSocketAddress)?.hostString)
+    val host = (socket?.remoteSocketAddress as? InetSocketAddress)?.hostString
+      ?: (socket as? SSLSocket)?.handshakeSession?.peerHost
+    checkServerTrustedInternal(chain, authType, host, "socket")
   }
 
   @Throws(CertificateException::class)
   override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
-    checkServerTrustedInternal(chain, authType, engine?.peerHost)
+    checkServerTrustedInternal(chain, authType, engine?.peerHost, "engine")
+  }
+
+  /**
+   * Conscrypt/OkHttp X509TrustManagerExtensions entry point (reflected by JVM signature
+   * `(X509Certificate[], String, String) -> List<X509Certificate>`).
+   */
+  @Throws(CertificateException::class)
+  fun checkServerTrusted(
+    chain: Array<X509Certificate>?,
+    authType: String?,
+    host: String?
+  ): List<X509Certificate> {
+    val certs = toX509Array(chain)
+    recordCall(host, "extStr")
+    val safeAuthType = authType ?: ""
+    val safeHost = host ?: ""
+    val sysExt = systemExtensions
+    if (certs == null || safeAuthType.isEmpty() || safeHost.isEmpty() || sysExt == null) {
+      checkServerTrustedInternal(certs, authType, host, "extStr-fallback", countCall = false)
+      return certs?.toList() ?: emptyList()
+    }
+    return try {
+      val cleaned = sysExt.checkServerTrusted(certs, safeAuthType, safeHost)
+      lastSuccessPath = "system"
+      cleaned
+    } catch (systemException: CertificateException) {
+      systemFailCount.incrementAndGet()
+      val customExt = customExtensions
+      if (customExt == null) {
+        val customTm = customTrustManager ?: run {
+          bothFailCount.incrementAndGet()
+          recordFailure(host, systemException, null)
+          throw systemException
+        }
+        try {
+          customTm.checkServerTrusted(certs, authType)
+          customOkCount.incrementAndGet()
+          lastSuccessPath = "custom"
+          certs.toList()
+        } catch (customException: CertificateException) {
+          bothFailCount.incrementAndGet()
+          recordFailure(host, systemException, customException)
+          throw systemException
+        }
+      } else {
+        try {
+          val cleaned = customExt.checkServerTrusted(certs, safeAuthType, safeHost)
+          customOkCount.incrementAndGet()
+          lastSuccessPath = "custom"
+          cleaned
+        } catch (customException: CertificateException) {
+          bothFailCount.incrementAndGet()
+          recordFailure(host, systemException, customException)
+          throw systemException
+        }
+      }
+    }
   }
 
   @Throws(CertificateException::class)
   override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, socket: Socket?) {
-    systemTrustManager.checkClientTrusted(chain as Array<X509Certificate>?, authType)
+    systemTrustManager.checkClientTrusted(toX509Array(chain), authType)
   }
 
   @Throws(CertificateException::class)
   override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?, engine: SSLEngine?) {
-    systemTrustManager.checkClientTrusted(chain as Array<X509Certificate>?, authType)
+    systemTrustManager.checkClientTrusted(toX509Array(chain), authType)
+  }
+
+  private fun toX509Array(chain: Array<out X509Certificate>?): Array<X509Certificate>? {
+    return chain?.let { arr -> Array(arr.size) { i -> arr[i] } }
+  }
+
+  private fun recordCall(host: String?, source: String) {
+    totalCalls.incrementAndGet()
+    when (source) {
+      "2arg" -> calls2Arg.incrementAndGet()
+      "socket" -> callsSocket.incrementAndGet()
+      "engine" -> callsEngine.incrementAndGet()
+      "extStr" -> callsExtStr.incrementAndGet()
+    }
+    if (!host.isNullOrBlank()) {
+      lastHost = host
+    }
+    lastSource = source
   }
 
   @Throws(CertificateException::class)
-  private fun checkServerTrustedInternal(chain: Array<out X509Certificate>?, authType: String?, host: String?) {
+  private fun checkServerTrustedInternal(
+    chain: Array<out X509Certificate>?,
+    authType: String?,
+    host: String?,
+    source: String,
+    countCall: Boolean = true
+  ) {
+    if (countCall) {
+      recordCall(host, source)
+    }
+    val certs = toX509Array(chain)
     try {
-      systemTrustManager.checkServerTrusted(chain as Array<X509Certificate>?, authType)
+      systemTrustManager.checkServerTrusted(certs, authType)
+      lastSuccessPath = "system"
     } catch (systemException: CertificateException) {
+      systemFailCount.incrementAndGet()
       val custom = customTrustManager ?: run {
-        recordFailure(host, systemException)
+        bothFailCount.incrementAndGet()
+        recordFailure(host, systemException, null)
         throw systemException
       }
       try {
-        custom.checkServerTrusted(chain as Array<X509Certificate>?, authType)
-      } catch (_: CertificateException) {
-        recordFailure(host, systemException)
+        custom.checkServerTrusted(certs, authType)
+        customOkCount.incrementAndGet()
+        lastSuccessPath = "custom"
+      } catch (customException: CertificateException) {
+        bothFailCount.incrementAndGet()
+        recordFailure(host, systemException, customException)
         throw systemException
       }
     }
   }
 
-  private fun recordFailure(host: String?, e: CertificateException) {
+  private fun recordFailure(
+    host: String?,
+    systemException: CertificateException,
+    customException: CertificateException?
+  ) {
     lastFailureHost = host
-    lastFailureType = e.javaClass.simpleName + ": " + (e.message ?: "")
-    Log.w(TAG, "checkServerTrusted failed host=$host type=${e.javaClass.simpleName}")
+    lastFailureType = formatShortError(systemException)
+    lastCustomError = customException?.let { formatShortError(it) }
+    Log.w(
+      TAG,
+      "checkServerTrusted failed host=$host sys=${systemException.javaClass.simpleName} custom=${customException?.javaClass?.simpleName ?: "none"}"
+    )
   }
 
   companion object {
@@ -117,14 +228,36 @@ class CompositeTrustManager(
     @Volatile var loadError: String? = null
     @Volatile var lastFailureHost: String? = null
     @Volatile var lastFailureType: String? = null
+    @Volatile var lastCustomError: String? = null
+    @Volatile var lastHost: String? = null
+    @Volatile var lastSource: String? = null
+    @Volatile var lastSuccessPath: String? = null
+
+    private val totalCalls = AtomicInteger(0)
+    private val calls2Arg = AtomicInteger(0)
+    private val callsSocket = AtomicInteger(0)
+    private val callsEngine = AtomicInteger(0)
+    private val callsExtStr = AtomicInteger(0)
+    private val systemFailCount = AtomicInteger(0)
+    private val customOkCount = AtomicInteger(0)
+    private val bothFailCount = AtomicInteger(0)
+
+    private fun formatShortError(t: Throwable): String {
+      val msg = (t.message ?: "").replace('\n', ' ').replace('\r', ' ').take(120)
+      return if (msg.isNotEmpty()) "${t.javaClass.simpleName}: $msg" else t.javaClass.simpleName
+    }
 
     @JvmStatic
     fun getDiagnostics(): String {
       val inst = instance
       val issuers = try { inst?.getAcceptedIssuers()?.size ?: 0 } catch (_: Throwable) { 0 }
       return "enabled=${inst != null};customRoots=$customRootsLoaded;acceptedIssuers=$issuers;" +
+        "calls=${totalCalls.get()}(2a=${calls2Arg.get()},s=${callsSocket.get()},e=${callsEngine.get()},x=${callsExtStr.get()});" +
+        "lastHost=${lastHost ?: "none"};lastSrc=${lastSource ?: "none"};" +
+        "sysFail=${systemFailCount.get()};customOk=${customOkCount.get()};bothFail=${bothFailCount.get()};" +
+        "lastOk=${lastSuccessPath ?: "none"};" +
         "loadError=${loadError ?: "none"};lastFailureHost=${lastFailureHost ?: "none"};" +
-        "lastFailure=${lastFailureType ?: "none"}"
+        "lastFailure=${lastFailureType ?: "none"};lastCustomErr=${lastCustomError ?: "none"}"
     }
 
     @JvmStatic

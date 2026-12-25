@@ -2,16 +2,21 @@ import React, { useEffect, useState } from "react";
 import { View, StyleSheet } from "react-native";
 import { ThemedText } from "@/components/ThemedText";
 import { Colors } from "@/constants/Colors";
-import { getTrustDiagnostics, selfCheckFfzyTls } from "@/services/trustDiagnostics";
+import { runTrustDiagnosticsSuite } from "@/services/trustDiagnostics";
 
-/** v19: non-focusable diagnostics so ffzy SSL state is visible on the TV. */
+/** v22: non-focusable diagnostics; reads TM counters AFTER JS + native self-checks finish. */
 export const TrustDiagnosticsSection: React.FC = () => {
-  const [diag, setDiag] = useState("讀取中…");
-  const [selfCheck, setSelfCheck] = useState("自檢中…");
+  const [diag, setDiag] = useState("自檢完成後讀取…");
+  const [jsCheck, setJsCheck] = useState("自檢中…");
+  const [nativeCheck, setNativeCheck] = useState("自檢中…");
   useEffect(() => {
     let alive = true;
-    getTrustDiagnostics().then((d) => alive && setDiag(d));
-    selfCheckFfzyTls().then((r) => alive && setSelfCheck(r));
+    runTrustDiagnosticsSuite().then((result) => {
+      if (!alive) return;
+      setJsCheck(result.jsSelfCheck);
+      setNativeCheck(result.nativeSelfCheck);
+      setDiag(result.diagnostics);
+    });
     return () => {
       alive = false;
     };
@@ -20,7 +25,8 @@ export const TrustDiagnosticsSection: React.FC = () => {
     <View style={styles.card} accessible={false}>
       <ThemedText style={styles.title}>憑證信任診斷（ffzy）</ThemedText>
       <ThemedText style={styles.line}>{diag}</ThemedText>
-      <ThemedText style={styles.line}>ffzy 自檢：{selfCheck}</ThemedText>
+      <ThemedText style={styles.line}>JS fetch 自檢：{jsCheck}</ThemedText>
+      <ThemedText style={styles.line}>原生 TLS 自檢：{nativeCheck}</ThemedText>
     </View>
   );
 };

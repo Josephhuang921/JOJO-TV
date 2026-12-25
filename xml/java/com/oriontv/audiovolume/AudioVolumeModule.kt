@@ -19,12 +19,16 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.UiThreadUtil
+import java.net.URL
 import java.util.ArrayDeque
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.HttpsURLConnection
 import kotlin.math.abs
 
 /**
@@ -178,6 +182,56 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
     } catch (t: Throwable) {
       promise.resolve("enabled=false;loadError=" + t.javaClass.simpleName)
     }
+  }
+
+  @ReactMethod
+  fun selfCheckFfzyTlsNative(promise: Promise) {
+    val appCtx = reactApplicationContext
+    Thread({
+      var conn: HttpsURLConnection? = null
+      try {
+        val tm = com.oriontv.network.CompositeTrustManager.getOrCreate(appCtx)
+        val sslFactory = com.oriontv.network.CompositeTrustManager.createSslSocketFactory(tm)
+        val url = URL(FFZY_SELF_CHECK_URL)
+        conn = (url.openConnection() as HttpsURLConnection).apply {
+          sslSocketFactory = sslFactory
+          requestMethod = "GET"
+          connectTimeout = FFZY_SELF_CHECK_TIMEOUT_MS
+          readTimeout = FFZY_SELF_CHECK_TIMEOUT_MS
+          instanceFollowRedirects = false
+          useCaches = false
+          setRequestProperty("User-Agent", "Mozilla/5.0")
+        }
+        val code = conn.responseCode
+        promise.resolve("TLS OK (HTTP $code)")
+      } catch (t: Throwable) {
+        promise.resolve("TLS 失敗 (${formatThrowableChain(t)})")
+      } finally {
+        try {
+          conn?.disconnect()
+        } catch (_: Throwable) {
+          // Ignore disconnect errors
+        }
+      }
+    }, "FfzyTlsSelfCheck").start()
+  }
+
+  private fun formatThrowableChain(root: Throwable): String {
+    val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    val parts = ArrayList<String>()
+    var current: Throwable? = root
+    var depth = 0
+    while (current != null && depth < 6 && seen.add(current)) {
+      val msg = (current.message ?: "")
+        .replace('\n', ' ')
+        .replace('\r', ' ')
+        .take(100)
+      val part = if (msg.isNotEmpty()) "${current.javaClass.simpleName}: $msg" else current.javaClass.simpleName
+      parts.add(part)
+      current = current.cause
+      depth += 1
+    }
+    return parts.joinToString(" <- ").take(320)
   }
 
   @ReactMethod
@@ -769,6 +823,8 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   companion object {
     const val MODULE_NAME = "AudioVolume"
     private const val TAG = "AudioVolumeModule"
+    private const val FFZY_SELF_CHECK_URL = "https://vip.ffzy-online2.com/"
+    private const val FFZY_SELF_CHECK_TIMEOUT_MS = 8000
 
     private const val GLOBAL_AUDIO_SESSION_ID = 0
     private const val EFFECT_PRIORITY = 0

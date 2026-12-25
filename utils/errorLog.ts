@@ -16,6 +16,9 @@ export interface AppErrorEntry {
   page?: string;
   stage?: string;
   host?: string;
+  source?: string;
+  elapsedMs?: number;
+  errorType?: string;
 }
 
 /**
@@ -58,12 +61,27 @@ export const buildAppErrorEntry = (
   }
 ): AppErrorEntry => {
   const host = entry.host ?? (entry.rawUrl ? extractHostSafe(entry.rawUrl) : undefined);
+  const elapsedMs =
+    typeof entry.elapsedMs === "number" && Number.isFinite(entry.elapsedMs) && entry.elapsedMs >= 0
+      ? Math.round(entry.elapsedMs)
+      : undefined;
+  const errorType =
+    typeof entry.errorType === "string" && entry.errorType.trim()
+      ? entry.errorType.trim().slice(0, 64)
+      : undefined;
+  const source =
+    typeof entry.source === "string" && entry.source.trim()
+      ? entry.source.trim().slice(0, 64)
+      : undefined;
   return {
     timestamp: entry.timestamp ?? Date.now(),
     type: entry.type,
     message: sanitizeErrorMessage(entry.message),
     ...(entry.page ? { page: String(entry.page).slice(0, 64) } : {}),
     ...(entry.stage ? { stage: String(entry.stage).slice(0, 64) } : {}),
+    ...(source ? { source } : {}),
+    ...(errorType ? { errorType } : {}),
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
     ...(host ? { host } : {}),
   };
 };

@@ -56,11 +56,13 @@ jest.mock("@/stores/settingsStore", () => ({
   },
 }));
 
+import Toast from "react-native-toast-message";
 import { AVPlaybackStatusSuccess } from "expo-av";
 import { PlayRecordManager, PlayerSettingsManager, LastPlaybackErrorManager } from "@/services/storage";
 import { adFilterService } from "@/services/adFilterService";
 import { recordSourceFailure, recordSourceSuccess } from "@/services/sourceHealth";
 import { useSettingsStore } from "@/stores/settingsStore";
+import { AppErrorLogManager } from "@/utils/errorLog";
 import { MAX_AUTO_SOURCE_SWITCHES } from "@/utils/playbackWatchdog";
 import { ALL_SOURCES_FAILED_MESSAGE } from "@/utils/playbackError";
 import useDetailStore from "../detailStore";
@@ -876,6 +878,163 @@ describe("playerStore A1 & A2", () => {
       usePlayerStore.setState({ playbackAttemptId: 78 });
       usePlayerStore.getState().setPlaybackError("找不到影片詳情", "detail");
       expect(recordSourceFailure).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("v22: estimatedDurationMillis, seek feedback, and diagnostics metadata", () => {
+    it("propagates adFilter keptDuration as estimatedDurationMillis and drives progress/seek", async () => {
+      (useSettingsStore.getState as jest.Mock).mockReturnValue({ adFilterEnabled: true });
+      (adFilterService.resolvePlayableUrl as jest.Mock).mockResolvedValueOnce({
+        url: "http://127.0.0.1:12346/adfilter/1/est.m3u8",
+        filtered: true,
+        reason: "media",
+        stats: {
+          origBlocks: 3,
+          keptBlocks: 2,
+          removedBlocks: 1,
+          origSegments: 100,
+          keptSegments: 90,
+          origDuration: 1000,
+          keptDuration: 900,
+          removedDuration: 100,
+          hasDiscontinuity: true,
+          safetyTripped: false,
+          filterApplied: true,
+          isLive: false,
+        },
+      });
+
+      const episodes = sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` }));
+      const setPositionAsync = jest.fn(async () => undefined);
+      usePlayerStore.setState({
+        episodes,
+        currentEpisodeIndex: 0,
+        videoRef: { current: { setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState()._resolveEpisodeUrl(0, episodes);
+      expect(usePlayerStore.getState().estimatedDurationMillis).toBe(900000);
+
+      // Native status omits durationMillis -> progressPosition uses estimatedDurationMillis
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({
+          uri: "http://127.0.0.1:12346/adfilter/1/est.m3u8",
+          durationMillis: 0,
+          positionMillis: 225000,
+        })
+      );
+      expect(usePlayerStore.getState().progressPosition).toBeCloseTo(0.25, 3);
+
+      // Seek computes seekPosition from estimatedDurationMillis
+      await usePlayerStore.getState().seek(45000);
+      expect(setPositionAsync).toHaveBeenCalledWith(270000);
+      expect(usePlayerStore.getState().seekPosition).toBeCloseTo(0.3, 3);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(270000);
+
+      // Reset clears estimatedDurationMillis
+      usePlayerStore.getState().reset();
+      expect(usePlayerStore.getState().estimatedDurationMillis).toBe(0);
+    });
+
+    it("shows Toast when seeking before loaded or when setPositionAsync fails without mutating seek state", async () => {
+      usePlayerStore.setState({
+        status: null,
+        isSeeking: false,
+        lastSeekTargetMs: 0,
+      });
+      await usePlayerStore.getState().seek(30000);
+      expect(Toast.show).toHaveBeenCalledWith(
+        expect.objectContaining({ text1: "影片載入中，暫無法快轉/快退" })
+      );
+
+      (Toast.show as jest.Mock).mockClear();
+      const setPositionAsync = jest.fn(async () => {
+        throw new Error("seek unsupported");
+      });
+      usePlayerStore.setState({
+        status: makeLoadedStatus({ positionMillis: 10000, durationMillis: 120000 }),
+        videoRef: { current: { setPositionAsync } } as any,
+        isSeeking: false,
+        lastSeekTargetMs: 0,
+        seekSeq: 0,
+      });
+
+      await usePlayerStore.getState().seek(30000);
+      expect(Toast.show).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "error", text1: "快轉/快退失敗" })
+      );
+      expect(usePlayerStore.getState().isSeeking).toBe(false);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(0);
+      expect(usePlayerStore.getState().seekSeq).toBe(0);
+    });
+
+    it("shows target time Toast feedback when seeking with no real or estimated duration", async () => {
+      const setPositionAsync = jest.fn(async () => undefined);
+      usePlayerStore.setState({
+        status: makeLoadedStatus({ positionMillis: 60000, durationMillis: 0 }),
+        estimatedDurationMillis: 0,
+        videoRef: { current: { setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState().seek(30000);
+      expect(setPositionAsync).toHaveBeenCalledWith(90000);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(90000);
+      expect(Toast.show).toHaveBeenCalledWith(
+        expect.objectContaining({ text1: "快轉至 01:30" })
+      );
+    });
+
+    it("records source, stage, errorType, and elapsedMs on watchdog_timeout and fallback diagnostics", async () => {
+      const recordSpy = jest.spyOn(AppErrorLogManager, "record").mockResolvedValue({
+        timestamp: Date.now(),
+        type: "playback",
+        message: "ok",
+      });
+
+      const episodes = sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` }));
+      usePlayerStore.setState({
+        episodes,
+        currentEpisodeIndex: 0,
+        resolvedEpisodeUrl: "https://vip.ffzy-online2.com/ep1.m3u8?token=SECRET",
+        playbackAttemptId: 11,
+      });
+
+      usePlayerStore.getState().watchdogFallbackToOriginal("timeout");
+      expect(LastPlaybackErrorManager.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stage: "fallback",
+          source: "src1",
+          errorType: "timeout",
+        })
+      );
+      expect(recordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stage: "fallback",
+          source: "src1",
+          errorType: "timeout",
+        })
+      );
+
+      recordSpy.mockClear();
+      (LastPlaybackErrorManager.save as jest.Mock).mockClear();
+      await usePlayerStore
+        .getState()
+        .handleVideoError("network", "https://vip.ffzy-online2.com/ep1.m3u8?token=SECRET", "watchdog_timeout");
+      expect(LastPlaybackErrorManager.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stage: "watchdog_timeout",
+          source: "src1",
+          errorType: "timeout",
+        })
+      );
+      expect(recordSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stage: "watchdog_timeout",
+          source: "src1",
+          errorType: "timeout",
+        })
+      );
+      recordSpy.mockRestore();
     });
   });
 });

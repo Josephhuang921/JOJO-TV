@@ -93,6 +93,27 @@ export const LIVE_RECONNECT_BASE_DELAY_MS = 1000;
 export const LIVE_RECONNECT_MAX_DELAY_MS = 8000;
 
 /**
+ * Resolve the effective playback duration in milliseconds, preferring the native
+ * player's reported durationMillis and falling back to an estimated playlist duration.
+ */
+export function resolveEffectiveDurationMillis(
+  durationMillis?: number | null,
+  estimatedDurationMillis?: number | null
+): { millis: number; isEstimated: boolean } {
+  if (typeof durationMillis === "number" && Number.isFinite(durationMillis) && durationMillis > 0) {
+    return { millis: durationMillis, isEstimated: false };
+  }
+  if (
+    typeof estimatedDurationMillis === "number" &&
+    Number.isFinite(estimatedDurationMillis) &&
+    estimatedDurationMillis > 0
+  ) {
+    return { millis: estimatedDurationMillis, isEstimated: true };
+  }
+  return { millis: 0, isEstimated: false };
+}
+
+/**
  * Bounded exponential backoff delay for live-stream automatic reconnect attempts.
  */
 export function getLiveReconnectDelayMs(attempt: number): number {

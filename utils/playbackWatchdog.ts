@@ -65,6 +65,7 @@ export interface WatchdogSourceUpdate {
 export interface WatchdogStatusSample {
   isLoaded: boolean;
   isPlaying?: boolean;
+  isBuffering?: boolean;
   positionMillis?: number;
   shouldPlay?: boolean;
   isSeeking?: boolean;
@@ -160,8 +161,8 @@ export function evaluatePlaybackStatus(
     return state;
   }
 
-  // Confirmed playing (unless currently seeking)
-  if (status.isPlaying && !status.isSeeking) {
+  // Confirmed playing (unless currently buffering or seeking)
+  if (status.isPlaying && !status.isBuffering && !status.isSeeking) {
     return {
       ...state,
       phase: "playing",
@@ -283,6 +284,27 @@ export function resolveWatchdogTimeout(
       message: WATCHDOG_TIMEOUT_ERROR_MESSAGE,
     },
   };
+}
+
+/**
+ * Decide whether a play-stage watchdog timeout should attempt automatic source
+ * switching (respecting MAX_AUTO_SOURCE_SWITCHES) instead of immediately showing
+ * the error screen.
+ */
+export function shouldAutoSwitchOnWatchdogTimeout(input: {
+  stage: WatchdogStage;
+  hasDetail: boolean;
+  hasFailedUrl: boolean;
+  autoSourceSwitchCount: number;
+  maxAutoSourceSwitches?: number;
+}): boolean {
+  const max = input.maxAutoSourceSwitches ?? MAX_AUTO_SOURCE_SWITCHES;
+  return (
+    input.stage === "play" &&
+    input.hasDetail &&
+    input.hasFailedUrl &&
+    input.autoSourceSwitchCount < max
+  );
 }
 
 export function resetWatchdog(state: WatchdogSnapshot): WatchdogSnapshot {

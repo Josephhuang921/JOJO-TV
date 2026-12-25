@@ -32,6 +32,7 @@ import {
   PLAYBACK_WATCHDOG_TIMEOUT_MS,
   PlaybackWatchdogController,
   resolvePlayBackAction,
+  shouldAutoSwitchOnWatchdogTimeout,
 } from "@/utils/playbackWatchdog";
 import {
   normalizePlayableUri,
@@ -447,10 +448,30 @@ function PlayScreenInner() {
           } else if (action.type === "fallback_to_original") {
             store.watchdogFallbackToOriginal("timeout");
           } else if (action.type === "show_error") {
-            store.setPlaybackError(
-              action.message,
-              action.stage === "detail" ? "detail" : "watchdog_timeout"
-            );
+            const failedUrl =
+              store.resolvedEpisodeUrl ||
+              store.episodes[store.currentEpisodeIndex]?.url ||
+              "";
+            const hasDetail = Boolean(useDetailStore.getState().detail);
+            if (
+              shouldAutoSwitchOnWatchdogTimeout({
+                stage: action.stage,
+                hasDetail,
+                hasFailedUrl: Boolean(failedUrl),
+                autoSourceSwitchCount: store.autoSourceSwitchCount,
+              })
+            ) {
+              store.handleVideoError("network", failedUrl, "watchdog_timeout", {
+                attemptId: store.playbackAttemptId,
+                expectedUrl: failedUrl,
+              });
+            } else {
+              store.setPlaybackError(
+                action.message,
+                action.stage === "detail" ? "detail" : "watchdog_timeout",
+                failedUrl || undefined
+              );
+            }
           }
         },
       });

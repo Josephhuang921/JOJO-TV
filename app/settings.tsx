@@ -316,7 +316,7 @@ export default function SettingsScreen() {
       {/* 版本資訊 Grouped Card */}
       <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
       <View style={mobileSettingsStyles.versionCard}>
-        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v20（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v22（基於 1.3.14）</Text>
         <Text style={mobileSettingsStyles.versionSub}>
           自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
         </Text>
@@ -374,6 +374,9 @@ export default function SettingsScreen() {
                     </Text>
                     <Text style={mobileSettingsStyles.diagEntryMessage}>
                       {entry.message}
+                      {entry.source ? ` · 來源：${entry.source}` : ""}
+                      {entry.errorType ? ` · 類型：${entry.errorType}` : ""}
+                      {entry.elapsedMs !== undefined ? ` · 耗時：${(entry.elapsedMs / 1000).toFixed(1)}s` : ""}
                       {entry.host ? ` · 主機：${entry.host}` : ""}
                     </Text>
                   </View>
@@ -397,11 +400,18 @@ export default function SettingsScreen() {
                         詳細：{lastPlaybackError.detail}
                       </Text>
                     )}
-                  {(lastPlaybackError.source || lastPlaybackError.episodeIndex !== undefined) && (
+                  {(lastPlaybackError.source ||
+                    lastPlaybackError.episodeIndex !== undefined ||
+                    lastPlaybackError.errorType ||
+                    lastPlaybackError.elapsedMs !== undefined) && (
                     <Text style={mobileSettingsStyles.diagEntryMeta}>
                       來源/集數：{lastPlaybackError.source || "-"}
                       {lastPlaybackError.episodeIndex !== undefined
                         ? ` · 第 ${lastPlaybackError.episodeIndex} 集`
+                        : ""}
+                      {lastPlaybackError.errorType ? ` · 類型：${lastPlaybackError.errorType}` : ""}
+                      {lastPlaybackError.elapsedMs !== undefined
+                        ? ` · 耗時：${(lastPlaybackError.elapsedMs / 1000).toFixed(1)}s`
                         : ""}
                     </Text>
                   )}
@@ -449,7 +459,7 @@ export default function SettingsScreen() {
         <View style={isTV ? dynamicStyles.tvContentWidth : dynamicStyles.scrollView}>
           <View style={dynamicStyles.versionBanner}>
             <ThemedText style={dynamicStyles.versionBannerText}>
-              JOJO TV 改版 v20（基於 1.3.14）
+              JOJO TV 改版 v22（基於 1.3.14）
             </ThemedText>
             <ThemedText style={dynamicStyles.versionBannerSub}>
               自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
@@ -492,6 +502,9 @@ export default function SettingsScreen() {
                     </ThemedText>
                     <ThemedText style={dynamicStyles.diagLine}>
                       訊息：{entry.message}
+                      {entry.source ? ` · 來源：${entry.source}` : ""}
+                      {entry.errorType ? ` · 類型：${entry.errorType}` : ""}
+                      {entry.elapsedMs !== undefined ? ` · 耗時：${(entry.elapsedMs / 1000).toFixed(1)}s` : ""}
                       {entry.host ? ` · 主機：${entry.host}` : ""}
                     </ThemedText>
                   </View>
@@ -510,10 +523,17 @@ export default function SettingsScreen() {
                           詳細：{lastPlaybackError.detail}
                         </ThemedText>
                       )}
-                    {(lastPlaybackError.source || lastPlaybackError.episodeIndex !== undefined) && (
+                    {(lastPlaybackError.source ||
+                      lastPlaybackError.episodeIndex !== undefined ||
+                      lastPlaybackError.errorType ||
+                      lastPlaybackError.elapsedMs !== undefined) && (
                       <ThemedText style={dynamicStyles.diagLine}>
                         來源/集數：{lastPlaybackError.source || "-"}
                         {lastPlaybackError.episodeIndex !== undefined ? ` · 第 ${lastPlaybackError.episodeIndex} 集` : ""}
+                        {lastPlaybackError.errorType ? ` · 類型：${lastPlaybackError.errorType}` : ""}
+                        {lastPlaybackError.elapsedMs !== undefined
+                          ? ` · 耗時：${(lastPlaybackError.elapsedMs / 1000).toFixed(1)}s`
+                          : ""}
                       </ThemedText>
                     )}
                     {lastPlaybackError.host && (

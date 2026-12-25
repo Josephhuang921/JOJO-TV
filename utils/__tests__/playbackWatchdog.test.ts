@@ -1,4 +1,5 @@
 import {
+  MAX_AUTO_SOURCE_SWITCHES,
   PLAYBACK_WATCHDOG_TIMEOUT_MS,
   PlaybackWatchdogController,
   WATCHDOG_TIMEOUT_ERROR_MESSAGE,
@@ -7,6 +8,7 @@ import {
   resetWatchdogBaselineOnSeek,
   resolvePlayBackAction,
   resolveWatchdogTimeout,
+  shouldAutoSwitchOnWatchdogTimeout,
   startWatchdog,
   updateWatchdogSource,
 } from "../playbackWatchdog";
@@ -441,6 +443,90 @@ describe("playbackWatchdog", () => {
       // resetWatchdogBaselineOnSeek is a no-op when not watching
       const idle = createInitialWatchdogState();
       expect(resetWatchdogBaselineOnSeek(idle, 5000)).toBe(idle);
+    });
+  });
+
+  describe("v22 buffering guard & auto source switch policy", () => {
+    it("does not disarm watchdog while isPlaying=true but isBuffering=true at startup", () => {
+      const onAction = jest.fn();
+      const controller = new PlaybackWatchdogController({
+        timeoutMs: 10_000,
+        onAction,
+      });
+
+      controller.start({
+        url: "https://cdn.example.com/raw.m3u8",
+        isLocalFiltered: false,
+        isResolving: false,
+      });
+
+      // Stuck buffering even though player reports isPlaying=true
+      controller.onPlaybackStatus({
+        isLoaded: true,
+        isPlaying: true,
+        isBuffering: true,
+        positionMillis: 0,
+      });
+      expect(controller.getState().phase).toBe("watching");
+
+      jest.advanceTimersByTime(10_000);
+      expect(onAction).toHaveBeenCalledTimes(1);
+      expect(onAction.mock.calls[0][0]).toEqual({
+        type: "show_error",
+        stage: "play",
+        message: WATCHDOG_TIMEOUT_ERROR_MESSAGE,
+      });
+    });
+
+    it("shouldAutoSwitchOnWatchdogTimeout honors stage, detail, url, and MAX_AUTO_SOURCE_SWITCHES", () => {
+      expect(
+        shouldAutoSwitchOnWatchdogTimeout({
+          stage: "play",
+          hasDetail: true,
+          hasFailedUrl: true,
+          autoSourceSwitchCount: 0,
+        })
+      ).toBe(true);
+      expect(
+        shouldAutoSwitchOnWatchdogTimeout({
+          stage: "play",
+          hasDetail: true,
+          hasFailedUrl: true,
+          autoSourceSwitchCount: MAX_AUTO_SOURCE_SWITCHES - 1,
+        })
+      ).toBe(true);
+      expect(
+        shouldAutoSwitchOnWatchdogTimeout({
+          stage: "play",
+          hasDetail: true,
+          hasFailedUrl: true,
+          autoSourceSwitchCount: MAX_AUTO_SOURCE_SWITCHES,
+        })
+      ).toBe(false);
+      expect(
+        shouldAutoSwitchOnWatchdogTimeout({
+          stage: "detail",
+          hasDetail: true,
+          hasFailedUrl: true,
+          autoSourceSwitchCount: 0,
+        })
+      ).toBe(false);
+      expect(
+        shouldAutoSwitchOnWatchdogTimeout({
+          stage: "play",
+          hasDetail: false,
+          hasFailedUrl: true,
+          autoSourceSwitchCount: 0,
+        })
+      ).toBe(false);
+      expect(
+        shouldAutoSwitchOnWatchdogTimeout({
+          stage: "play",
+          hasDetail: true,
+          hasFailedUrl: false,
+          autoSourceSwitchCount: 0,
+        })
+      ).toBe(false);
     });
   });
 });

@@ -871,6 +871,8 @@ export interface ProcessPlaylistResult {
     | "validation_failed"
     | "error";
   stats?: FilterStats;
+  /** Representative playback duration in seconds (max non-live variant duration for master). */
+  estimatedDurationSec?: number;
   childCount?: number;
   rewrittenChildren?: number;
 }
@@ -962,6 +964,7 @@ export async function processPlaylistRecursive(
 
       const childMap = new Map<string, string>();
       const childStatsList: FilterStats[] = [];
+      let representativeDurationSec = 0;
       let rewrittenChildren = 0;
 
       for (let i = 0; i < children.length; i++) {
@@ -974,6 +977,10 @@ export async function processPlaylistRecursive(
         childMap.set(childUrl, res.url);
         if (res.stats) {
           childStatsList.push(res.stats);
+          const candidate = res.estimatedDurationSec ?? (!res.stats.isLive ? res.stats.keptDuration : 0);
+          if (candidate > representativeDurationSec) {
+            representativeDurationSec = candidate;
+          }
         }
         if (res.filtered) {
           rewrittenChildren += 1;
@@ -1018,12 +1025,16 @@ export async function processPlaylistRecursive(
             )
           : undefined;
 
+      const estimatedDurationSec =
+        representativeDurationSec > 0 ? representativeDurationSec : undefined;
+
       if (rewrittenChildren === 0) {
         return {
           url: finalUrl,
           filtered: false,
           reason: "master",
           stats: aggregatedStats,
+          estimatedDurationSec,
           childCount: children.length,
           rewrittenChildren: 0,
         };
@@ -1037,6 +1048,7 @@ export async function processPlaylistRecursive(
           filtered: false,
           reason: "validation_failed",
           stats: aggregatedStats,
+          estimatedDurationSec,
           childCount: children.length,
           rewrittenChildren: 0,
         };
@@ -1048,6 +1060,7 @@ export async function processPlaylistRecursive(
         filtered: true,
         reason: "master",
         stats: aggregatedStats,
+        estimatedDurationSec,
         childCount: children.length,
         rewrittenChildren,
       };
@@ -1063,12 +1076,17 @@ export async function processPlaylistRecursive(
     }
 
     const result = filterMediaPlaylist(text, finalUrl, { removeAds });
+    const mediaEstimatedDurationSec =
+      !result.stats.isLive && result.stats.keptDuration > 0
+        ? result.stats.keptDuration
+        : undefined;
     if (result.stats.removedBlocks === 0) {
       return {
         url: finalUrl,
         filtered: false,
         reason: "unchanged",
         stats: result.stats,
+        estimatedDurationSec: mediaEstimatedDurationSec,
       };
     }
 
@@ -1079,6 +1097,7 @@ export async function processPlaylistRecursive(
         filtered: false,
         reason: "validation_failed",
         stats: result.stats,
+        estimatedDurationSec: mediaEstimatedDurationSec,
       };
     }
 
@@ -1087,6 +1106,7 @@ export async function processPlaylistRecursive(
       url: localUrl,
       filtered: true,
       stats: result.stats,
+      estimatedDurationSec: mediaEstimatedDurationSec,
     };
   };
 

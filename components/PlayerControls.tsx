@@ -9,6 +9,7 @@ import usePlayerStore from "@/stores/playerStore";
 import useDetailStore from "@/stores/detailStore";
 import { useSources } from "@/stores/sourceStore";
 import { formatDuration } from "@/utils/formatTime";
+import { resolveEffectiveDurationMillis } from "@/utils/playbackHelpers";
 import { useTvLayout } from "@/components/TvSafeArea";
 import { Colors } from "@/constants/Colors";
 
@@ -25,13 +26,20 @@ interface PlayerControlsProps {
 const PlayerProgressSection = React.memo(() => {
   const isSeeking = usePlayerStore((s) => s.isSeeking);
   const seekPosition = usePlayerStore((s) => s.seekPosition);
+  const lastSeekTargetMs = usePlayerStore((s) => s.lastSeekTargetMs);
   const progressPosition = usePlayerStore((s) => s.progressPosition);
+  const estimatedDurationMillis = usePlayerStore((s) => s.estimatedDurationMillis);
   const isLoaded = usePlayerStore((s) => Boolean(s.status?.isLoaded));
-  const durationMillis = usePlayerStore((s) =>
+  const realDurationMillis = usePlayerStore((s) =>
     s.status?.isLoaded ? s.status.durationMillis || 0 : 0
   );
   const positionMillis = usePlayerStore((s) =>
     s.status?.isLoaded ? s.status.positionMillis || 0 : 0
+  );
+
+  const { millis: durationMillis, isEstimated } = resolveEffectiveDurationMillis(
+    realDurationMillis,
+    estimatedDurationMillis
   );
 
   const rawProgress = isSeeking ? seekPosition : progressPosition;
@@ -40,10 +48,18 @@ const PlayerProgressSection = React.memo(() => {
     : 0;
   const progressPercent = `${progressRatio * 100}%` as const;
   const displayedPositionMillis = isLoaded
-    ? isSeeking && durationMillis > 0
-      ? progressRatio * durationMillis
+    ? isSeeking
+      ? durationMillis > 0
+        ? progressRatio * durationMillis
+        : lastSeekTargetMs
       : positionMillis
     : 0;
+  const durationLabel =
+    durationMillis > 0
+      ? isEstimated
+        ? `~${formatDuration(durationMillis)}`
+        : formatDuration(durationMillis)
+      : "--:--";
 
   return (
     <>
@@ -71,8 +87,8 @@ const PlayerProgressSection = React.memo(() => {
 
       <ThemedText style={styles.timeText}>
         {isLoaded
-          ? `${formatDuration(displayedPositionMillis)} / ${formatDuration(durationMillis)}`
-          : "00:00 / 00:00"}
+          ? `${formatDuration(displayedPositionMillis)} / ${durationLabel}`
+          : "00:00 / --:--"}
       </ThemedText>
     </>
   );

@@ -73,6 +73,8 @@ export interface LastPlaybackError {
   source?: string;
   episodeIndex?: number; // 1-based for display
   host?: string;
+  elapsedMs?: number;
+  errorType?: string;
 }
 
 /**
@@ -519,6 +521,16 @@ export class LastPlaybackErrorManager {
       entry.detail,
       PLAYBACK_ERROR_DETAIL_MAX_LENGTH
     );
+    const sanitizedElapsedMs =
+      typeof entry.elapsedMs === "number" &&
+      Number.isFinite(entry.elapsedMs) &&
+      entry.elapsedMs >= 0
+        ? Math.round(entry.elapsedMs)
+        : undefined;
+    const sanitizedErrorType =
+      typeof entry.errorType === "string" && entry.errorType.trim()
+        ? entry.errorType.trim().slice(0, 64)
+        : undefined;
     const sanitized: LastPlaybackError = {
       timestamp: entry.timestamp ?? Date.now(),
       stage: entry.stage,
@@ -526,6 +538,8 @@ export class LastPlaybackErrorManager {
       ...(sanitizedDetail ? { detail: sanitizedDetail } : {}),
       ...(entry.source ? { source: entry.source } : {}),
       ...(entry.episodeIndex !== undefined ? { episodeIndex: entry.episodeIndex } : {}),
+      ...(sanitizedElapsedMs !== undefined ? { elapsedMs: sanitizedElapsedMs } : {}),
+      ...(sanitizedErrorType ? { errorType: sanitizedErrorType } : {}),
       ...(entry.host
         ? { host: entry.host }
         : entry.rawUrl

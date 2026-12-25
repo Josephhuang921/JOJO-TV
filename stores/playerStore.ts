@@ -13,6 +13,8 @@ import useDetailStore, { episodesSelectorBySource } from "./detailStore";
 import { useSettingsStore } from "./settingsStore";
 import { adFilterService } from "@/services/adFilterService";
 import { isM3u8Url } from "@/services/m3u8AdFilter";
+import { getDurationFromM3U8 } from "@/services/m3u8";
+import { formatDuration } from "@/utils/formatTime";
 import {
   SOURCE_HEALTH_SUCCESS_MIN_PLAY_MS,
   recordSourceFailure,
@@ -27,7 +29,7 @@ import {
   sanitizePlaybackErrorDetail,
 } from "@/utils/playbackError";
 import { AppErrorLogManager } from "@/utils/errorLog";
-import { normalizePlayableUri } from "@/utils/playbackHelpers";
+import { normalizePlayableUri, resolveEffectiveDurationMillis } from "@/utils/playbackHelpers";
 import Logger from '@/utils/Logger';
 
 const logger = Logger.withTag('PlayerStore');
@@ -59,6 +61,9 @@ const resetSustainedPlaybackTracking = (attemptId?: number | null) => {
   _lastPlayingTickAt = null;
   _firstPlayLatencyMs = undefined;
 };
+
+const getAttemptElapsedMs = (): number | undefined =>
+  _attemptStartedAt !== null ? Math.max(0, Date.now() - _attemptStartedAt) : undefined;
 
 interface Episode {
   url: string;
@@ -98,6 +103,7 @@ interface PlayerState {
   seekSeq: number;
   lastSeekTargetMs: number;
   progressPosition: number;
+  estimatedDurationMillis: number;
   initialPosition: number;
   playbackRate: number;
   introEndTime?: number;
@@ -167,6 +173,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
   seekSeq: 0,
   lastSeekTargetMs: 0,
   progressPosition: 0,
+  estimatedDurationMillis: 0,
   initialPosition: 0,
   playbackRate: 1.0,
   introEndTime: undefined,
@@ -389,6 +396,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         resolvedEpisodeUrl: needsAdFilter ? null : rawUrl || null,
         isResolvingAdFilter: needsAdFilter,
         adFilterStatus: null,
+        estimatedDurationMillis: 0,
         introEndTime: playRecord?.introEndTime || playerSettings?.introEndTime,
         outroStartTime: playRecord?.outroStartTime || playerSettings?.outroStartTime,
         playbackError: null,
@@ -399,6 +407,20 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
 
       if (!needsAdFilter) {
         _attemptStartedAt = rawUrl ? Date.now() : null;
+        if (rawUrl && isM3u8Url(rawUrl)) {
+          const durationAttemptId = get().playbackAttemptId;
+          getDurationFromM3U8(rawUrl)
+            .then((ms) => {
+              if (!ms || ms <= 0) return;
+              const live = get();
+              if (live.playbackAttemptId !== durationAttemptId) return;
+              if (live.status?.isLoaded && live.status.durationMillis && live.status.durationMillis > 0) return;
+              if (live.estimatedDurationMillis === 0) {
+                set({ estimatedDurationMillis: ms });
+              }
+            })
+            .catch(() => {});
+        }
       }
 
       if (needsAdFilter) {
@@ -415,12 +437,24 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       }
       logger.debug("Failed to load play record", error);
       const message = error instanceof Error ? error.message : "載入播放資訊失敗，請重試";
+      const elapsedMs = getAttemptElapsedMs();
       LastPlaybackErrorManager.save({
         stage: "detail",
         message,
         source: detail?.source || source,
         episodeIndex: episodeIndex + 1,
+        errorType: "detail",
+        elapsedMs,
       });
+      AppErrorLogManager.record({
+        type: "playback",
+        page: "play",
+        stage: "detail",
+        source: detail?.source || source,
+        errorType: "detail",
+        elapsedMs,
+        message,
+      }).catch(() => {});
       set({ isLoading: false, playbackError: message });
       
       const perfEnd = performance.now();
@@ -445,7 +479,6 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
     }
 
     const { adFilterEnabled } = useSettingsStore.getState();
-    const currentDetail = useDetailStore.getState().detail;
     const stripDiscontinuity = false; // v19: experiment removed (ExoPlayer stall)
     _attemptStartedAt = Date.now();
     if (!adFilterEnabled || !isM3u8Url(rawUrl)) {
@@ -455,7 +488,20 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         resolvedEpisodeUrl: rawUrl,
         isResolvingAdFilter: false,
         adFilterStatus: null,
+        estimatedDurationMillis: 0,
       });
+      const durationAttemptId = get().playbackAttemptId;
+      getDurationFromM3U8(rawUrl)
+        .then((ms) => {
+          if (!ms || ms <= 0) return;
+          const live = get();
+          if (live.playbackAttemptId !== durationAttemptId) return;
+          if (live.status?.isLoaded && live.status.durationMillis && live.status.durationMillis > 0) return;
+          if (live.estimatedDurationMillis === 0) {
+            set({ estimatedDurationMillis: ms });
+          }
+        })
+        .catch(() => {});
       return;
     }
 
@@ -465,6 +511,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       resolvedEpisodeUrl: null,
       isResolvingAdFilter: true,
       adFilterStatus: null,
+      estimatedDurationMillis: 0,
     });
 
     try {
@@ -476,10 +523,18 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         return;
       }
       const nextUrl = result.url || rawUrl;
+      const statsDurationSec =
+        typeof result.estimatedDurationSec === "number" && result.estimatedDurationSec > 0
+          ? result.estimatedDurationSec
+          : result.stats && !result.stats.isLive && result.stats.keptDuration > 0
+          ? result.stats.keptDuration
+          : 0;
+      const statsDurationMs = statsDurationSec > 0 ? Math.round(statsDurationSec * 1000) : 0;
       adFilterService.setActivePlaybackUrl?.(result.filtered ? nextUrl : null);
       set({
         resolvedEpisodeUrl: nextUrl,
         isResolvingAdFilter: false,
+        estimatedDurationMillis: statsDurationMs,
         adFilterStatus: {
           filtered: result.filtered,
           removedBlocks: result.stats?.removedBlocks ?? 0,
@@ -487,6 +542,20 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
           episodeIndex: index,
         },
       });
+      if (statsDurationMs === 0 && isM3u8Url(rawUrl)) {
+        const durationAttemptId = get().playbackAttemptId;
+        getDurationFromM3U8(rawUrl)
+          .then((ms) => {
+            if (!ms || ms <= 0) return;
+            const live = get();
+            if (live.playbackAttemptId !== durationAttemptId) return;
+            if (live.status?.isLoaded && live.status.durationMillis && live.status.durationMillis > 0) return;
+            if (live.estimatedDurationMillis === 0) {
+              set({ estimatedDurationMillis: ms });
+            }
+          })
+          .catch(() => {});
+      }
     } catch (error) {
       logger.warn("Failed to resolve ad-filtered URL, falling back:", error);
       if (get()._adFilterRequestId !== requestId) {
@@ -544,6 +613,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         showNextEpisodeOverlay: false,
         initialPosition: 0,
         progressPosition: 0,
+        estimatedDurationMillis: 0,
         seekPosition: 0,
         isSeeking: false,
         _seekTimeout: undefined,
@@ -591,11 +661,29 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   seek: async (duration) => {
-    const { status, videoRef, currentEpisodeIndex, playbackAttemptId } = get();
-    if (!status?.isLoaded) return;
-    // v20: HLS (incl. ad-filter proxy) may report no durationMillis early;
-    // seek relative to position instead of silently doing nothing.
-    const durationMillis = status.durationMillis || 0;
+    const { status, videoRef, currentEpisodeIndex, playbackAttemptId, estimatedDurationMillis } = get();
+    if (!status?.isLoaded) {
+      Toast.show({
+        type: "info",
+        text1: "影片載入中，暫無法快轉/快退",
+        visibilityTime: 1500,
+      });
+      return;
+    }
+    if (!videoRef?.current?.setPositionAsync) {
+      Toast.show({
+        type: "info",
+        text1: "播放器尚未就緒，暫無法快轉/快退",
+        visibilityTime: 1500,
+      });
+      return;
+    }
+    // v22: prefer native durationMillis, fall back to estimated playlist duration (e.g. HLS/ad-filter)
+    // so progress bar and seeking remain responsive instead of sticking at 00:00.
+    const { millis: durationMillis } = resolveEffectiveDurationMillis(
+      status.durationMillis,
+      estimatedDurationMillis
+    );
 
     const snapshotDetail = useDetailStore.getState().detail;
     const snapshotEpisodeIndex = currentEpisodeIndex;
@@ -613,7 +701,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       basePosition = stateNow.lastSeekTargetMs;
     } else {
       try {
-        const fresh = await videoRef?.current?.getStatusAsync?.();
+        const fresh = await videoRef.current.getStatusAsync?.();
         if (fresh?.isLoaded && typeof fresh.positionMillis === "number") {
           basePosition = fresh.positionMillis;
         }
@@ -621,20 +709,32 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         // fall back to store status
       }
     }
-    const newPosition = Math.max(0, durationMillis > 0 ? Math.min(basePosition + duration, durationMillis) : basePosition + duration);
+    const newPosition = Math.max(
+      0,
+      durationMillis > 0 ? Math.min(basePosition + duration, durationMillis) : basePosition + duration
+    );
     try {
-      await videoRef?.current?.setPositionAsync(newPosition);
+      await videoRef.current.setPositionAsync(newPosition);
     } catch (error) {
       logger.debug("Failed to seek video:", error);
-      Toast.show({ type: "error", text1: "快进/快退失败" });
+      Toast.show({ type: "error", text1: "快轉/快退失敗", visibilityTime: 2000 });
+      return;
     }
 
     set((state) => ({
       isSeeking: true,
-      seekPosition: durationMillis > 0 ? newPosition / durationMillis : 0,
+      seekPosition: durationMillis > 0 ? Math.min(1, Math.max(0, newPosition / durationMillis)) : 0,
       seekSeq: state.seekSeq + 1,
       lastSeekTargetMs: newPosition,
     }));
+
+    if (durationMillis <= 0) {
+      Toast.show({
+        type: "info",
+        text1: `${duration >= 0 ? "快轉" : "快退"}至 ${formatDuration(newPosition)}`,
+        visibilityTime: 1500,
+      });
+    }
 
     const prevSeekTimeout = get()._seekTimeout;
     if (prevSeekTimeout) {
@@ -824,7 +924,14 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       }
     }
 
-    const progressPosition = newStatus.durationMillis ? newStatus.positionMillis / newStatus.durationMillis : 0;
+    const { millis: effectiveDurationMillis } = resolveEffectiveDurationMillis(
+      newStatus.durationMillis,
+      state.estimatedDurationMillis
+    );
+    const progressPosition =
+      effectiveDurationMillis > 0
+        ? Math.min(1, Math.max(0, newStatus.positionMillis / effectiveDurationMillis))
+        : 0;
     const shouldClearLoading = Boolean(get().isLoading && newStatus.isPlaying);
     const attemptId = get().playbackAttemptId;
     if (_sustainedAttemptId !== attemptId) {
@@ -874,17 +981,24 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         _lastRecordedFailureAttemptId = playbackAttemptId;
         recordSourceFailure(detail.source, detail.source_name, "network");
       }
+      const elapsedMs = getAttemptElapsedMs();
+      const errorType = stage === "detail" ? "detail" : "timeout";
       LastPlaybackErrorManager.save({
         stage,
         message,
         source: detail?.source,
         episodeIndex: currentEpisodeIndex >= 0 ? currentEpisodeIndex + 1 : undefined,
         rawUrl: targetUrl,
+        elapsedMs,
+        errorType,
       });
       AppErrorLogManager.record({
         type: "playback",
         page: "play",
         stage,
+        source: detail?.source,
+        elapsedMs,
+        errorType,
         message,
         rawUrl: targetUrl,
       }).catch(() => {});
@@ -931,18 +1045,32 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         : 0;
 
     logger.warn(`[ADFILTER_FALLBACK] reason=${reason}, switching back to original URL (pos=${preservedPosition}ms)`);
+    const fallbackElapsedMs = getAttemptElapsedMs();
+    const fallbackMessage =
+      reason === "resolve_timeout"
+        ? "廣告過濾解析逾時，已改回原始網址播放"
+        : reason === "error"
+        ? "本機過濾清單播放錯誤，已改回原始網址播放"
+        : "本機過濾清單載入逾時，已改回原始網址播放";
     LastPlaybackErrorManager.save({
       stage: "fallback",
-      message:
-        reason === "resolve_timeout"
-          ? "廣告過濾解析逾時，已改回原始網址播放"
-          : reason === "error"
-          ? "本機過濾清單播放錯誤，已改回原始網址播放"
-          : "本機過濾清單載入逾時，已改回原始網址播放",
+      message: fallbackMessage,
       source: detail?.source,
       episodeIndex: currentEpisodeIndex >= 0 ? currentEpisodeIndex + 1 : undefined,
       rawUrl: rawEpisodeUrl,
+      elapsedMs: fallbackElapsedMs,
+      errorType: reason,
     });
+    AppErrorLogManager.record({
+      type: "playback",
+      page: "play",
+      stage: "fallback",
+      source: detail?.source,
+      elapsedMs: fallbackElapsedMs,
+      errorType: reason,
+      message: fallbackMessage,
+      rawUrl: rawEpisodeUrl,
+    }).catch(() => {});
     Toast.show({
       type: "info",
       text1: "廣告過濾播放異常",
@@ -1027,6 +1155,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       seekSeq: 0,
       lastSeekTargetMs: 0,
       progressPosition: 0,
+      estimatedDurationMillis: 0,
       initialPosition: 0,
       playbackRate: 1.0,
       introEndTime: undefined,
@@ -1109,18 +1238,26 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         }
 
         const diagnosticMessage = formatPlaybackDiagnosticMessage(errorType, rawMessage);
+        const errorElapsedMs = getAttemptElapsedMs();
+        const diagStage = rawMessage === "watchdog_timeout" ? "watchdog_timeout" : "video_error";
+        const diagErrorType = rawMessage === "watchdog_timeout" ? "timeout" : errorType;
         LastPlaybackErrorManager.save({
-          stage: "video_error",
+          stage: diagStage,
           message: diagnosticMessage,
           ...(sanitizedDetail ? { detail: sanitizedDetail } : {}),
           source: failingDetail?.source,
           episodeIndex: currentEpisodeIndex >= 0 ? currentEpisodeIndex + 1 : undefined,
           rawUrl: failedUrl,
+          elapsedMs: errorElapsedMs,
+          errorType: diagErrorType,
         });
         AppErrorLogManager.record({
           type: "playback",
           page: "play",
-          stage: "video_error",
+          stage: diagStage,
+          source: failingDetail?.source,
+          elapsedMs: errorElapsedMs,
+          errorType: diagErrorType,
           message: diagnosticMessage,
           rawUrl: failedUrl,
         }).catch(() => {});
@@ -1242,6 +1379,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
           initialPosition: preservedPosition,
           isLoading: false, // 让Video组件重新渲染
           isSeeking: false,
+          estimatedDurationMillis: 0,
           _seekTimeout: undefined,
           _seekSaveTimeout: undefined,
           playbackError: null,

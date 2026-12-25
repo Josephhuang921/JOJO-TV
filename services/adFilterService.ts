@@ -226,6 +226,8 @@ export interface ResolvePlayableUrlResult {
   url: string;
   filtered: boolean;
   stats?: FilterStats;
+  /** Representative VOD duration in seconds (never double-counted across master variants). */
+  estimatedDurationSec?: number;
   reason?: string;
 }
 
@@ -681,6 +683,7 @@ class AdFilterService {
             url: result.url,
             filtered: false,
             stats: result.stats,
+            estimatedDurationSec: result.estimatedDurationSec,
             reason: result.reason,
           };
         }
@@ -747,6 +750,7 @@ class AdFilterService {
           url: result.url,
           filtered: true,
           stats: result.stats,
+          estimatedDurationSec: result.estimatedDurationSec,
           reason: result.reason,
         };
       } catch (error) {

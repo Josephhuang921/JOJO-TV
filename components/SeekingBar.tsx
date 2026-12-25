@@ -2,18 +2,39 @@ import React from "react";
 import { View, StyleSheet, Text } from "react-native";
 import usePlayerStore from "@/stores/playerStore";
 import { formatDuration } from "@/utils/formatTime";
+import { resolveEffectiveDurationMillis } from "@/utils/playbackHelpers";
 import { useTvLayout } from "@/components/TvSafeArea";
 
 export const SeekingBar = () => {
-  const { isSeeking, seekPosition, status } = usePlayerStore();
+  const isSeeking = usePlayerStore((s) => s.isSeeking);
+  const seekPosition = usePlayerStore((s) => s.seekPosition);
+  const lastSeekTargetMs = usePlayerStore((s) => s.lastSeekTargetMs);
+  const estimatedDurationMillis = usePlayerStore((s) => s.estimatedDurationMillis);
+  const isLoaded = usePlayerStore((s) => Boolean(s.status?.isLoaded));
+  const realDurationMillis = usePlayerStore((s) =>
+    s.status?.isLoaded ? s.status.durationMillis || 0 : 0
+  );
   const { isTV, margins } = useTvLayout();
 
-  if (!isSeeking || !status?.isLoaded) {
+  if (!isSeeking || !isLoaded) {
     return null;
   }
 
-  const durationMillis = status.durationMillis || 0;
-  const currentPositionMillis = seekPosition * durationMillis;
+  const { millis: durationMillis, isEstimated } = resolveEffectiveDurationMillis(
+    realDurationMillis,
+    estimatedDurationMillis
+  );
+  const safeRatio = Number.isFinite(seekPosition)
+    ? Math.min(1, Math.max(0, seekPosition))
+    : 0;
+  const currentPositionMillis =
+    durationMillis > 0 ? safeRatio * durationMillis : lastSeekTargetMs;
+  const durationLabel =
+    durationMillis > 0
+      ? isEstimated
+        ? `~${formatDuration(durationMillis)}`
+        : formatDuration(durationMillis)
+      : "--:--";
 
   return (
     <View
@@ -27,7 +48,7 @@ export const SeekingBar = () => {
       ]}
     >
       <Text style={styles.timeText}>
-        {formatDuration(currentPositionMillis)} / {formatDuration(durationMillis)}
+        {formatDuration(currentPositionMillis)} / {durationLabel}
       </Text>
       <View style={styles.seekingBarContainer}>
         <View style={styles.seekingBarBackground} />
@@ -35,7 +56,7 @@ export const SeekingBar = () => {
           style={[
             styles.seekingBarFilled,
             {
-              width: `${seekPosition * 100}%`,
+              width: `${safeRatio * 100}%`,
             },
           ]}
         />
