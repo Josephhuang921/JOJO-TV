@@ -14,6 +14,7 @@ interface AdFilterSectionProps {
   onBlur?: () => void;
   hasTVPreferredFocus?: boolean;
   nextFocusUp?: number;
+  nextFocusDown?: number;
   onRegisterRef?: (node: any) => void;
 }
 
@@ -23,6 +24,7 @@ export const AdFilterSection: React.FC<AdFilterSectionProps> = ({
   onBlur,
   hasTVPreferredFocus,
   nextFocusUp,
+  nextFocusDown,
   onRegisterRef,
 }) => {
   const adFilterEnabled = useSettingsStore((s) => s.adFilterEnabled);
@@ -92,6 +94,7 @@ export const AdFilterSection: React.FC<AdFilterSectionProps> = ({
       focusable
       hasTVPreferredFocus={hasTVPreferredFocus}
       nextFocusUp={nextFocusUp}
+      nextFocusDown={nextFocusDown}
       onRegisterRef={onRegisterRef}
       onFocus={handleSectionFocus}
       onBlur={handleSectionBlur}

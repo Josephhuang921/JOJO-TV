@@ -12,9 +12,20 @@ interface RemoteInputSectionProps {
   onFocus?: () => void;
   onBlur?: () => void;
   onPress?: () => void;
+  nextFocusUp?: number;
+  nextFocusDown?: number;
+  onRegisterRef?: (node: any) => void;
 }
 
-export const RemoteInputSection: React.FC<RemoteInputSectionProps> = ({ onChanged, onFocus, onBlur, onPress }) => {
+export const RemoteInputSection: React.FC<RemoteInputSectionProps> = ({
+  onChanged,
+  onFocus,
+  onBlur,
+  onPress,
+  nextFocusUp,
+  nextFocusDown,
+  onRegisterRef,
+}) => {
   const { remoteInputEnabled, setRemoteInputEnabled } = useSettingsStore();
   const { isServerRunning, serverUrl, error } = useRemoteControlStore();
   const [isFocused, setIsFocused] = React.useState(false);
@@ -44,7 +55,15 @@ export const RemoteInputSection: React.FC<RemoteInputSectionProps> = ({ onChange
   };
 
   return (
-    <SettingsSection focusable onFocus={handleSectionFocus} onBlur={handleSectionBlur} onPress={handlePress}>
+    <SettingsSection
+      focusable
+      nextFocusUp={nextFocusUp}
+      nextFocusDown={nextFocusDown}
+      onRegisterRef={onRegisterRef}
+      onFocus={handleSectionFocus}
+      onBlur={handleSectionBlur}
+      onPress={handlePress}
+    >
       <View style={styles.settingItem}>
         <View style={styles.settingInfo}>
           <ThemedText style={styles.settingName}>啟用遠端輸入</ThemedText>

@@ -5,6 +5,7 @@ import {
   buildPlayLoadEffectKey,
   clampInitialSeekPosition,
   getLiveReconnectDelayMs,
+  isPlaybackStatusUriMatch,
   normalizePlayableUri,
   parseSafeNonNegativeInt,
   shouldShowVideoLoadingOverlay,
@@ -102,6 +103,54 @@ describe("playbackHelpers", () => {
       expect(normalizePlayableUri("http://127.0.0.1:12346/adfilter/1/a.m3u8?token=x")).toBe(
         normalizePlayableUri("http://127.0.0.1:12346/adfilter/1/a.m3u8")
       );
+    });
+  });
+
+  describe("isPlaybackStatusUriMatch", () => {
+    it("matches Android expo-av path-only status.uri against remote and local proxy URLs", () => {
+      expect(
+        isPlaybackStatusUriMatch("/2026/ep1.m3u8", "https://vip.ffzy-online2.com/2026/ep1.m3u8?token=abc")
+      ).toBe(true);
+      expect(
+        isPlaybackStatusUriMatch(
+          "/adfilter/1-ab/deadbeef.m3u8",
+          "http://127.0.0.1:12346/adfilter/1-ab/deadbeef.m3u8"
+        )
+      ).toBe(true);
+      expect(
+        isPlaybackStatusUriMatch("/2026/ep 1.m3u8", "https://example.com/2026/ep%201.m3u8")
+      ).toBe(true);
+      expect(
+        isPlaybackStatusUriMatch(
+          "HTTPS://EXAMPLE.COM/2026/ep1.m3u8?t=2",
+          "https://example.com/2026/ep1.m3u8?t=1"
+        )
+      ).toBe(true);
+    });
+
+    it("rejects mismatched paths, mismatched hosts, and empty values", () => {
+      expect(isPlaybackStatusUriMatch("/2026/ep1.m3u8", "https://example.com/2026/ep2.m3u8")).toBe(false);
+      expect(
+        isPlaybackStatusUriMatch(
+          "/adfilter/1/old.m3u8",
+          "http://127.0.0.1:12346/adfilter/2/new.m3u8"
+        )
+      ).toBe(false);
+      expect(
+        isPlaybackStatusUriMatch(
+          "https://old-source.example.com/index.m3u8",
+          "https://new-source.example.com/index.m3u8"
+        )
+      ).toBe(false);
+      expect(
+        isPlaybackStatusUriMatch(
+          "https://example.com/old-ep.m3u8",
+          "https://example.com/ep1.m3u8"
+        )
+      ).toBe(false);
+      expect(isPlaybackStatusUriMatch("", "https://example.com/ep1.m3u8")).toBe(false);
+      expect(isPlaybackStatusUriMatch(null, "https://example.com/ep1.m3u8")).toBe(false);
+      expect(isPlaybackStatusUriMatch("/ep1.m3u8", undefined)).toBe(false);
     });
   });
 

@@ -44,6 +44,7 @@ interface OptionButtonProps {
   selected: boolean;
   isMobile: boolean;
   nextFocusUp?: number;
+  nextFocusDown?: number;
   nextFocusLeft?: number;
   nextFocusRight?: number;
   registerNode?: (node: any) => void;
@@ -56,6 +57,7 @@ const AudioVolumeOptionButton: React.FC<OptionButtonProps> = ({
   selected,
   isMobile,
   nextFocusUp,
+  nextFocusDown,
   nextFocusLeft,
   nextFocusRight,
   registerNode,
@@ -111,6 +113,7 @@ const AudioVolumeOptionButton: React.FC<OptionButtonProps> = ({
       ref={registerNode}
       focusable={true}
       nextFocusUp={nextFocusUp}
+      nextFocusDown={nextFocusDown}
       nextFocusLeft={nextFocusLeft}
       nextFocusRight={nextFocusRight}
       android_ripple={Platform.isTV ? { color: "transparent" } : { color: TV_SELECTED_BG }}
@@ -152,12 +155,16 @@ interface AudioVolumeSectionProps {
   onChanged: () => void;
   onFocus?: () => void;
   nextFocusUp?: number;
+  nextFocusDown?: number;
+  onEntryHandleChange?: (handle: number | undefined) => void;
 }
 
 export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
   onChanged,
   onFocus,
   nextFocusUp,
+  nextFocusDown,
+  onEntryHandleChange,
 }) => {
   const audioVolumeMode = useSettingsStore((s) => s.audioVolumeMode);
   const audioVolumeEffectStatus = useSettingsStore((s) => s.audioVolumeEffectStatus);
@@ -168,6 +175,15 @@ export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
 
   const isMountedRef = useRef(true);
   const lastAppliedBySelectRef = useRef<AudioVolumeMode | null>(null);
+  const lastReportedEntryHandleRef = useRef<number | undefined>(undefined);
+
+  const entryHandle = handles.off;
+  useEffect(() => {
+    if (!onEntryHandleChange) return;
+    if (lastReportedEntryHandleRef.current === entryHandle) return;
+    lastReportedEntryHandleRef.current = entryHandle;
+    onEntryHandleChange(entryHandle);
+  }, [entryHandle, onEntryHandleChange]);
 
   // 設定頁開啟與檔位外部變更時主動套用一次取得實際原生 effect 狀態
   useEffect(() => {
@@ -307,6 +323,7 @@ export const AudioVolumeSection: React.FC<AudioVolumeSectionProps> = ({
               selected={audioVolumeMode === option.value}
               isMobile={false}
               nextFocusUp={nextFocusUp}
+              nextFocusDown={nextFocusDown}
               nextFocusLeft={prevMode ? handles[prevMode] : selfHandle}
               nextFocusRight={nextMode ? handles[nextMode] : selfHandle}
               registerNode={refFor(option.value)}

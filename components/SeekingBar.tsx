@@ -10,13 +10,12 @@ export const SeekingBar = () => {
   const seekPosition = usePlayerStore((s) => s.seekPosition);
   const lastSeekTargetMs = usePlayerStore((s) => s.lastSeekTargetMs);
   const estimatedDurationMillis = usePlayerStore((s) => s.estimatedDurationMillis);
-  const isLoaded = usePlayerStore((s) => Boolean(s.status?.isLoaded));
   const realDurationMillis = usePlayerStore((s) =>
     s.status?.isLoaded ? s.status.durationMillis || 0 : 0
   );
   const { isTV, margins } = useTvLayout();
 
-  if (!isSeeking || !isLoaded) {
+  if (!isSeeking) {
     return null;
   }
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { View, StyleSheet, Alert, Platform, Text, TouchableOpacity, ScrollView } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ThemedView } from "@/components/ThemedView";
@@ -30,7 +30,13 @@ import { TvSafeArea, useTvLayout } from "@/components/TvSafeArea";
 import { TvTopNav, TvTopNavHandles } from "@/components/TvTopNav";
 import { Colors } from "@/constants/Colors";
 import { IOSTheme } from "@/constants/IOSTheme";
-import { useSingleNodeHandle } from "@/hooks/useNodeHandles";
+import { useNodeHandles } from "@/hooks/useNodeHandles";
+import {
+  SettingsFocusStopKey,
+  buildSettingsFocusLinks,
+  buildSettingsFocusOrder,
+  computeSettingsScrollTarget,
+} from "@/utils/settingsFocus";
 
 type SectionItem = {
   component: React.ReactElement;
@@ -68,32 +74,123 @@ export default function SettingsScreen() {
   const [lastPlaybackError, setLastPlaybackError] = useState<LastPlaybackError | null>(null);
   const [appErrors, setAppErrors] = useState<AppErrorEntry[]>([]);
   const [navHandles, setNavHandles] = useState<TvTopNavHandles>({});
-  const [firstSectionHandle, firstSectionRef] = useSingleNodeHandle({ enabled: isTV });
+  const { handles, refFor } = useNodeHandles<SettingsFocusStopKey>();
+  const [audioVolumeEntryHandle, setAudioVolumeEntryHandle] = useState<number | undefined>(undefined);
+  const handleAudioVolumeEntryChange = useCallback((handle: number | undefined) => {
+    setAudioVolumeEntryHandle((prev) => (prev === handle ? prev : handle));
+  }, []);
+
+  const isMobile = deviceType === "mobile";
+  const hasDiagnostics = Boolean(lastPlaybackError || appErrors.length > 0);
+  const topNavTargetHandle = isTV ? (navHandles.settings ?? navHandles.active) : undefined;
+  const mergedFocusHandles = useMemo(
+    () => ({ ...handles, audioVolume: audioVolumeEntryHandle }),
+    [handles, audioVolumeEntryHandle]
+  );
+  const focusOrder = useMemo(
+    () =>
+      buildSettingsFocusOrder({
+        isMobile,
+        isAndroid: Platform.OS === "android",
+        hasDiagnostics,
+      }),
+    [isMobile, hasDiagnostics]
+  );
+  const focusLinks = useMemo(
+    () =>
+      isTV ? buildSettingsFocusLinks(focusOrder, mergedFocusHandles, topNavTargetHandle) : {},
+    [isTV, focusOrder, mergedFocusHandles, topNavTargetHandle]
+  );
 
   const apiSectionRef = useRef<any>(null);
   const settingsScrollRef = useRef<any>(null);
+  const contentOffsetYRef = useRef<number>(0);
   const sectionOffsetsRef = useRef<Record<string, number>>({});
-  // v19: keep focused section visible; Android focus search alone left the
-  // settings page stuck at the top on the TV box.
-  const scrollToSection = (key: string) => {
-    const y = sectionOffsetsRef.current[key];
-    if (typeof y !== "number") return;
-    const targetY = Math.max(0, y - 24);
+  const sectionHeightsRef = useRef<Record<string, number>>({});
+  const currentSectionRef = useRef<string | null>(null);
+  const currentSubOffsetRef = useRef<number>(0);
+
+  // v19/v20/v23: keep focused section visible on TV using measured offsets
+  // (including tvContentWidth top offset and dynamic diagnostics card growth).
+  const scrollToSection = useCallback((key: string, subOffsetY = 0) => {
+    const targetY = computeSettingsScrollTarget({
+      contentOffsetY: contentOffsetYRef.current,
+      sectionY: sectionOffsetsRef.current[key],
+      subOffsetY,
+      paddingTop: 24,
+    });
+    if (targetY === null) return;
     const scroller = settingsScrollRef.current;
     // v20: KeyboardAwareScrollView has no scrollTo (only scrollToPosition);
-    // v19's optional-chained scrollTo silently no-opped on the TV box.
+    // TV uses native ScrollView which implements scrollTo directly.
     if (typeof scroller?.scrollTo === "function") {
       scroller.scrollTo({ y: targetY, animated: true });
     } else if (typeof scroller?.scrollToPosition === "function") {
       scroller.scrollToPosition(0, targetY, true);
     }
-  };
-  const scrollSettingsToEnd = () => {
+  }, []);
+
+  const scrollSettingsToEnd = useCallback(() => {
     const scroller = settingsScrollRef.current;
     if (typeof scroller?.scrollToEnd === "function") {
       scroller.scrollToEnd({ animated: true });
     }
-  };
+  }, []);
+
+  const focusSection = useCallback(
+    (key: string, subOffsetY = 0) => {
+      const changed = currentSectionRef.current !== key;
+      currentSectionRef.current = key;
+      currentSubOffsetRef.current = subOffsetY;
+      if (changed) {
+        setCurrentSection(key);
+      }
+      scrollToSection(key, subOffsetY);
+    },
+    [scrollToSection]
+  );
+
+  const handleDiagnosticsFocus = useCallback(() => {
+    currentSectionRef.current = "diagnostics";
+    currentSubOffsetRef.current = 0;
+    scrollToSection("diagnostics");
+  }, [scrollToSection]);
+
+  const handleSaveFocus = useCallback(() => {
+    currentSectionRef.current = "save";
+    currentSubOffsetRef.current = 0;
+    scrollSettingsToEnd();
+  }, [scrollSettingsToEnd]);
+
+  const handleSectionLayout = useCallback(
+    (key: string, y: number) => {
+      const prevY = sectionOffsetsRef.current[key];
+      sectionOffsetsRef.current[key] = y;
+      if (prevY !== undefined && Math.abs(prevY - y) > 1 && currentSectionRef.current === key) {
+        scrollToSection(key, currentSubOffsetRef.current);
+      }
+    },
+    [scrollToSection]
+  );
+
+  const handleDiagnosticsAreaLayout = useCallback(
+    (key: "trustDiagnostics" | "diagnostics", y: number, height: number) => {
+      const prevY = sectionOffsetsRef.current[key];
+      const prevH = sectionHeightsRef.current[key];
+      sectionOffsetsRef.current[key] = y;
+      sectionHeightsRef.current[key] = height;
+      const changed =
+        (prevY !== undefined && Math.abs(prevY - y) > 1) ||
+        (prevH !== undefined && Math.abs(prevH - height) > 1);
+      if (!changed) return;
+      if (currentSectionRef.current === "save") {
+        scrollSettingsToEnd();
+      } else if (key === "diagnostics" && currentSectionRef.current === "diagnostics") {
+        scrollToSection("diagnostics");
+      }
+    },
+    [scrollSettingsToEnd, scrollToSection]
+  );
   const liveStreamSectionRef = useRef<any>(null);
 
   useEffect(() => {
@@ -149,80 +246,16 @@ export default function SettingsScreen() {
     setHasChanges(true);
   };
 
-  // const sections = [
-  //   // 远程输入配置 - 仅在非手机端显示
-  //   deviceType !== "mobile" && {
-  //     component: (
-  //       <RemoteInputSection
-  //         onChanged={markAsChanged}
-  //         onFocus={() => {
-  //           setCurrentFocusIndex(0);
-  //           setCurrentSection("remote");
-            scrollToSection("remote");
-  //         }}
-  //       />
-  //     ),
-  //     key: "remote",
-  //   },
-  //   {
-  //     component: (
-  //       <APIConfigSection
-  //         ref={apiSectionRef}
-  //         onChanged={markAsChanged}
-  //         hideDescription={deviceType === "mobile"}
-  //         onFocus={() => {
-  //           setCurrentFocusIndex(1);
-  //           setCurrentSection("api");
-            scrollToSection("api");
-  //         }}
-  //       />
-  //     ),
-  //     key: "api",
-  //   },
-  //   // 直播源配置 - 仅在非手机端显示
-  //   deviceType !== "mobile" && {
-  //     component: (
-  //       <LiveStreamSection
-  //         ref={liveStreamSectionRef}
-  //         onChanged={markAsChanged}
-  //         onFocus={() => {
-  //           setCurrentFocusIndex(2);
-  //           setCurrentSection("livestream");
-            scrollToSection("livestream");
-  //         }}
-  //       />
-  //     ),
-  //     key: "livestream",
-  //   },
-  //   // {
-  //   //   component: (
-  //   //     <VideoSourceSection
-  //   //       onChanged={markAsChanged}
-  //   //       onFocus={() => {
-  //   //         setCurrentFocusIndex(3);
-  //   //         setCurrentSection("videoSource");
-  //   //       }}
-  //   //     />
-  //   //   ),
-  //   //   key: "videoSource",
-  //   // },
-  //   Platform.OS === "android" && {
-  //     component: <UpdateSection />,
-  //     key: "update",
-  //   },
-  // ].filter(Boolean);
   const rawSections = [
     {
       component: (
         <AdFilterSection
           hasTVPreferredFocus={isTV}
-          nextFocusUp={isTV ? navHandles.settings ?? navHandles.active : undefined}
-          onRegisterRef={isTV ? firstSectionRef : undefined}
+          nextFocusUp={isTV ? focusLinks.adfilter?.nextFocusUp : undefined}
+          nextFocusDown={isTV ? focusLinks.adfilter?.nextFocusDown : undefined}
+          onRegisterRef={isTV ? refFor("adfilter") : undefined}
           onChanged={markAsChanged}
-          onFocus={() => {
-            setCurrentSection("adfilter");
-            scrollToSection("adfilter");
-          }}
+          onFocus={() => focusSection("adfilter")}
         />
       ),
       key: "adfilter",
@@ -230,11 +263,15 @@ export default function SettingsScreen() {
     {
       component: (
         <SourceHealthSection
+          nextFocusUp={isTV ? focusLinks.sourceHealth?.nextFocusUp : undefined}
+          nextFocusDown={isTV ? focusLinks.sourceHealth?.nextFocusDown : undefined}
+          resetNextFocusUp={isTV ? focusLinks.sourceHealthReset?.nextFocusUp : undefined}
+          resetNextFocusDown={isTV ? focusLinks.sourceHealthReset?.nextFocusDown : undefined}
+          onRegisterRef={isTV ? refFor("sourceHealth") : undefined}
+          onRegisterResetRef={isTV ? refFor("sourceHealthReset") : undefined}
           onChanged={markAsChanged}
-          onFocus={() => {
-            setCurrentSection("sourceHealth");
-            scrollToSection("sourceHealth");
-          }}
+          onFocus={() => focusSection("sourceHealth")}
+          onFocusReset={(offsetY) => focusSection("sourceHealth", offsetY ?? 0)}
         />
       ),
       key: "sourceHealth",
@@ -242,11 +279,11 @@ export default function SettingsScreen() {
     {
       component: (
         <AudioVolumeSection
+          nextFocusUp={isTV ? focusLinks.audioVolume?.nextFocusUp : undefined}
+          nextFocusDown={isTV ? focusLinks.audioVolume?.nextFocusDown : undefined}
+          onEntryHandleChange={isTV ? handleAudioVolumeEntryChange : undefined}
           onChanged={markAsChanged}
-          onFocus={() => {
-            setCurrentSection("audioVolume");
-            scrollToSection("audioVolume");
-          }}
+          onFocus={() => focusSection("audioVolume")}
         />
       ),
       key: "audioVolume",
@@ -254,11 +291,11 @@ export default function SettingsScreen() {
     deviceType !== "mobile" && {
       component: (
         <RemoteInputSection
+          nextFocusUp={isTV ? focusLinks.remote?.nextFocusUp : undefined}
+          nextFocusDown={isTV ? focusLinks.remote?.nextFocusDown : undefined}
+          onRegisterRef={isTV ? refFor("remote") : undefined}
           onChanged={markAsChanged}
-          onFocus={() => {
-            setCurrentSection("remote");
-            scrollToSection("remote");
-          }}
+          onFocus={() => focusSection("remote")}
         />
       ),
       key: "remote",
@@ -267,12 +304,12 @@ export default function SettingsScreen() {
       component: (
         <APIConfigSection
           ref={apiSectionRef}
+          nextFocusUp={isTV ? focusLinks.api?.nextFocusUp : undefined}
+          nextFocusDown={isTV ? focusLinks.api?.nextFocusDown : undefined}
+          onRegisterRef={isTV ? refFor("api") : undefined}
           onChanged={markAsChanged}
           hideDescription={deviceType === "mobile"}
-          onFocus={() => {
-            setCurrentSection("api");
-            scrollToSection("api");
-          }}
+          onFocus={() => focusSection("api")}
         />
       ),
       key: "api",
@@ -281,17 +318,24 @@ export default function SettingsScreen() {
       component: (
         <LiveStreamSection
           ref={liveStreamSectionRef}
+          nextFocusUp={isTV ? focusLinks.livestream?.nextFocusUp : undefined}
+          nextFocusDown={isTV ? focusLinks.livestream?.nextFocusDown : undefined}
+          onRegisterRef={isTV ? refFor("livestream") : undefined}
           onChanged={markAsChanged}
-          onFocus={() => {
-            setCurrentSection("livestream");
-            scrollToSection("livestream");
-          }}
+          onFocus={() => focusSection("livestream")}
         />
       ),
       key: "livestream",
     },
     Platform.OS === "android" && {
-      component: <UpdateSection />,
+      component: (
+        <UpdateSection
+          nextFocusUp={isTV ? focusLinks.update?.nextFocusUp : undefined}
+          nextFocusDown={isTV ? focusLinks.update?.nextFocusDown : undefined}
+          onRegisterRef={isTV ? refFor("update") : undefined}
+          onFocus={() => focusSection("update")}
+        />
+      ),
       key: "update",
     },
   ] as const; // 把每个对象都当作字面量保留
@@ -300,7 +344,6 @@ export default function SettingsScreen() {
 
   // 动态样式
   const dynamicStyles = createResponsiveStyles(deviceType, spacing, insets);
-  const isMobile = deviceType === "mobile";
 
   const renderMobileSettingsContent = () => (
     <KeyboardAwareScrollView
@@ -316,7 +359,7 @@ export default function SettingsScreen() {
       {/* 版本資訊 Grouped Card */}
       <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
       <View style={mobileSettingsStyles.versionCard}>
-        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v22（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v23（基於 1.3.14）</Text>
         <Text style={mobileSettingsStyles.versionSub}>
           自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
         </Text>
@@ -456,10 +499,15 @@ export default function SettingsScreen() {
           isTV ? dynamicStyles.tvContainer : [commonStyles.container, dynamicStyles.container],
         ]}
       >
-        <View style={isTV ? dynamicStyles.tvContentWidth : dynamicStyles.scrollView}>
+        <View
+          style={isTV ? dynamicStyles.tvContentWidth : dynamicStyles.scrollView}
+          onLayout={(e) => {
+            contentOffsetYRef.current = e.nativeEvent.layout.y;
+          }}
+        >
           <View style={dynamicStyles.versionBanner}>
             <ThemedText style={dynamicStyles.versionBannerText}>
-              JOJO TV 改版 v22（基於 1.3.14）
+              JOJO TV 改版 v23（基於 1.3.14）
             </ThemedText>
             <ThemedText style={dynamicStyles.versionBannerSub}>
               自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
@@ -471,21 +519,38 @@ export default function SettingsScreen() {
               key={item.key}
               style={dynamicStyles.itemWrapper}
               onLayout={(e) => {
-                sectionOffsetsRef.current[item.key] = e.nativeEvent.layout.y;
+                handleSectionLayout(item.key, e.nativeEvent.layout.y);
               }}
             >
               {item.component}
             </View>
           ))}
 
-          <TrustDiagnosticsSection />
-          <View style={dynamicStyles.diagCard}>
+          <View
+            onLayout={(e) => {
+              const { y, height } = e.nativeEvent.layout;
+              handleDiagnosticsAreaLayout("trustDiagnostics", y, height);
+            }}
+          >
+            <TrustDiagnosticsSection />
+          </View>
+          <View
+            style={dynamicStyles.diagCard}
+            onLayout={(e) => {
+              const { y, height } = e.nativeEvent.layout;
+              handleDiagnosticsAreaLayout("diagnostics", y, height);
+            }}
+          >
             <View style={dynamicStyles.diagHeader}>
               <ThemedText style={dynamicStyles.diagTitle}>最近錯誤診斷（App / JS / 播放）</ThemedText>
-              {(lastPlaybackError || appErrors.length > 0) && (
+              {hasDiagnostics && (
                 <StyledButton
+                  ref={isTV ? refFor("diagClear") : undefined}
                   text="清除診斷"
                   variant="ghost"
+                  nextFocusUp={isTV ? focusLinks.diagClear?.nextFocusUp : undefined}
+                  nextFocusDown={isTV ? focusLinks.diagClear?.nextFocusDown : undefined}
+                  onFocus={handleDiagnosticsFocus}
                   onPress={handleClearDiagnostics}
                   style={dynamicStyles.diagClearButton}
                 />
@@ -551,9 +616,12 @@ export default function SettingsScreen() {
 
           <View style={dynamicStyles.footer}>
             <StyledButton
+              ref={isTV ? refFor("save") : undefined}
               text={isLoading ? "儲存中..." : "儲存設定"}
               onPress={handleSave}
-              onFocus={scrollSettingsToEnd}
+              onFocus={handleSaveFocus}
+              nextFocusUp={isTV ? focusLinks.save?.nextFocusUp : undefined}
+              nextFocusDown={isTV ? focusLinks.save?.nextFocusDown : undefined}
               variant="primary"
               disabled={isLoading}
               style={[dynamicStyles.saveButton, (!hasChanges || isLoading) && dynamicStyles.disabledButton]}
@@ -569,6 +637,7 @@ export default function SettingsScreen() {
       return (
         <ScrollView
           ref={settingsScrollRef}
+          scrollEnabled={true}
           style={{ flex: 1, backgroundColor: Colors.dark.background }}
           contentContainerStyle={{ flexGrow: 1 }}
           showsVerticalScrollIndicator={false}
@@ -599,7 +668,7 @@ export default function SettingsScreen() {
       <TvSafeArea>
         <TvTopNav
           activeRoute="settings"
-          downTargetHandle={firstSectionHandle}
+          downTargetHandle={handles.adfilter}
           onHandlesChange={setNavHandles}
           rightLabel={hasChanges ? "有未儲存的變更" : `視窗 ${tvLayout.screenWidth}×${tvLayout.screenHeight}`}
         />

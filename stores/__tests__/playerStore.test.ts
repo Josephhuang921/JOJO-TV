@@ -1037,4 +1037,215 @@ describe("playerStore A1 & A2", () => {
       recordSpy.mockRestore();
     });
   });
+
+  describe("v23: Android path-only status.uri matching and native status fallback", () => {
+    it("unfreezes handlePlaybackStatusUpdate for Android path-only status.uri on remote and ad-filter URLs", () => {
+      const episodes = [
+        { url: "https://vip.ffzy-online2.com/2026/ep1.m3u8?token=abc", title: "第 1 集" },
+        { url: "https://vip.ffzy-online2.com/2026/ep2.m3u8?token=def", title: "第 2 集" },
+      ];
+      usePlayerStore.setState({
+        episodes,
+        currentEpisodeIndex: 0,
+        resolvedEpisodeUrl: episodes[0].url,
+        playbackAttemptId: 20,
+        status: null,
+        isLoading: true,
+        playbackError: null,
+      });
+
+      // Android expo-av PlayerData.getStatus() reports mUri.getPath() (path-only)
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({
+          uri: "/2026/ep1.m3u8",
+          positionMillis: 30000,
+          durationMillis: 120000,
+          isPlaying: true,
+        }),
+        { attemptId: 20, expectedUri: episodes[0].url }
+      );
+      expect(usePlayerStore.getState().status?.isLoaded).toBe(true);
+      expect(usePlayerStore.getState().progressPosition).toBeCloseTo(0.25, 3);
+      expect(usePlayerStore.getState().isLoading).toBe(false);
+
+      // Local ad-filter proxy URL with Android path-only status.uri
+      const localUrl = "http://127.0.0.1:12346/adfilter/1-ab/deadbeef.m3u8";
+      usePlayerStore.setState({
+        resolvedEpisodeUrl: localUrl,
+        playbackAttemptId: 21,
+        status: null,
+        isLoading: true,
+      });
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({
+          uri: "/adfilter/1-ab/deadbeef.m3u8",
+          positionMillis: 60000,
+          durationMillis: 120000,
+          isPlaying: true,
+        }),
+        { attemptId: 21, expectedUri: localUrl }
+      );
+      expect(usePlayerStore.getState().status?.isLoaded).toBe(true);
+      expect(usePlayerStore.getState().progressPosition).toBeCloseTo(0.5, 3);
+
+      // Stale path from previous episode must still be rejected
+      usePlayerStore.setState({
+        currentEpisodeIndex: 1,
+        resolvedEpisodeUrl: episodes[1].url,
+        playbackAttemptId: 22,
+        status: null,
+        isLoading: true,
+      });
+      usePlayerStore.getState().handlePlaybackStatusUpdate(
+        makeLoadedStatus({
+          uri: "/2026/ep1.m3u8",
+          positionMillis: 90000,
+          durationMillis: 120000,
+          isPlaying: true,
+        }),
+        { attemptId: 22 }
+      );
+      expect(usePlayerStore.getState().status).toBeNull();
+      expect(usePlayerStore.getState().isLoading).toBe(true);
+    });
+
+    it("seek queries native getStatusAsync when store status is unloaded and heals status on success", async () => {
+      const episodes = sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` }));
+      const setPositionAsync = jest.fn(async () => undefined);
+      const getStatusAsync = jest.fn(async () =>
+        makeLoadedStatus({
+          uri: "/ep1.m3u8",
+          positionMillis: 15000,
+          durationMillis: 120000,
+          isPlaying: true,
+        })
+      );
+      usePlayerStore.setState({
+        episodes,
+        currentEpisodeIndex: 0,
+        resolvedEpisodeUrl: "https://example.com/ep1.m3u8",
+        playbackAttemptId: 30,
+        status: null,
+        isLoading: true,
+        isSeeking: false,
+        videoRef: { current: { getStatusAsync, setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState().seek(30000);
+      expect(getStatusAsync).toHaveBeenCalledTimes(1);
+      expect(setPositionAsync).toHaveBeenCalledWith(45000);
+      expect(Toast.show).not.toHaveBeenCalledWith(
+        expect.objectContaining({ text1: "影片載入中，暫無法快轉/快退" })
+      );
+      expect(usePlayerStore.getState().isSeeking).toBe(true);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(45000);
+      expect(usePlayerStore.getState().seekPosition).toBeCloseTo(45000 / 120000, 3);
+      expect(usePlayerStore.getState().status?.isLoaded).toBe(true);
+      expect(usePlayerStore.getState().isLoading).toBe(false);
+    });
+
+    it("seek allows native isPlaying or positionMillis>0 even when isLoaded=false and supports cumulative seek", async () => {
+      const setPositionAsync = jest.fn(async () => undefined);
+      const getStatusAsync = jest.fn(async () => ({
+        isLoaded: false,
+        isPlaying: true,
+        positionMillis: 10000,
+      }));
+      usePlayerStore.setState({
+        status: null,
+        estimatedDurationMillis: 200000,
+        isSeeking: false,
+        lastSeekTargetMs: 0,
+        videoRef: { current: { getStatusAsync, setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState().seek(30000);
+      expect(setPositionAsync).toHaveBeenCalledWith(40000);
+      expect(usePlayerStore.getState().isSeeking).toBe(true);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(40000);
+      expect(usePlayerStore.getState().seekPosition).toBeCloseTo(0.2, 3);
+      // Do not fabricate status.isLoaded=true when native returned isLoaded=false
+      expect(usePlayerStore.getState().status).toBeNull();
+
+      // Rapid second seek accumulates from lastSeekTargetMs even though store status is still null
+      await usePlayerStore.getState().seek(30000);
+      expect(setPositionAsync).toHaveBeenLastCalledWith(70000);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(70000);
+      expect(usePlayerStore.getState().seekPosition).toBeCloseTo(0.35, 3);
+    });
+
+    it("seek shows loading Toast only when both store and native status are unloaded with no position", async () => {
+      const setPositionAsync = jest.fn(async () => undefined);
+      const getStatusAsync = jest.fn(async () => ({ isLoaded: false }));
+      usePlayerStore.setState({
+        status: null,
+        isSeeking: false,
+        videoRef: { current: { getStatusAsync, setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState().seek(30000);
+      expect(getStatusAsync).toHaveBeenCalledTimes(1);
+      expect(setPositionAsync).not.toHaveBeenCalled();
+      expect(Toast.show).toHaveBeenCalledWith(
+        expect.objectContaining({ text1: "影片載入中，暫無法快轉/快退" })
+      );
+    });
+
+    it("seek aborts if playbackAttemptId changes while awaiting getStatusAsync", async () => {
+      let resolveStatus!: (val: any) => void;
+      const setPositionAsync = jest.fn(async () => undefined);
+      const getStatusAsync = jest.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveStatus = resolve;
+          })
+      );
+      usePlayerStore.setState({
+        status: null,
+        playbackAttemptId: 40,
+        isSeeking: false,
+        videoRef: { current: { getStatusAsync, setPositionAsync } } as any,
+      });
+
+      const pendingSeek = usePlayerStore.getState().seek(30000);
+      // Episode switches while getStatusAsync is in flight
+      usePlayerStore.setState({ playbackAttemptId: 41 });
+      resolveStatus(makeLoadedStatus({ positionMillis: 10000, durationMillis: 120000 }));
+      await pendingSeek;
+
+      expect(setPositionAsync).not.toHaveBeenCalled();
+    });
+
+    it("togglePlayPause pauses/plays via native getStatusAsync when store status is unloaded", async () => {
+      const pauseAsync = jest.fn(async () => undefined);
+      const playAsync = jest.fn(async () => undefined);
+      const getStatusAsync = jest
+        .fn()
+        .mockResolvedValueOnce({ isLoaded: false, isPlaying: true })
+        .mockResolvedValueOnce(makeLoadedStatus({ isPlaying: false }))
+        .mockResolvedValueOnce({ isLoaded: false });
+
+      usePlayerStore.setState({
+        status: null,
+        playbackAttemptId: 50,
+        videoRef: { current: { getStatusAsync, pauseAsync, playAsync } } as any,
+      });
+
+      // Native playing despite unloaded store status -> pauses
+      await usePlayerStore.getState().togglePlayPause();
+      expect(pauseAsync).toHaveBeenCalledTimes(1);
+      expect(playAsync).not.toHaveBeenCalled();
+
+      // Native loaded & paused -> plays
+      await usePlayerStore.getState().togglePlayPause();
+      expect(playAsync).toHaveBeenCalledTimes(1);
+
+      // Native genuinely unloaded -> no-op
+      pauseAsync.mockClear();
+      playAsync.mockClear();
+      await usePlayerStore.getState().togglePlayPause();
+      expect(pauseAsync).not.toHaveBeenCalled();
+      expect(playAsync).not.toHaveBeenCalled();
+    });
+  });
 });

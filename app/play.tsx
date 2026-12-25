@@ -35,6 +35,7 @@ import {
   shouldAutoSwitchOnWatchdogTimeout,
 } from "@/utils/playbackWatchdog";
 import {
+  isPlaybackStatusUriMatch,
   normalizePlayableUri,
   parseSafeNonNegativeInt,
   shouldShowVideoLoadingOverlay,
@@ -288,7 +289,7 @@ function PlayScreenInner() {
       typeof status.uri === "string" &&
       status.uri.trim() &&
       playableUrl &&
-      normalizePlayableUri(status.uri) !== normalizePlayableUri(playableUrl)
+      !isPlaybackStatusUriMatch(status.uri, playableUrl)
     ) {
       return;
     }
@@ -546,7 +547,7 @@ function PlayScreenInner() {
       typeof status.uri === "string" &&
       status.uri.trim() &&
       playableUrl &&
-      normalizePlayableUri(status.uri) !== normalizePlayableUri(playableUrl)
+      !isPlaybackStatusUriMatch(status.uri, playableUrl)
     ) {
       return;
     }

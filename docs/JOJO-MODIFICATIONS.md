@@ -561,7 +561,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 - **全分類 API 盤點（arm 本機直連 moontv-core:3002，App 相同登入授權，pageSize=20）**：`GET /api/douban?type=&tag=` 共 26 組——正常 20 筆：tv 热门/国产剧/美剧/英剧/韩剧/日剧/港剧/日本动画/综艺、movie 热门/最新/经典/豆瓣高分/冷门佳片/华语/欧美/韩国/日本，movie top250 回 25 筆；**0 筆（http 200 空 list）**：movie 动作/喜剧/爱情/科幻/悬疑/恐怖、tv 动画。LunaTV `/api/douban` 轉發豆瓣 `movie.douban.com/j/search_subjects`，該上游不支援類型 tag（直連豆瓣實測同樣 0 筆）；`/api/douban/categories` 類型 type 亦 0 筆。
 - **修法**：`services/api.ts` 新增 `shouldUseDoubanRecommends`，上述 7 組改打 LunaTV `GET /api/douban/recommends?kind=&limit=&start=&category=<中文類型>&format=<tv 动画=电视剧>&region=&year=&platform=&sort=&label=`（實測 movie 六類型各 19 筆、tv 动画 20 筆、start=19/38/100 分頁正常）；`DoubanResponse.hasMore` 於 recommends 路徑以 `list.length>=15` 判定（19 筆不誤判到底），homeStore 優先採用。空結果不寫入 5 分鐘快取、空快取視為無快取重抓。
 - **空白畫面第二根因**：`app/index.tsx` fadeAnim 於 loading 時歸零、僅 contentData>0 才淡入，空結果時 emptyMessage 被 opacity 0 遮住。改為 !loading 即淡入；空結果明確顯示「此分類暫無內容」＋重試（手機 retryPill、TV StyledButton 焦點可達並接 nextFocusUp/Left）；container 過渡態（有 tags 無 tag）顯示 spinner 不閃空狀態。
-- **載入速度量測（同盤點）**：分類 API 本機直連 TTFB 多數 0.35–0.51s（首打 热门剧集 1.28s）、回應僅約 3KB，TTFB≈總時間＝時間花在 LunaTV 轉發豆瓣上游等待，非傳輸；recommends 路徑 0.38–1.40s。海報經 LunaTV image-proxy 本機 0.02–0.05s/張（約 17–33KB，偶見 2.07s 上游慢）；豆瓣圖床直連回 418（防盜鏈，App 走 proxy 正確）。公網路徑 <luna-host> 首頁 TTFB 0.16s（arm 上量測，API 需登入未量公網全程）。結論：loading 慢主要是豆瓣上游回應時間＋海報逐張載入，非 TV box RAM（v9 虛擬化已解渲染累積）。
+- **載入速度量測（同盤點）**：分類 API 本機直連 TTFB 多數 0.35–0.51s（首打 热门剧集 1.28s）、回應僅約 3KB，TTFB≈總時間＝時間花在 LunaTV 轉發豆瓣上游等待，非傳輸；recommends 路徑 0.38–1.40s。海報經 LunaTV image-proxy 本機 0.02–0.05s/張（約 17–33KB，偶見 2.07s 上游慢）；豆瓣圖床直連回 418（防盜鏈，App 走 proxy 正確）。公網路徑 <lunatv-host> 首頁 TTFB 0.16s（arm 上量測，API 需登入未量公網全程）。結論：loading 慢主要是豆瓣上游回應時間＋海報逐張載入，非 TV box RAM（v9 虛擬化已解渲染累積）。
 - **版本 bump v10**：versionCode 10、設定頁「JOJO TV 改版 v10（基於 1.3.14）」，UI 無 v9 殘留。新增 `services/__tests__/apiDouban.test.ts`、擴充 homeStore 測試（路由/hasMore/空不快取）。
 - **未動**：play.tsx、LivePlayer、useTVRemoteHandler、直播、廣告過濾（預設關）、自動更新（關）；v8 預載/焦點、v9 windowing/memo 保留。
 - **APK 資訊**：監督者親自複跑 Jest 208/209（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 4m42s。APK JOJO-TV-v10.apk 66,245,009 bytes、com.oriontv、versionCode 10、versionName 1.3.14、簽名 SHA-256 與 v9 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 遠端清單確認）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v10.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v9-backup.patch（+untracked tar，改前）與 jojo-tv-v10.patch。待 JOJO 真機驗證：手機/TV 電影六類型與電視劇動畫有內容、空分類空狀態與重試、焦點/捲動迴歸。
@@ -1197,3 +1197,82 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 4. **估算時長與 Seek 回饋**：分別測試開啟與關閉廣告過濾下的 HLS 影片，確認時長顯示（`~HH:MM:SS` 或實測 `HH:MM:SS`）、進度條隨播放與 seek 立即跳動；載入未完成時按快轉／快退是否彈出 Toast；控制列隱藏（左右／長按／媒體鍵）與顯示（`-30秒`／`+30秒`／媒體鍵）兩種狀態皆可正常 seek。
 5. **不迴歸檢查**：設定頁 TV 仍可捲到底並聚焦儲存鈕、焦點鏈正常、廣告過濾預設關閉。
 6. **未驗證項（本機未編譯 Android）**：Kotlin 改動（`CompositeTrustManager.kt`、`AudioVolumeModule.kt`）未在本機跑 Gradle/kotlinc 編譯，需監督者建置 APK 時確認編譯通過。
+- **APK 資訊（監督者補）**：agy Helium High 實作、監督者 bump versionCode 22 + 版號標籤、親自複跑 Jest 382/383（唯一既有 ThemedText 快照；版號斷言測試已同步 v22）、tsc 34 既有 0 新增、copy-config 連跑兩次冪等 versionCode=22；Gradle assembleRelease BUILD SUCCESSFUL 6m29s（Kotlin 編譯通過）。APK JOJO-TV-v22.apk 66,340,379 bytes、com.oriontv、versionCode 22、簽名 SHA-256 fac61745… 同前；已上傳 gdrive「TV APK」（rclone 清單大小相符）+ download/ Tailscale（HEAD 200）。GitHub commit a0c9df95（25 檔，去敏排除 workflow）。備份 jojo-tv-v22.patch（+untracked tgz）。
+
+---
+
+## v23（2026-12-25）播放中快轉誤判「影片載入中」根因修復（Android `status.uri` path-only）與原生狀態保底
+
+> 本輪僅修改程式碼、測試與文件；**未建置 APK、未上傳、未 bump `versionCode`（由監督者 bump 到 `23`）、未 commit**、未碰憑證/keystore/`.env`。焦點鏈、列表虛擬化核心、廣告過濾預設關、自動更新關均未更動。
+
+### 根因
+1. **主要根因（100% 確定）：`expo-av` Android 的 `status.uri` 只含 path，不含 scheme/host/query**
+   - `node_modules/expo-av/android/src/main/java/expo/modules/av/player/PlayerData.java:441` 固定寫入 `map.putString(STATUS_URI_KEY_PATH, mUri.getPath())`（如 `/2026/ep1.m3u8` 或 `/adfilter/1-ab/deadbeef.m3u8`）；iOS（`EXAVPlayerData.m:484`）才回傳完整 `[_url absoluteString]`。
+   - v18 起四處直接使用 `normalizePlayableUri(status.uri) !== normalizePlayableUri(activePlayableUrl)` 做全字串比對，v19 僅針對 `127.0.0.1` 去 query，仍無法匹配 path-only 與完整 URL。
+   - 後果（Android 全部播放來源與本機廣告過濾代理皆受影響）：
+     - `stores/playerStore.ts` `handlePlaybackStatusUpdate` 丟棄所有 `isLoaded: true` 狀態更新，`store.status` 永遠凍結在 `null` / 未載入（畫面卻因 `onReadyForDisplay` 不帶 `status.uri` 而正常播放，形成「片頭播放中卻誤判未載入」）。
+     - `hooks/useVideoHandlers.ts` `onLoad` 提前 `return`，跳過 `applyAudioVolumeMode` 重套、續播初始 seek、`playAsync()` 與清除 `isLoading`。
+     - `app/play.tsx` 的 `hasStartedPlayback` 狀態同步與 watchdog `onPlaybackStatus` 亦被同一比對擋掉。
+2. **次要根因：控制操作與顯示層過度依賴可能過期的 `store.status?.isLoaded`**
+   - `playerStore.seek()` 與 `togglePlayPause()` 開頭只看 `status?.isLoaded`，未先以 `getStatusAsync()` 向原生播放器查證。
+   - `PlayerControls`（時間文字與 `-30秒`/`+30秒` 的 `canSeek`）與 `SeekingBar` 在 `status?.isLoaded` 為 `false` 時直接鎖住／隱藏，無法呈現已取得的 `estimatedDurationMillis` 或原生 seek 成功的目標時間。
+3. **其餘 guard 核查**：
+   - `isResolvingAdFilter`（`_resolveEpisodeUrl` 有 `finally` + 總逾時 + `_adFilterRequestId` 保護）與 `_isSwitchingEpisode`（`playEpisode` 有 `try/finally`）不會永久卡住。
+   - `meta.attemptId` 世代保護保留，防止舊集數/舊來源串話。
+
+### 修法
+1. **`utils/playbackHelpers.ts`**：新增純函式 `isPlaybackStatusUriMatch(statusUri, expectedUrl)`（保留原 `normalizePlayableUri` 契約）：
+   - `statusUri` 為正規化後完全相同（含本機代理去 query）→ 放行。
+   - `statusUri` 以 `/` 開頭（Android `mUri.getPath()` path-only 格式）→ 比對兩邊解碼後的 pathname（含 `file:///` 支援），既放行 Android 正常狀態（遠端與本機廣告代理皆適用），仍攔截舊集數／舊清單路徑。
+   - `statusUri` 為完整 URL（iOS／自訂來源）→ 比對不分大小寫之 origin 與解碼後 path（容許 query／fragment／編碼差異，仍攔截不同 host 或不同路徑的舊來源／舊集數）。
+2. **統一四處 `status.uri` 比對改用 `isPlaybackStatusUriMatch`**：
+   - `stores/playerStore.ts`（`handlePlaybackStatusUpdate` 的 `meta.expectedUri` 與 `newStatus.uri`，以及 `handleVideoError` 的 `options.expectedUrl`；移除未使用的 `normalizePlayableUri` import）。
+   - `hooks/useVideoHandlers.ts`（`onLoad` 的 `status.uri` 檢查，恢復 Android `applyAudioVolumeMode`、續播 seek、`playAsync()` 與清除 loading）。
+   - `app/play.tsx`（`hasStartedPlayback` 狀態同步與 watchdog `onPlaybackStatus`）。
+3. **`stores/playerStore.ts` `seek()` 與 `togglePlayPause()` 原生保底**：
+   - `seek()`：新增 file-private helpers（`isPlaybackStatusUsable`、`getStatusPositionMillis`、`getStatusDurationMillis`）。移除開頭對 `store.status?.isLoaded` 的硬擋；非連續 seek 時先 `getStatusAsync()` 問原生播放器，原生回報 `isLoaded`、`isPlaying` 或 `positionMillis > 0` 任一成立即視為可 seek，並以原生 position/duration（無則 fallback `estimatedDurationMillis`）計算目標呼叫 `setPositionAsync`。
+   - `await getStatusAsync()` 返回後檢查 `playbackAttemptId` 防止跨集誤 seek。
+   - 只有 store 與原生皆未載入（且無 `isPlaying`、無 `positionMillis > 0`）才 Toast「影片載入中，暫無法快轉/快退」。
+   - `setPositionAsync` 失敗維持 Toast「快轉/快退失敗」並立即 `return` 不寫入任何假狀態；成功且原生 `isLoaded: true`、同世代/無錯誤/URI 相符時同步回寫 `status` 修復凍結（原生 `isLoaded: false` 時不偽造 `status.isLoaded: true`）；保留 v19 連續 seek 累加與 v22 估算時長／無時長目標時間 Toast 行為。
+   - `togglePlayPause()`：store 未載入時先 `getStatusAsync()`（含 `playbackAttemptId` guard），原生播放中可正確呼叫 `pauseAsync()`、暫停中可呼叫 `playAsync()`。
+4. **`components/PlayerControls.tsx`、`components/SeekingBar.tsx`**：
+   - `PlayerProgressSection`：在 `isSeeking` 或 `durationMillis > 0`（如估算時長 `~HH:MM:SS`）時亦顯示目標時間／時長，不再硬寫 `00:00 / --:--`。
+   - `PlayerControls` `canSeek`（原始 boolean selector，Zustand v5 穩定）：`status?.isLoaded`、`isSeeking`、`estimatedDurationMillis > 0`，或已完成載入/解析且無錯誤並有 `resolvedEpisodeUrl` 時允許操作 `-30秒`/`+30秒`（點擊後仍由 `seek()` 經原生狀態確認）。
+   - `SeekingBar`：改僅以 `if (!isSeeking) return null` 控管顯示（`isSeeking` 僅在 `setPositionAsync` 成功後才設為 `true`）。
+
+### 新增單元測試
+- `utils/__tests__/playbackHelpers.test.ts`：`isPlaybackStatusUriMatch` 涵蓋 Android path-only（遠端與本機廣告代理）、percent-encoding、iOS 同 origin 不同 query、跨集/跨 host/空值攔截。
+- `stores/__tests__/playerStore.test.ts`：
+  - Android path-only `status.uri`（遠端與廣告代理）不再凍結 `handlePlaybackStatusUpdate`，且舊集數 path 仍被攔截。
+  - `store.status` 為 `null` 時原生 `getStatusAsync()` 回報 `isLoaded: true` 可成功 `seek()` 並回寫 `status`。
+  - `store.status` 為 `null` 時原生回報 `{ isLoaded: false, isPlaying: true, positionMillis: 10000 }` 仍可 `seek()`（不偽造 `status.isLoaded: true`），且連續第二次 `seek()` 正確累加。
+  - 僅在 store 與原生皆未載入且無 position/isPlaying 時才 Toast「影片載入中」。
+  - `getStatusAsync()` 期間切換 `playbackAttemptId` 時中止 seek 不誤跳新集。
+  - `togglePlayPause()` 在 store 未載入但原生播放中/暫停中可正常暫停/播放，原生亦未載入時為 no-op。
+
+### 驗證結果
+- Jest 完整套件：**390 / 391 passed**（37 / 38 suites；唯一失敗為既有 `components/__tests__/ThemedText-test.tsx` 快照 `#11181C` vs `#ECEDEE`；較 v22 基線 382/383 新增 +8 測試全過）。
+- TypeScript（`tsc --noEmit`）：**34 個既有錯誤，0 新增**。
+- ESLint（全部 8 個改動檔）：**0 errors**（僅 `stores/__tests__/playerStore.test.ts` 既有 11 個 `jest.mock` 後的 `import/first` warnings，其餘 7 檔 0 warnings）。
+
+### 待真機驗證清單（v23）
+1. 影片剛進片頭／播放中按快轉／快退（控制列隱藏左右／長按／媒體鍵，以及顯示時 `-30秒`/`+30秒`），確認不再跳「影片載入中」且立即 seek 成功。
+2. 播放中進度條與時間文字正常隨播放推進並顯示實測或 `~` 估算時長（不再卡 `00:00 / --:--`）。
+3. 播放中按 `playPause` 或控制列播放/暫停鈕可正常暫停與恢復；連續快轉可累加。
+4. `onLoad` 恢復執行後，確認續播初始位置 seek 與 `AudioVolume` 模式在 `onLoad` 正常生效、廣告過濾開啟與關閉兩種路徑皆正常。
+5. 換集／換源確認無舊集數進度串話。
+6. **未驗證項**：本輪未建置 APK，需由監督者 bump `versionCode` 至 `23` 後建置並上機實測。
+
+### 設定頁 TV 捲動與焦點鏈修復（v23 補）
+- **根因**：
+  1. `app/settings.tsx` 舊註解區塊內殘留 3 行未註解的 `scrollToSection("remote")` / `scrollToSection("api")` / `scrollToSection("livestream")`，導致每次 re-render（包含 `setNavHandles`、非同步載入診斷、`setCurrentSection`、`setHasChanges`）都直接觸發 `ScrollView.scrollTo`，干擾捲動位置並蓋掉 `scrollSettingsToEnd()`。
+  2. 全頁僅 `AdFilterSection` 有 `nextFocusUp` 與 ref；其餘 section（`SourceHealthSection` 的開關與「重置統計」、`AudioVolumeSection`、`RemoteInputSection`、`APIConfigSection`、`LiveStreamSection`、`UpdateSection`）、診斷卡「清除診斷」與「儲存設定」皆缺少明確 `nextFocusUp` / `nextFocusDown` 鏈。`SourceHealthSection`（最多 10 筆統計）與非同步長高的 `TrustDiagnosticsSection` / `diagCard` 會讓 Android TV 原生幾何搜尋斷鏈，無法一路往下到達儲存鈕。
+  3. `UpdateSection`、`SourceHealthSection`「重置統計」、`diagCard`「清除診斷」以及 `APIConfigSection` / `LiveStreamSection` 內層 `TextInput` 未接 `scrollToSection`；`sectionOffsetsRef` 未計入 `tvContentWidth` 相對 `tvContainer` 的 `contentOffsetY`，且診斷區塊非同步長高時不會重新校正已聚焦的「儲存設定」/「清除診斷」捲動位置。
+- **修法**：
+  - 新增純函式模組 `utils/settingsFocus.ts`（`buildSettingsFocusOrder`、`buildSettingsFocusLinks`、`computeSettingsScrollTarget`），以單一有序清單串起所有可聚焦停靠點：`TvTopNav` ↔ `adfilter` ↔ `sourceHealth` ↔ `sourceHealthReset` ↔ `audioVolume` ↔ `remote` ↔ `api` ↔ `livestream` ↔ `update` ↔（有診斷時 `diagClear`）↔ `save`（底部 `nextFocusDown` 自鎖）。
+  - 移除 `app/settings.tsx` 舊註解區塊內 3 行殘留的 render-body `scrollToSection(...)` 呼叫，改以 `useNodeHandles<SettingsFocusStopKey>()`（零 inline ref callback）與 `AudioVolumeSection` `onEntryHandleChange` 接線。
+  - 各設定 section 元件補齊可選 `nextFocusUp`/`nextFocusDown`/`onRegisterRef`（及 `SourceHealthSection` 的 `onFocusReset`/`onRegisterResetRef`、`UpdateSection` 的 `onFocus`）；`APIConfigSection`/`LiveStreamSection` TV `TextInput` 同步轉發 `nextFocusUp`/`nextFocusDown` 並於聚焦時捲入可視區。
+  - 補齊 `tvContentWidth`、`TrustDiagnosticsSection` 與 `diagCard` 的 `onLayout` 量測：計算 `contentOffsetY + sectionY + subOffsetY - 24`；當診斷區塊非同步長高且當前焦點在 `save` 或 `diagnostics` 時自動重新捲動校正；TV `ScrollView` 明確 `scrollEnabled={true}`；手機版 `renderMobileSettingsContent()` 與 `KeyboardAwareScrollView` 維持不動。
+- **回歸測試**：新增 `utils/__tests__/settingsFocus.test.ts`（驗證純函式雙向鏈表、缺 handle 跳過、捲動目標計算，以及靜態檢查無殘留 render-body `scrollToSection`、所有 section/診斷/儲存鈕接線完整、唯一 `hasTVPreferredFocus`）。
+- **真機待驗證**：覆蓋安裝後於 Android TV 設定頁從頂欄一路按 ↓ 到「儲存設定」（含「重置統計」「檢查更新」「清除診斷」有/無紀錄兩種情境）再按 ↑ 一路回到頂欄「設定」，確認每次聚焦都精確捲入可視範圍、儲存鈕捲到底且診斷文字非同步載入後不遮擋；另確認手機版設定捲動無迴歸。
+- **APK 資訊（監督者補）**：agy Helium High 實作 seek 與設定頁焦點鏈兩批、監督者審 diff 並親自複跑 Jest 396/397（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors、copy-config 連跑兩次冪等 versionCode=23；Gradle assembleRelease BUILD SUCCESSFUL 4m42s。APK JOJO-TV-v23.apk 66,342,353 bytes、com.oriontv、versionCode 23、versionName 1.3.14、簽名 SHA-256 fac61745… 同前；已上傳 gdrive「TV APK」（rclone 清單大小相符）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v23.apk（HEAD 200）。備份 jojo-tv-v23.patch。

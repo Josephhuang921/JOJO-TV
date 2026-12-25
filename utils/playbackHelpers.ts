@@ -74,6 +74,87 @@ export function normalizePlayableUri(url: string | undefined | null): string | n
   return normalized;
 }
 
+function safeDecodeUri(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Extract the decoded pathname (without scheme, host, port, query, or hash) from a URL or path.
+ */
+function extractUriPath(uri: string): string | null {
+  const withoutFragmentOrQuery = uri.split(/[?#]/)[0];
+  if (!withoutFragmentOrQuery) return null;
+  if (withoutFragmentOrQuery.startsWith("/")) {
+    return safeDecodeUri(withoutFragmentOrQuery);
+  }
+  const fileMatch = withoutFragmentOrQuery.match(/^file:\/\/(\/.*)$/i);
+  if (fileMatch) {
+    return safeDecodeUri(fileMatch[1]);
+  }
+  const schemeMatch = withoutFragmentOrQuery.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+(\/.*)?$/);
+  if (schemeMatch) {
+    return safeDecodeUri(schemeMatch[1] || "/");
+  }
+  return null;
+}
+
+/**
+ * Compare a native AVPlaybackStatus `uri` against the active playable URL.
+ *
+ * On Android, expo-av's PlayerData.getStatus() populates `status.uri` with `mUri.getPath()`
+ * (path-only, decoded, without scheme/host/port/query), whereas iOS populates the full URL.
+ * Comparing full URLs strictly rejects every status update on Android and freezes store.status.
+ *
+ * Rules:
+ * - Exact normalized match (also handles local proxy query differences): match.
+ * - Path-only `statusUri` (starts with `/`, Android expo-av format): compare decoded path
+ *   against `expectedUrl`'s decoded path so stale episodes/playlists are still rejected.
+ * - Full URL `statusUri` (iOS / custom): match when origin (case-insensitive) + decoded path
+ *   match (ignoring query/fragment and encoding differences).
+ */
+export function isPlaybackStatusUriMatch(
+  statusUri: string | undefined | null,
+  expectedUrl: string | undefined | null
+): boolean {
+  if (typeof statusUri !== "string" || typeof expectedUrl !== "string") return false;
+  const trimmedStatus = statusUri.trim();
+  const trimmedExpected = expectedUrl.trim();
+  if (!trimmedStatus || !trimmedExpected) return false;
+
+  const normStatus = normalizePlayableUri(trimmedStatus);
+  const normExpected = normalizePlayableUri(trimmedExpected);
+  if (normStatus && normExpected && normStatus === normExpected) {
+    return true;
+  }
+
+  // Android expo-av PlayerData.getStatus() reports mUri.getPath() (path-only)
+  if (trimmedStatus.startsWith("/")) {
+    const statusPath = extractUriPath(trimmedStatus);
+    const expectedPath = extractUriPath(trimmedExpected);
+    if (!statusPath || !expectedPath) return false;
+    return statusPath === expectedPath;
+  }
+
+  const statusBase = trimmedStatus.split(/[?#]/)[0];
+  const expectedBase = trimmedExpected.split(/[?#]/)[0];
+  const statusSchemeMatch = statusBase.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+)(\/.*)?$/);
+  const expectedSchemeMatch = expectedBase.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]+)(\/.*)?$/);
+  if (statusSchemeMatch && expectedSchemeMatch) {
+    const sameOrigin =
+      statusSchemeMatch[1].toLowerCase() === expectedSchemeMatch[1].toLowerCase();
+    const samePath =
+      safeDecodeUri(statusSchemeMatch[2] || "/") ===
+      safeDecodeUri(expectedSchemeMatch[2] || "/");
+    return sameOrigin && samePath;
+  }
+
+  return false;
+}
+
 /**
  * Identity key for PlayScreen's loadVideo effect.
  * Intentionally excludes `title` because `title` is display-only and changing it

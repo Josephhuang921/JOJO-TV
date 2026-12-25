@@ -8,7 +8,19 @@ import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
 import { IOSTheme } from "@/constants/IOSTheme";
 // import { UPDATE_CONFIG } from "@/constants/UpdateConfig";
 
-export function UpdateSection() {
+interface UpdateSectionProps {
+  onFocus?: () => void;
+  nextFocusUp?: number;
+  nextFocusDown?: number;
+  onRegisterRef?: (node: any) => void;
+}
+
+export function UpdateSection({
+  onFocus,
+  nextFocusUp,
+  nextFocusDown,
+  onRegisterRef,
+}: UpdateSectionProps = {}) {
   const { 
     currentVersion, 
     remoteVersion, 
@@ -38,7 +50,7 @@ export function UpdateSection() {
         <View style={styles.mobileRow}>
           <Text style={styles.mobileLabel}>改版資訊</Text>
           <Text style={styles.mobileValueAccent} numberOfLines={1}>
-            JOJO TV 改版 v22（基於 1.3.14）
+            JOJO TV 改版 v23（基於 1.3.14）
           </Text>
         </View>
         <View style={styles.mobileSeparator} />
@@ -118,7 +130,7 @@ export function UpdateSection() {
       <View style={styles.row}>
         <ThemedText style={styles.label}>改版資訊</ThemedText>
         <ThemedText style={[styles.value, styles.latestVersion]}>
-          JOJO TV 改版 v22（基於 1.3.14）
+          JOJO TV 改版 v23（基於 1.3.14）
         </ThemedText>
       </View>
 
@@ -156,7 +168,15 @@ export function UpdateSection() {
       )}
 
       <View style={styles.buttonContainer}>
-        <StyledButton onPress={handleCheckUpdate} disabled={checking || downloading} style={styles.button}>
+        <StyledButton
+          ref={onRegisterRef}
+          onFocus={onFocus}
+          nextFocusUp={nextFocusUp}
+          nextFocusDown={nextFocusDown}
+          onPress={handleCheckUpdate}
+          disabled={checking || downloading}
+          style={styles.button}
+        >
           {checking ? (
             <ActivityIndicator color="#fff" size="small" />
           ) : (

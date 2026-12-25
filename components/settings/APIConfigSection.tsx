@@ -16,6 +16,9 @@ interface APIConfigSectionProps {
   onBlur?: () => void;
   onPress?: () => void;
   hideDescription?: boolean;
+  nextFocusUp?: number;
+  nextFocusDown?: number;
+  onRegisterRef?: (node: any) => void;
 }
 
 export interface APIConfigSectionRef {
@@ -23,7 +26,7 @@ export interface APIConfigSectionRef {
 }
 
 export const APIConfigSection = forwardRef<APIConfigSectionRef, APIConfigSectionProps>(
-  ({ onChanged, onFocus, onBlur, onPress, hideDescription = false }, ref) => {
+  ({ onChanged, onFocus, onBlur, onPress, hideDescription = false, nextFocusUp, nextFocusDown, onRegisterRef }, ref) => {
     const { apiBaseUrl, setApiBaseUrl, remoteInputEnabled } = useSettingsStore();
     const { serverUrl } = useRemoteControlStore();
     const [isInputFocused, setIsInputFocused] = useState(false);
@@ -107,7 +110,13 @@ export const APIConfigSection = forwardRef<APIConfigSectionRef, APIConfigSection
     }
 
     return (
-      <SettingsSection focusable onFocus={handleSectionFocus} onBlur={handleSectionBlur}
+      <SettingsSection
+        focusable
+        nextFocusUp={nextFocusUp}
+        nextFocusDown={nextFocusDown}
+        onRegisterRef={onRegisterRef}
+        onFocus={handleSectionFocus}
+        onBlur={handleSectionBlur}
         {...Platform.isTV || deviceType !== 'tv' ? undefined : { onPress: handlePress }}
       >
         <View style={styles.inputContainer}>
@@ -120,6 +129,8 @@ export const APIConfigSection = forwardRef<APIConfigSectionRef, APIConfigSection
           <Animated.View style={inputAnimationStyle}>
             <TextInput
               ref={inputRef}
+              nextFocusUp={nextFocusUp}
+              nextFocusDown={nextFocusDown}
               style={[styles.input, isInputFocused && styles.inputFocused]}
               value={apiBaseUrl}
               onChangeText={handleUrlChange}
@@ -129,6 +140,7 @@ export const APIConfigSection = forwardRef<APIConfigSectionRef, APIConfigSection
               autoCorrect={false}
               onFocus={() => {
                 setIsInputFocused(true);
+                onFocus?.();
                 // 将光标移动到文本末尾
                 const end = apiBaseUrl.length;
                 setSelection({ start: end, end: end });

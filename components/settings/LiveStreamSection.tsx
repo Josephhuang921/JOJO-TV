@@ -14,6 +14,9 @@ interface LiveStreamSectionProps {
   onFocus?: () => void;
   onBlur?: () => void;
   onPress?: () => void;
+  nextFocusUp?: number;
+  nextFocusDown?: number;
+  onRegisterRef?: (node: any) => void;
 }
 
 export interface LiveStreamSectionRef {
@@ -21,7 +24,7 @@ export interface LiveStreamSectionRef {
 }
 
 export const LiveStreamSection = forwardRef<LiveStreamSectionRef, LiveStreamSectionProps>(
-  ({ onChanged, onFocus, onBlur, onPress }, ref) => {
+  ({ onChanged, onFocus, onBlur, onPress, nextFocusUp, nextFocusDown, onRegisterRef }, ref) => {
     const { m3uUrl, setM3uUrl, remoteInputEnabled } = useSettingsStore();
     const { serverUrl } = useRemoteControlStore();
     const [isInputFocused, setIsInputFocused] = useState(false);
@@ -81,7 +84,13 @@ export const LiveStreamSection = forwardRef<LiveStreamSectionRef, LiveStreamSect
         };
 
     return (
-      <SettingsSection focusable onFocus={handleSectionFocus} onBlur={handleSectionBlur}
+      <SettingsSection
+        focusable
+        nextFocusUp={nextFocusUp}
+        nextFocusDown={nextFocusDown}
+        onRegisterRef={onRegisterRef}
+        onFocus={handleSectionFocus}
+        onBlur={handleSectionBlur}
         onPress={Platform.isTV || deviceType !== 'tv' ? undefined : handlePress}
       >
         <View style={styles.inputContainer}>
@@ -94,6 +103,8 @@ export const LiveStreamSection = forwardRef<LiveStreamSectionRef, LiveStreamSect
           <Animated.View style={inputAnimationStyle}>
             <TextInput
               ref={inputRef}
+              nextFocusUp={nextFocusUp}
+              nextFocusDown={nextFocusDown}
               style={[styles.input, isInputFocused && styles.inputFocused]}
               value={m3uUrl}
               onChangeText={handleUrlChange}
@@ -103,6 +114,7 @@ export const LiveStreamSection = forwardRef<LiveStreamSectionRef, LiveStreamSect
               autoCorrect={false}
               onFocus={() => {
                 setIsInputFocused(true);
+                onFocus?.();
                 // 将光标移动到文本末尾
                 const end = m3uUrl.length;
                 setSelection({ start: end, end: end });

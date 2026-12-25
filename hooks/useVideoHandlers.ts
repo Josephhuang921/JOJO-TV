@@ -8,7 +8,11 @@ import usePlayerStore, {
 import { useSettingsStore } from "@/stores/settingsStore";
 import { adFilterService } from "@/services/adFilterService";
 import { applyAudioVolumeMode } from "@/services/audioVolume";
-import { clampInitialSeekPosition, normalizePlayableUri } from "@/utils/playbackHelpers";
+import {
+  clampInitialSeekPosition,
+  isPlaybackStatusUriMatch,
+  normalizePlayableUri,
+} from "@/utils/playbackHelpers";
 import { classifyPlaybackError, getPlaybackErrorUserMessage } from "@/utils/playbackError";
 
 interface UseVideoHandlersProps {
@@ -76,7 +80,7 @@ export const useVideoHandlers = ({
         return;
       }
       if (status?.isLoaded && typeof status.uri === "string" && status.uri.trim()) {
-        if (normalizePlayableUri(status.uri) !== normalizedUri) {
+        if (!isPlaybackStatusUriMatch(status.uri, normalizedUri)) {
           return;
         }
       }

@@ -47,12 +47,12 @@ const PlayerProgressSection = React.memo(() => {
     ? Math.min(1, Math.max(0, rawProgress))
     : 0;
   const progressPercent = `${progressRatio * 100}%` as const;
-  const displayedPositionMillis = isLoaded
-    ? isSeeking
-      ? durationMillis > 0
-        ? progressRatio * durationMillis
-        : lastSeekTargetMs
-      : positionMillis
+  const displayedPositionMillis = isSeeking
+    ? durationMillis > 0
+      ? progressRatio * durationMillis
+      : lastSeekTargetMs
+    : isLoaded
+    ? positionMillis
     : 0;
   const durationLabel =
     durationMillis > 0
@@ -60,6 +60,7 @@ const PlayerProgressSection = React.memo(() => {
         ? `~${formatDuration(durationMillis)}`
         : formatDuration(durationMillis)
       : "--:--";
+  const showTimeText = isLoaded || isSeeking || durationMillis > 0;
 
   return (
     <>
@@ -86,7 +87,7 @@ const PlayerProgressSection = React.memo(() => {
       </View>
 
       <ThemedText style={styles.timeText}>
-        {isLoaded
+        {showTimeText
           ? `${formatDuration(displayedPositionMillis)} / ${durationLabel}`
           : "00:00 / --:--"}
       </ThemedText>
@@ -99,7 +100,14 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls }) 
   const currentEpisodeIndex = usePlayerStore((s) => s.currentEpisodeIndex);
   const episodes = usePlayerStore((s) => s.episodes);
   const isPlaying = usePlayerStore((s) => Boolean(s.status?.isLoaded && s.status.isPlaying));
-  const canSeek = usePlayerStore((s) => Boolean(s.status?.isLoaded));
+  const canSeek = usePlayerStore((s) =>
+    Boolean(
+      s.status?.isLoaded ||
+        s.isSeeking ||
+        s.estimatedDurationMillis > 0 ||
+        (!s.isLoading && !s.isResolvingAdFilter && !s.playbackError && Boolean(s.resolvedEpisodeUrl))
+    )
+  );
   const playbackRate = usePlayerStore((s) => s.playbackRate);
   const introEndTime = usePlayerStore((s) => s.introEndTime);
   const outroStartTime = usePlayerStore((s) => s.outroStartTime);

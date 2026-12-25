@@ -29,7 +29,10 @@ import {
   sanitizePlaybackErrorDetail,
 } from "@/utils/playbackError";
 import { AppErrorLogManager } from "@/utils/errorLog";
-import { normalizePlayableUri, resolveEffectiveDurationMillis } from "@/utils/playbackHelpers";
+import {
+  isPlaybackStatusUriMatch,
+  resolveEffectiveDurationMillis,
+} from "@/utils/playbackHelpers";
 import Logger from '@/utils/Logger';
 
 const logger = Logger.withTag('PlayerStore');
@@ -64,6 +67,30 @@ const resetSustainedPlaybackTracking = (attemptId?: number | null) => {
 
 const getAttemptElapsedMs = (): number | undefined =>
   _attemptStartedAt !== null ? Math.max(0, Date.now() - _attemptStartedAt) : undefined;
+
+const isPlaybackStatusUsable = (status: AVPlaybackStatus | null | undefined): boolean => {
+  if (!status) return false;
+  if (status.isLoaded) return true;
+  const partial = status as { isPlaying?: boolean; positionMillis?: number };
+  return Boolean(
+    partial.isPlaying ||
+      (typeof partial.positionMillis === "number" &&
+        Number.isFinite(partial.positionMillis) &&
+        partial.positionMillis > 0)
+  );
+};
+
+const getStatusPositionMillis = (status: AVPlaybackStatus | null | undefined): number => {
+  if (!status) return 0;
+  const pos = (status as { positionMillis?: number }).positionMillis;
+  return typeof pos === "number" && Number.isFinite(pos) && pos >= 0 ? pos : 0;
+};
+
+const getStatusDurationMillis = (status: AVPlaybackStatus | null | undefined): number => {
+  if (!status) return 0;
+  const dur = (status as { durationMillis?: number }).durationMillis;
+  return typeof dur === "number" && Number.isFinite(dur) && dur > 0 ? dur : 0;
+};
 
 interface Episode {
   url: string;
@@ -645,32 +672,48 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
   },
 
   togglePlayPause: async () => {
-    const { status, videoRef } = get();
-    if (status?.isLoaded) {
+    const { status, videoRef, playbackAttemptId } = get();
+    const player = videoRef?.current;
+    if (!player) return;
+
+    let canToggle = Boolean(status?.isLoaded);
+    let isCurrentlyPlaying = Boolean(status?.isLoaded && status.isPlaying);
+
+    if (!canToggle) {
       try {
-        if (status.isPlaying) {
-          await videoRef?.current?.pauseAsync();
-        } else {
-          await videoRef?.current?.playAsync();
+        const fresh = await player.getStatusAsync?.();
+        if (get().playbackAttemptId !== playbackAttemptId) {
+          return;
         }
-      } catch (error) {
-        logger.debug("Failed to toggle play/pause:", error);
-        Toast.show({ type: "error", text1: "操作失败" });
+        if (isPlaybackStatusUsable(fresh)) {
+          canToggle = true;
+          isCurrentlyPlaying = Boolean((fresh as { isPlaying?: boolean }).isPlaying);
+        }
+      } catch {
+        // fall through: leave canToggle false
       }
+    }
+
+    if (!canToggle) {
+      return;
+    }
+
+    try {
+      if (isCurrentlyPlaying) {
+        await player.pauseAsync();
+      } else {
+        await player.playAsync();
+      }
+    } catch (error) {
+      logger.debug("Failed to toggle play/pause:", error);
+      Toast.show({ type: "error", text1: "操作失败" });
     }
   },
 
   seek: async (duration) => {
     const { status, videoRef, currentEpisodeIndex, playbackAttemptId, estimatedDurationMillis } = get();
-    if (!status?.isLoaded) {
-      Toast.show({
-        type: "info",
-        text1: "影片載入中，暫無法快轉/快退",
-        visibilityTime: 1500,
-      });
-      return;
-    }
-    if (!videoRef?.current?.setPositionAsync) {
+    const player = videoRef?.current;
+    if (!player?.setPositionAsync) {
       Toast.show({
         type: "info",
         text1: "播放器尚未就緒，暫無法快轉/快退",
@@ -678,55 +721,106 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       });
       return;
     }
-    // v22: prefer native durationMillis, fall back to estimated playlist duration (e.g. HLS/ad-filter)
-    // so progress bar and seeking remain responsive instead of sticking at 00:00.
-    const { millis: durationMillis } = resolveEffectiveDurationMillis(
-      status.durationMillis,
-      estimatedDurationMillis
-    );
 
     const snapshotDetail = useDetailStore.getState().detail;
     const snapshotEpisodeIndex = currentEpisodeIndex;
     const snapshotSource = snapshotDetail?.source;
     const snapshotId = snapshotDetail?.id != null ? snapshotDetail.id.toString() : undefined;
     const snapshotAttemptId = playbackAttemptId;
-    const snapshotDurationSec = Math.floor(durationMillis / 1000);
 
-    // v19: cumulative seek base. Rapid left/right presses must accumulate from
-    // the last seek target (status may lag/freeze), and prefer a fresh native
-    // status read when available so a stale store position cannot pin seeks.
-    let basePosition = status.positionMillis;
+    // v23: never let a stale/frozen store status block seek. When store status is unloaded
+    // (or when starting a non-cumulative seek), query the native player via getStatusAsync()
+    // and treat isLoaded / isPlaying / positionMillis > 0 as seekable.
+    let canSeek = isPlaybackStatusUsable(status);
+    let basePosition = getStatusPositionMillis(status);
+    let nativeDurationMillis = getStatusDurationMillis(status);
+    let freshStatus: AVPlaybackStatus | undefined;
+
     const stateNow = get();
     if (stateNow.isSeeking && typeof stateNow.lastSeekTargetMs === "number") {
+      // v19: cumulative seek base so rapid left/right presses keep accumulating
+      canSeek = true;
       basePosition = stateNow.lastSeekTargetMs;
     } else {
       try {
-        const fresh = await videoRef.current.getStatusAsync?.();
-        if (fresh?.isLoaded && typeof fresh.positionMillis === "number") {
-          basePosition = fresh.positionMillis;
+        freshStatus = await player.getStatusAsync?.();
+        if (get().playbackAttemptId !== snapshotAttemptId) {
+          return;
+        }
+        if (isPlaybackStatusUsable(freshStatus)) {
+          canSeek = true;
+          basePosition = getStatusPositionMillis(freshStatus);
+          const freshDuration = getStatusDurationMillis(freshStatus);
+          if (freshDuration > 0) {
+            nativeDurationMillis = freshDuration;
+          }
         }
       } catch {
         // fall back to store status
       }
     }
+
+    if (!canSeek) {
+      Toast.show({
+        type: "info",
+        text1: "影片載入中，暫無法快轉/快退",
+        visibilityTime: 1500,
+      });
+      return;
+    }
+
+    // v22: prefer native durationMillis, fall back to estimated playlist duration (e.g. HLS/ad-filter)
+    // so progress bar and seeking remain responsive instead of sticking at 00:00.
+    const { millis: durationMillis } = resolveEffectiveDurationMillis(
+      nativeDurationMillis,
+      estimatedDurationMillis
+    );
+    const snapshotDurationSec = Math.floor(durationMillis / 1000);
+
     const newPosition = Math.max(
       0,
       durationMillis > 0 ? Math.min(basePosition + duration, durationMillis) : basePosition + duration
     );
     try {
-      await videoRef.current.setPositionAsync(newPosition);
+      await player.setPositionAsync(newPosition);
     } catch (error) {
       logger.debug("Failed to seek video:", error);
       Toast.show({ type: "error", text1: "快轉/快退失敗", visibilityTime: 2000 });
       return;
     }
 
-    set((state) => ({
-      isSeeking: true,
-      seekPosition: durationMillis > 0 ? Math.min(1, Math.max(0, newPosition / durationMillis)) : 0,
-      seekSeq: state.seekSeq + 1,
-      lastSeekTargetMs: newPosition,
-    }));
+    set((state) => {
+      const activeUrl = selectPlayableEpisodeUrl(state);
+      const freshUri =
+        freshStatus?.isLoaded && typeof freshStatus.uri === "string"
+          ? freshStatus.uri.trim()
+          : "";
+      const shouldSyncFreshStatus = Boolean(
+        !state.status?.isLoaded &&
+          freshStatus?.isLoaded &&
+          state.playbackAttemptId === snapshotAttemptId &&
+          !state.playbackError &&
+          !state.isResolvingAdFilter &&
+          !state._isSwitchingEpisode &&
+          (!freshUri || !activeUrl || isPlaybackStatusUriMatch(freshUri, activeUrl))
+      );
+      const nextRatio =
+        durationMillis > 0 ? Math.min(1, Math.max(0, newPosition / durationMillis)) : 0;
+
+      return {
+        isSeeking: true,
+        seekPosition: nextRatio,
+        seekSeq: state.seekSeq + 1,
+        lastSeekTargetMs: newPosition,
+        ...(shouldSyncFreshStatus && freshStatus?.isLoaded
+          ? {
+              status: freshStatus,
+              progressPosition: nextRatio,
+              ...(state.isLoading && freshStatus.isPlaying ? { isLoading: false } : {}),
+            }
+          : {}),
+      };
+    });
 
     if (durationMillis <= 0) {
       Toast.show({
@@ -867,7 +961,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
 
     const activePlayableUrl = selectPlayableEpisodeUrl(state);
     if (meta?.expectedUri && activePlayableUrl) {
-      if (normalizePlayableUri(meta.expectedUri) !== normalizePlayableUri(activePlayableUrl)) {
+      if (!isPlaybackStatusUriMatch(meta.expectedUri, activePlayableUrl)) {
         return;
       }
     }
@@ -886,9 +980,10 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       return;
     }
 
-    // Reject stale native status events from a previous episode/source URI
+    // Reject stale native status events from a previous episode/source URI.
+    // Use path-aware matching because Android expo-av sends mUri.getPath() (path-only).
     if (typeof newStatus.uri === "string" && newStatus.uri.trim() && activePlayableUrl) {
-      if (normalizePlayableUri(newStatus.uri) !== normalizePlayableUri(activePlayableUrl)) {
+      if (!isPlaybackStatusUriMatch(newStatus.uri, activePlayableUrl)) {
         return;
       }
     }
@@ -1183,7 +1278,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
     }
     if (options?.expectedUrl && !options?.isManualSwitch) {
       const activeUrl = selectPlayableEpisodeUrl(initialState);
-      if (activeUrl && normalizePlayableUri(options.expectedUrl) !== normalizePlayableUri(activeUrl)) {
+      if (activeUrl && !isPlaybackStatusUriMatch(options.expectedUrl, activeUrl)) {
         logger.info(`[VIDEO_ERROR] Ignoring stale error callback for mismatched URL`);
         return;
       }

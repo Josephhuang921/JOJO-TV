@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { View, Switch, StyleSheet, Animated, Pressable, Platform } from "react-native";
 import Toast from "react-native-toast-message";
 import { ThemedText } from "@/components/ThemedText";
@@ -31,21 +31,34 @@ const formatLatency = (avgMs: number | null): string => {
 interface SourceHealthSectionProps {
   onChanged: () => void;
   onFocus?: () => void;
+  onFocusReset?: (offsetY?: number) => void;
   onBlur?: () => void;
   nextFocusUp?: number;
+  nextFocusDown?: number;
+  resetNextFocusUp?: number;
+  resetNextFocusDown?: number;
+  onRegisterRef?: (node: any) => void;
+  onRegisterResetRef?: (node: any) => void;
 }
 
 export const SourceHealthSection: React.FC<SourceHealthSectionProps> = ({
   onChanged,
   onFocus,
+  onFocusReset,
   onBlur,
   nextFocusUp,
+  nextFocusDown,
+  resetNextFocusUp,
+  resetNextFocusDown,
+  onRegisterRef,
+  onRegisterResetRef,
 }) => {
   const sourceHealthSortingEnabled = useSettingsStore((s) => s.sourceHealthSortingEnabled);
   const setSourceHealthSortingEnabled = useSettingsStore((s) => s.setSourceHealthSortingEnabled);
   const [isFocused, setIsFocused] = useState(false);
   const [items, setItems] = useState<SourceHealthSnapshotItem[]>([]);
   const [isResetting, setIsResetting] = useState(false);
+  const statsHeaderYRef = useRef<number>(0);
   const animationStyle = useButtonAnimation(isFocused, 1.08);
   const isMobile = useResponsiveLayout().deviceType === "mobile";
 
@@ -98,6 +111,10 @@ export const SourceHealthSection: React.FC<SourceHealthSectionProps> = ({
     setIsFocused(false);
     onBlur?.();
   }, [onBlur]);
+
+  const handleResetFocus = useCallback(() => {
+    onFocusReset?.(statsHeaderYRef.current);
+  }, [onFocusReset]);
 
   const renderSourceRows = () => {
     if (items.length === 0) {
@@ -218,8 +235,10 @@ export const SourceHealthSection: React.FC<SourceHealthSectionProps> = ({
   return (
     <SettingsSection focusable={false}>
       <Pressable
+        ref={onRegisterRef}
         focusable={true}
         nextFocusUp={nextFocusUp}
+        nextFocusDown={nextFocusDown}
         android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
         onFocus={handleSectionFocus}
         onBlur={handleSectionBlur}
@@ -249,14 +268,23 @@ export const SourceHealthSection: React.FC<SourceHealthSectionProps> = ({
 
       <View style={styles.tvDivider} />
 
-      <View style={styles.statsHeader}>
+      <View
+        style={styles.statsHeader}
+        onLayout={(e) => {
+          statsHeaderYRef.current = e.nativeEvent.layout.y;
+        }}
+      >
         <ThemedText style={styles.statsTitle}>
           各來源健康統計（依分數排序，最多 10 筆）
         </ThemedText>
         <Pressable
+          ref={onRegisterResetRef}
           focusable={true}
+          nextFocusUp={resetNextFocusUp}
+          nextFocusDown={resetNextFocusDown}
           disabled={isResetting}
           android_ripple={Platform.isTV ? { color: "transparent" } : undefined}
+          onFocus={handleResetFocus}
           onPress={handleReset}
           style={({ focused }) => [
             styles.tvResetButton,
