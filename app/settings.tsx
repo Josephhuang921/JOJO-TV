@@ -25,7 +25,6 @@ import { getCommonResponsiveStyles } from "@/utils/ResponsiveStyles";
 import ResponsiveNavigation from "@/components/navigation/ResponsiveNavigation";
 import ResponsiveHeader from "@/components/navigation/ResponsiveHeader";
 import { DeviceUtils } from "@/utils/DeviceUtils";
-import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { TvSafeArea, useTvLayout } from "@/components/TvSafeArea";
 import { TvTopNav, TvTopNavHandles } from "@/components/TvTopNav";
 import { Colors } from "@/constants/Colors";
@@ -346,11 +345,10 @@ export default function SettingsScreen() {
   const dynamicStyles = createResponsiveStyles(deviceType, spacing, insets);
 
   const renderMobileSettingsContent = () => (
-    <KeyboardAwareScrollView
-      enableOnAndroid={true}
-      extraScrollHeight={20}
-      keyboardOpeningTime={0}
-      keyboardShouldPersistTaps="always"
+    <ScrollView
+      keyboardDismissMode="on-drag"
+      keyboardShouldPersistTaps="handled"
+      nestedScrollEnabled={true}
       scrollEnabled={true}
       style={mobileSettingsStyles.scroll}
       contentContainerStyle={mobileSettingsStyles.scrollContent}
@@ -359,7 +357,7 @@ export default function SettingsScreen() {
       {/* 版本資訊 Grouped Card */}
       <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
       <View style={mobileSettingsStyles.versionCard}>
-        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v26（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v27（基於 1.3.14）</Text>
         <Text style={mobileSettingsStyles.versionSub}>
           自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
         </Text>
@@ -489,7 +487,7 @@ export default function SettingsScreen() {
           {isLoading ? "儲存中..." : "儲存設定"}
         </Text>
       </TouchableOpacity>
-    </KeyboardAwareScrollView>
+    </ScrollView>
   );
 
   const renderSettingsContent = () => {
@@ -507,7 +505,7 @@ export default function SettingsScreen() {
         >
           <View style={dynamicStyles.versionBanner}>
             <ThemedText style={dynamicStyles.versionBannerText}>
-              JOJO TV 改版 v26（基於 1.3.14）
+              JOJO TV 改版 v27（基於 1.3.14）
             </ThemedText>
             <ThemedText style={dynamicStyles.versionBannerSub}>
               自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
@@ -647,18 +645,17 @@ export default function SettingsScreen() {
       );
     }
     return (
-      <KeyboardAwareScrollView
+      <ScrollView
         ref={settingsScrollRef}
-        enableOnAndroid={true}
-        extraScrollHeight={20}
-        keyboardOpeningTime={0}
-        keyboardShouldPersistTaps="always"
+        keyboardDismissMode="on-drag"
+        keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled={true}
         scrollEnabled={true}
         style={{ flex: 1, backgroundColor }}
         showsVerticalScrollIndicator={true}
       >
         {inner}
-      </KeyboardAwareScrollView>
+      </ScrollView>
     );
   };
 

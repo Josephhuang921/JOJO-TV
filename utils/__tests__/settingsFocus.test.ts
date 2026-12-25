@@ -186,7 +186,8 @@ describe("settingsFocus helpers and settings TV focus-chain regressions", () => 
     expect(stripped).toContain('handleDiagnosticsAreaLayout("diagnostics"');
     expect(stripped).toContain("<ScrollView");
     expect(stripped).toContain("scrollEnabled={true}");
-    expect(stripped).toContain("<KeyboardAwareScrollView");
+    expect(stripped).toContain("nestedScrollEnabled={true}");
+    expect(stripped).not.toContain("<KeyboardAwareScrollView");
   });
 
   it("each settings section exposes focusable TV entry and forwards explicit nextFocus props", () => {

@@ -19,11 +19,16 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.UiThreadUtil
+import java.net.URL
 import java.util.ArrayDeque
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.HttpsURLConnection
 import kotlin.math.abs
 
 /**
@@ -95,10 +100,12 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   )
 
   private val lock = Any()
+  private val commandSeq = AtomicLong(0L)
   @Volatile private var dynamicsProcessing: DynamicsProcessing? = null
   private var loudnessEnhancer: LoudnessEnhancer? = null
   private var activeAudioSessionId: Int? = null
   private var activeMode: String? = null
+  private var activeParams: ModeParams? = null
 
   private var agcController: AgcController? = null
   @Volatile private var agcVisualizer: Visualizer? = null
@@ -115,23 +122,34 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
 
   @ReactMethod
   fun applyMode(mode: String?, promise: Promise) {
+    val mySeq = commandSeq.incrementAndGet()
     try {
       val normalized = mode?.trim()?.lowercase(Locale.US)
       val targetParams = when (normalized) {
         MODE_OFF -> {
-          synchronized(lock) {
-            releaseInternal()
+          val status = synchronized(lock) {
+            if (commandSeq.get() != mySeq) {
+              STATUS_STALE
+            } else {
+              releaseInternal()
+              MODE_OFF
+            }
           }
-          promise.resolve("off")
+          promise.resolve(status)
           return
         }
         MODE_STANDARD -> STANDARD_PARAMS
         MODE_STRONG -> STRONG_PARAMS
         else -> {
-          synchronized(lock) {
-            releaseInternal()
+          val status = synchronized(lock) {
+            if (commandSeq.get() != mySeq) {
+              STATUS_STALE
+            } else {
+              releaseInternal()
+              "error:invalid_mode"
+            }
           }
-          promise.resolve("error:invalid_mode")
+          promise.resolve(status)
           return
         }
       }
@@ -139,9 +157,16 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       // Resolve player audio session ID outside `lock` to avoid lock-order deadlock with UI thread.
       val targetSessionId = resolvePlayerAudioSessionId()
       val status = synchronized(lock) {
-        applyActiveParamsLocked(normalized, targetParams, targetSessionId)
+        if (commandSeq.get() != mySeq) {
+          Log.i(TAG, "applyMode ignored stale seq=$mySeq current=${commandSeq.get()} mode=$normalized")
+          STATUS_STALE
+        } else {
+          applyActiveParamsLocked(normalized, targetParams, targetSessionId)
+        }
       }
-      Log.i(TAG, "applyMode mode=$normalized sessionId=$targetSessionId status=$status")
+      if (status != STATUS_STALE) {
+        Log.i(TAG, "applyMode mode=$normalized sessionId=$targetSessionId status=$status")
+      }
       promise.resolve(status)
     } catch (t: Throwable) {
       Log.w(TAG, "applyMode failed for mode=$mode", t)
@@ -150,12 +175,80 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   @ReactMethod
-  fun release(promise: Promise) {
+  fun getTrustDiagnostics(promise: Promise) {
     try {
-      synchronized(lock) {
-        releaseInternal()
+      // Ensure the composite manager exists so diagnostics reflect real state.
+      com.oriontv.network.CompositeTrustManager.getOrCreate(reactApplicationContext)
+      promise.resolve(com.oriontv.network.CompositeTrustManager.getDiagnostics())
+    } catch (t: Throwable) {
+      promise.resolve("enabled=false;loadError=" + t.javaClass.simpleName)
+    }
+  }
+
+  @ReactMethod
+  fun selfCheckFfzyTlsNative(promise: Promise) {
+    val appCtx = reactApplicationContext
+    Thread({
+      var conn: HttpsURLConnection? = null
+      try {
+        val tm = com.oriontv.network.CompositeTrustManager.getOrCreate(appCtx)
+        val sslFactory = com.oriontv.network.CompositeTrustManager.createSslSocketFactory(tm)
+        val url = URL(FFZY_SELF_CHECK_URL)
+        conn = (url.openConnection() as HttpsURLConnection).apply {
+          sslSocketFactory = sslFactory
+          requestMethod = "GET"
+          connectTimeout = FFZY_SELF_CHECK_TIMEOUT_MS
+          readTimeout = FFZY_SELF_CHECK_TIMEOUT_MS
+          instanceFollowRedirects = false
+          useCaches = false
+          setRequestProperty("User-Agent", "Mozilla/5.0")
+        }
+        val code = conn.responseCode
+        promise.resolve("TLS OK (HTTP $code)")
+      } catch (t: Throwable) {
+        promise.resolve("TLS 失敗 (${formatThrowableChain(t)})")
+      } finally {
+        try {
+          conn?.disconnect()
+        } catch (_: Throwable) {
+          // Ignore disconnect errors
+        }
       }
-      promise.resolve("off")
+    }, "FfzyTlsSelfCheck").start()
+  }
+
+  private fun formatThrowableChain(root: Throwable): String {
+    val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    val parts = ArrayList<String>()
+    var current: Throwable? = root
+    var depth = 0
+    while (current != null && depth < 6 && seen.add(current)) {
+      val msg = (current.message ?: "")
+        .replace('\n', ' ')
+        .replace('\r', ' ')
+        .take(100)
+      val part = if (msg.isNotEmpty()) "${current.javaClass.simpleName}: $msg" else current.javaClass.simpleName
+      parts.add(part)
+      current = current.cause
+      depth += 1
+    }
+    return parts.joinToString(" <- ").take(320)
+  }
+
+  @ReactMethod
+  fun release(promise: Promise) {
+    val mySeq = commandSeq.incrementAndGet()
+    try {
+      val status = synchronized(lock) {
+        if (commandSeq.get() != mySeq) {
+          Log.i(TAG, "release ignored stale seq=$mySeq current=${commandSeq.get()}")
+          STATUS_STALE
+        } else {
+          releaseInternal()
+          MODE_OFF
+        }
+      }
+      promise.resolve(status)
     } catch (t: Throwable) {
       Log.w(TAG, "release failed", t)
       promise.resolve(formatError(t))
@@ -163,6 +256,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   override fun invalidate() {
+    commandSeq.incrementAndGet()
     synchronized(lock) {
       releaseInternal()
     }
@@ -171,6 +265,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
 
   @Suppress("OVERRIDE_DEPRECATION")
   override fun onCatalystInstanceDestroy() {
+    commandSeq.incrementAndGet()
     synchronized(lock) {
       releaseInternal()
     }
@@ -228,6 +323,9 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
         }
 
         if (canKeepVisualizer) {
+          // Episode/source switch on same session: preserve gainDb (no sudden jump),
+          // clear stale RMS history, and enable gentle ramp recovery.
+          agcController?.onSourceChange()
           return "$STATUS_DYNAMICS_AGC$suffix"
         }
 
@@ -326,7 +424,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       }
 
       val controller = if (reuseController && agcController != null && agcController?.mode == mode) {
-        agcController!!
+        agcController!!.also { it.onSourceChange() }
       } else {
         AgcController(mode).also { agcController = it }
       }
@@ -408,7 +506,12 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
 
         if (abs(newGainDb - lastAppliedGainDb) >= GAIN_APPLY_THRESHOLD_DB) {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            dp.setInputGainAllChannelsTo(newGainDb.toFloat())
+            val currentParams = activeParams
+            if (currentParams != null) {
+              dp.setLimiterAllChannelsTo(buildLimiter(currentParams, newGainDb.toFloat()))
+            } else {
+              dp.setInputGainAllChannelsTo(newGainDb.toFloat())
+            }
           }
           lastAppliedGainDb = newGainDb
           if (abs(newGainDb - lastLoggedGainDb) >= GAIN_LOG_THRESHOLD_DB) {
@@ -416,7 +519,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
               TAG,
               String.format(
                 Locale.US,
-                "AGC gainDb=%.2f smoothedRmsDb=%.2f rawRmsDb=%.2f",
+                "AGC postGainDb=%.2f smoothedRmsDb=%.2f rawRmsDb=%.2f",
                 newGainDb,
                 controller.smoothedRmsDb ?: 0.0,
                 rmsDb
@@ -443,9 +546,14 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   private fun resetDynamicsInputGainLocked() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       try {
-        dynamicsProcessing?.setInputGainAllChannelsTo(0.0f)
+        val dp = dynamicsProcessing
+        val currentParams = activeParams
+        if (dp != null && currentParams != null) {
+          dp.setLimiterAllChannelsTo(buildLimiter(currentParams, 0.0f))
+        }
+        dp?.setInputGainAllChannelsTo(0.0f)
       } catch (t: Throwable) {
-        Log.w(TAG, "Failed to reset DynamicsProcessing inputGain", t)
+        Log.w(TAG, "Failed to reset DynamicsProcessing postGain", t)
       }
     }
     lastAppliedGainDb = 0.0
@@ -602,6 +710,20 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   @RequiresApi(Build.VERSION_CODES.P)
+  private fun buildLimiter(params: ModeParams, agcGainDb: Float): DynamicsProcessing.Limiter {
+    return DynamicsProcessing.Limiter(
+      true,
+      true,
+      LIMITER_LINK_GROUP,
+      params.limiterAttackMs,
+      params.limiterReleaseMs,
+      params.limiterRatio,
+      params.limiterThresholdDb,
+      params.limiterPostGainDb + agcGainDb
+    )
+  }
+
+  @RequiresApi(Build.VERSION_CODES.P)
   private fun tryApplyDynamicsProcessingLocked(
     params: ModeParams,
     sessionId: Int,
@@ -628,16 +750,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
         )
       }
 
-      val limiter = DynamicsProcessing.Limiter(
-        true,
-        true,
-        LIMITER_LINK_GROUP,
-        params.limiterAttackMs,
-        params.limiterReleaseMs,
-        params.limiterRatio,
-        params.limiterThresholdDb,
-        params.limiterPostGainDb
-      )
+      val limiter = buildLimiter(params, initialInputGainDb)
 
       val config = DynamicsProcessing.Config.Builder(
         DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
@@ -650,7 +763,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
         0,
         true
       )
-        .setInputGainAllChannelsTo(initialInputGainDb)
+        .setInputGainAllChannelsTo(params.inputGainDb)
         .setMbcAllChannelsTo(mbc)
         .setLimiterAllChannelsTo(limiter)
         .build()
@@ -663,6 +776,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       }
 
       dynamicsProcessing = dp
+      activeParams = params
       STATUS_DYNAMICS
     } catch (t: Throwable) {
       safeDisableAndRelease(dp)
@@ -693,6 +807,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   private fun releaseEffectsLocked() {
     safeDisableAndRelease(dynamicsProcessing)
     dynamicsProcessing = null
+    activeParams = null
     safeDisableAndRelease(loudnessEnhancer)
     loudnessEnhancer = null
     activeAudioSessionId = null
@@ -726,6 +841,8 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   companion object {
     const val MODULE_NAME = "AudioVolume"
     private const val TAG = "AudioVolumeModule"
+    private const val FFZY_SELF_CHECK_URL = "https://vip.ffzy-online2.com/"
+    private const val FFZY_SELF_CHECK_TIMEOUT_MS = 8000
 
     private const val GLOBAL_AUDIO_SESSION_ID = 0
     private const val EFFECT_PRIORITY = 0
@@ -746,6 +863,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
     private const val STATUS_DYNAMICS = "dynamics"
     private const val STATUS_DYNAMICS_AGC = "dynamics+agc"
     private const val STATUS_LOUDNESS = "loudness"
+    private const val STATUS_STALE = "stale"
     private const val SESSION_SUFFIX_PLAYER = "@session"
     private const val SESSION_SUFFIX_GLOBAL = "@global"
     private const val AGC_SUFFIX_DENIED = "|agc-denied"

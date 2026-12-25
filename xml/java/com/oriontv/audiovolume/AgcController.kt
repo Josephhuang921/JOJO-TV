@@ -163,11 +163,10 @@ class AgcController(val mode: String) {
       sourceChangeRecovering = false
     }
 
-    // 4. Closed-loop gain-delta compensation scaled by MBC/Limiter effective ratio
+    // 4. v27 1:1 closed-loop gain-delta compensation (AGC controls post-MBC Limiter.postGain)
     val appliedDelta = gainDb - prevGainDb
     if (appliedDelta != 0.0) {
-      val effectiveRatio = estimateEffectiveRatio(smoothed)
-      smoothedRmsDb = smoothed + appliedDelta / effectiveRatio
+      smoothedRmsDb = smoothed + appliedDelta
     }
 
     return gainDb

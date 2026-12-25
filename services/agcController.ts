@@ -291,11 +291,10 @@ export class AgcController {
       this._sourceChangeRecovering = false;
     }
 
-    // 4. 閉迴路增益差補償（除以 MBC+Limiter 有效壓縮比，避免在壓縮區過補償 12-16 倍）
+    // 4. v27 1:1 閉迴路增益差補償（AGC 已改調 MBC 之後的 Limiter.postGain，直接對應 1:1 dB 輸出衰減）
     const appliedDelta = this._gainDb - prevGainDb;
     if (appliedDelta !== 0) {
-      const effectiveRatio = estimateMbcEffectiveRatio(smoothed, p);
-      this._smoothedRmsDb = smoothed + appliedDelta / effectiveRatio;
+      this._smoothedRmsDb = smoothed + appliedDelta;
     }
 
     return this._gainDb;

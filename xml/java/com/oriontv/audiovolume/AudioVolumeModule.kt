@@ -105,6 +105,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   private var loudnessEnhancer: LoudnessEnhancer? = null
   private var activeAudioSessionId: Int? = null
   private var activeMode: String? = null
+  private var activeParams: ModeParams? = null
 
   private var agcController: AgcController? = null
   @Volatile private var agcVisualizer: Visualizer? = null
@@ -505,7 +506,12 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
 
         if (abs(newGainDb - lastAppliedGainDb) >= GAIN_APPLY_THRESHOLD_DB) {
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            dp.setInputGainAllChannelsTo(newGainDb.toFloat())
+            val currentParams = activeParams
+            if (currentParams != null) {
+              dp.setLimiterAllChannelsTo(buildLimiter(currentParams, newGainDb.toFloat()))
+            } else {
+              dp.setInputGainAllChannelsTo(newGainDb.toFloat())
+            }
           }
           lastAppliedGainDb = newGainDb
           if (abs(newGainDb - lastLoggedGainDb) >= GAIN_LOG_THRESHOLD_DB) {
@@ -513,7 +519,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
               TAG,
               String.format(
                 Locale.US,
-                "AGC gainDb=%.2f smoothedRmsDb=%.2f rawRmsDb=%.2f",
+                "AGC postGainDb=%.2f smoothedRmsDb=%.2f rawRmsDb=%.2f",
                 newGainDb,
                 controller.smoothedRmsDb ?: 0.0,
                 rmsDb
@@ -540,9 +546,14 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   private fun resetDynamicsInputGainLocked() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       try {
-        dynamicsProcessing?.setInputGainAllChannelsTo(0.0f)
+        val dp = dynamicsProcessing
+        val currentParams = activeParams
+        if (dp != null && currentParams != null) {
+          dp.setLimiterAllChannelsTo(buildLimiter(currentParams, 0.0f))
+        }
+        dp?.setInputGainAllChannelsTo(0.0f)
       } catch (t: Throwable) {
-        Log.w(TAG, "Failed to reset DynamicsProcessing inputGain", t)
+        Log.w(TAG, "Failed to reset DynamicsProcessing postGain", t)
       }
     }
     lastAppliedGainDb = 0.0
@@ -699,6 +710,20 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   @RequiresApi(Build.VERSION_CODES.P)
+  private fun buildLimiter(params: ModeParams, agcGainDb: Float): DynamicsProcessing.Limiter {
+    return DynamicsProcessing.Limiter(
+      true,
+      true,
+      LIMITER_LINK_GROUP,
+      params.limiterAttackMs,
+      params.limiterReleaseMs,
+      params.limiterRatio,
+      params.limiterThresholdDb,
+      params.limiterPostGainDb + agcGainDb
+    )
+  }
+
+  @RequiresApi(Build.VERSION_CODES.P)
   private fun tryApplyDynamicsProcessingLocked(
     params: ModeParams,
     sessionId: Int,
@@ -725,16 +750,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
         )
       }
 
-      val limiter = DynamicsProcessing.Limiter(
-        true,
-        true,
-        LIMITER_LINK_GROUP,
-        params.limiterAttackMs,
-        params.limiterReleaseMs,
-        params.limiterRatio,
-        params.limiterThresholdDb,
-        params.limiterPostGainDb
-      )
+      val limiter = buildLimiter(params, initialInputGainDb)
 
       val config = DynamicsProcessing.Config.Builder(
         DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
@@ -747,7 +763,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
         0,
         true
       )
-        .setInputGainAllChannelsTo(initialInputGainDb)
+        .setInputGainAllChannelsTo(params.inputGainDb)
         .setMbcAllChannelsTo(mbc)
         .setLimiterAllChannelsTo(limiter)
         .build()
@@ -760,6 +776,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       }
 
       dynamicsProcessing = dp
+      activeParams = params
       STATUS_DYNAMICS
     } catch (t: Throwable) {
       safeDisableAndRelease(dp)
@@ -790,6 +807,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   private fun releaseEffectsLocked() {
     safeDisableAndRelease(dynamicsProcessing)
     dynamicsProcessing = null
+    activeParams = null
     safeDisableAndRelease(loudnessEnhancer)
     loudnessEnhancer = null
     activeAudioSessionId = null
