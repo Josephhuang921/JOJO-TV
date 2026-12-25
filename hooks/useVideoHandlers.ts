@@ -163,6 +163,7 @@ export const useVideoHandlers = ({
         adFilterService.isLocalFilteredUrl(normalizedUri)
       ) {
         console.warn(`[ADFILTER_FALLBACK] Playback error on local filtered playlist`);
+        adFilterService.recordPlaybackFallback?.(classified.subType || classified.type);
         usePlayerStore
           .getState()
           .handleVideoError("other", normalizedUri, classified.rawMessage, {

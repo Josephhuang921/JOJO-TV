@@ -40,6 +40,13 @@ jest.mock("@/components/ThemedText", () => {
   };
 });
 
+jest.mock("@/services/adFilterService", () => ({
+  adFilterService: {
+    getLastSummary: jest.fn(() => null),
+  },
+  formatAdFilterLastSummary: jest.fn(() => "尚無播放過濾紀錄"),
+}));
+
 import { AdFilterSection } from "../AdFilterSection";
 
 const collectText = (tree: renderer.ReactTestRenderer): string =>

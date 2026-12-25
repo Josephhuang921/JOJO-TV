@@ -1276,3 +1276,29 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 - **回歸測試**：新增 `utils/__tests__/settingsFocus.test.ts`（驗證純函式雙向鏈表、缺 handle 跳過、捲動目標計算，以及靜態檢查無殘留 render-body `scrollToSection`、所有 section/診斷/儲存鈕接線完整、唯一 `hasTVPreferredFocus`）。
 - **真機待驗證**：覆蓋安裝後於 Android TV 設定頁從頂欄一路按 ↓ 到「儲存設定」（含「重置統計」「檢查更新」「清除診斷」有/無紀錄兩種情境）再按 ↑ 一路回到頂欄「設定」，確認每次聚焦都精確捲入可視範圍、儲存鈕捲到底且診斷文字非同步載入後不遮擋；另確認手機版設定捲動無迴歸。
 - **APK 資訊（監督者補）**：agy Helium High 實作 seek 與設定頁焦點鏈兩批、監督者審 diff 並親自複跑 Jest 396/397（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors、copy-config 連跑兩次冪等 versionCode=23；Gradle assembleRelease BUILD SUCCESSFUL 4m42s。APK JOJO-TV-v23.apk 66,342,353 bytes、com.oriontv、versionCode 23、versionName 1.3.14、簽名 SHA-256 fac61745… 同前；已上傳 gdrive「TV APK」（rclone 清單大小相符）+ download/ Tailscale http://<tailnet-ip>:8096/JOJO-TV-v23.apk（HEAD 200）。備份 jojo-tv-v23.patch。
+
+---
+
+## v24（2026-12-25）廣告過濾 Rule 4/5、設定頁「最近結果」摘要與 StyledButton disabled 焦點修正
+
+- **來源**：外部 AI 提供 `jojo-tv-v24.patch`（32,122 bytes，sha256 `ff8226fe316984d916096d592213271744a979441569e1fa4dc049173b912283`），經 Google Drive「TV APK」交付並由監督者審查後套用。
+- **不迴歸原則**：v23 真機已確認 seek 與設定頁捲動正常，本版未改動焦點鏈、seek 邏輯、設定頁捲動架構、廣告過濾預設關與自動更新關。
+
+### 內容摘要（12 檔）
+1. **廣告過濾 Rule 4 query 正規化（`services/m3u8AdFilter.ts`、`services/__tests__/m3u8AdFilter.test.ts`）**：
+   - 新增 `segmentIdentityKey(url)` 忽略 query string / fragment（保留 `BYTERANGE` 偏移識別與完整播放 URL），使帶有不同簽名/時間戳參數的重複廣告段也能於 Rule 3/4 命中。
+2. **廣告過濾 Rule 5 ad-path 偵測（`services/m3u8AdFilter.ts`、`services/__tests__/m3u8AdFilter.test.ts`）**：
+   - 新增 `hasAdPathToken(url)`，僅比對 URL path（不含 host/query）中獨立廣告關鍵字（`adjump`、`advert`、`advertisement`、`guanggao`、`ad`、`ads`）。
+   - 於短 discontinuity 區塊（`<= 60s`）中超過半數切片命中，且整份清單命中比例 `< 20%` 時移除，避免 `upload`/`download`/`blade`/`broadcast` 等詞或目錄本身含 `/ad/` 的正片誤刪。
+3. **設定頁「最近結果」摘要（`services/adFilterService.ts`、`hooks/useVideoHandlers.ts`、`components/settings/AdFilterSection.tsx`、`components/settings/__tests__/AdFilterSection.test.tsx`）**：
+   - `adFilterService` 新增 `AdFilterLastSummary`、`getLastSummary()`、`recordPlaybackFallback()` 與 `formatAdFilterLastSummary()`，於 `resolvePlayableUrl()` 完成與本機過濾清單播放失敗退回時記錄最近結果（僅存脫敏 host、過濾段數/秒數與原因，不存完整 URL/token）。
+   - `AdFilterSection` 新增狀態標籤（「已開啟」/「預設關」）、支援來源 chips（`量子`、`非凡`、`iKun`、`重複/廣告特徵`），並將「目前狀態」列升級為「最近結果」摘要（異常/退回時以警示色顯示）。
+4. **`StyledButton` disabled 焦點修正（`components/StyledButton.tsx`）**：
+   - `disabled` 變為 `true` 時以 `useEffect` 重置 `isFocused` 為 `false`，且動畫改用 `useButtonAnimation(isFocused && !disabled)`，避免按鈕禁用後殘留放大／焦點態。
+5. **版號與測試同步（`app.json`、`app/settings.tsx`、`components/settings/UpdateSection.tsx`、`stores/__tests__/v4FocusAndStability.test.ts`、`stores/__tests__/v5RefStabilityAndRename.test.ts`）**：
+   - `versionCode` 由 `23` bump 至 `24`，設定頁與更新區塊標題更新為「JOJO TV 改版 v24（基於 1.3.14）」。
+
+### 待真機驗證（v24）
+1. 開啟廣告過濾並播放**量子**來源影片後，進入設定頁確認「播放前廣告過濾 → 最近結果」一行正確顯示移除段數/秒數或未命中/退回原因（含 host、不含完整 URL/token）。
+2. 確認 v23 已通過之 seek（快轉/快退、進度條）、設定頁 TV 捲動至底部儲存鈕與焦點鏈無迴歸。
+3. 確認廣告過濾預設關閉、自動更新關閉，覆蓋安裝後原有設定保留。

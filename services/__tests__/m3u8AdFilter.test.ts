@@ -910,4 +910,95 @@ describe("m3u8AdFilter", () => {
       expect(fetchCounts.get("https://cdn.example.com/movie/v1.m3u8")).toBe(1);
     });
   });
+
+  describe("Rule 4 query normalization & Rule 5 ad-path detection (multi-source ads)", () => {
+    it("Rule 4 matches repeated ad blocks even when signed query tokens differ", () => {
+      const playlist = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(10, 10, "https://cdn-a.example.com/part1/", 0), // 100s
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.000,",
+        "https://cdn-a.example.com/20261003/84_9109598f/2000k/hls/ad0.ts?token=aaa&t=1",
+        "#EXTINF:15.800,",
+        "https://cdn-a.example.com/20261003/84_9109598f/2000k/hls/ad1.ts?token=aaa&t=1",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn-a.example.com/part2/", 10), // 100s
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:10.000,",
+        "https://cdn-a.example.com/20261003/84_9109598f/2000k/hls/ad0.ts?token=bbb&t=2",
+        "#EXTINF:15.800,",
+        "https://cdn-a.example.com/20261003/84_9109598f/2000k/hls/ad1.ts?token=bbb&t=2",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn-a.example.com/part3/", 20), // 100s
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn-a.example.com/part4/", 30), // 100s
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const result = filterMediaPlaylist(playlist, "https://cdn-a.example.com/index.m3u8");
+      expect(result.stats.removedBlocks).toBe(2);
+      expect(result.stats.safetyTripped).toBe(false);
+      expect(result.text).not.toContain("84_9109598f");
+    });
+
+    it("Rule 5 removes short single-occurrence ad block with explicit ad path token without dominant prefix", () => {
+      const playlist = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXTINF:10.000,",
+        "https://cdn-ad.example.com/adjump/promo_01.ts",
+        "#EXTINF:10.000,",
+        "https://cdn-ad.example.com/adjump/promo_02.ts",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn-1.example.com/part1/", 0), // 100s
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn-2.example.com/part2/", 10), // 100s
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn-3.example.com/part3/", 20), // 100s
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const result = filterMediaPlaylist(playlist, "https://cdn-1.example.com/index.m3u8");
+      expect(result.stats.removedBlocks).toBe(1);
+      expect(result.stats.safetyTripped).toBe(false);
+      expect(result.text).not.toContain("adjump/promo_");
+      expect(result.text).toContain("part1/seg_0.ts");
+    });
+
+    it("Rule 5 does NOT false-positive on words like upload/download/blade/broadcast or when >=20% match", () => {
+      const benignWords = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXTINF:10.000,",
+        "https://cdn.example.com/upload/blade_01.ts",
+        "#EXTINF:10.000,",
+        "https://cdn.example.com/download/broadcast_02.ts",
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn-1.example.com/part1/", 0),
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn-2.example.com/part2/", 10),
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const resBenign = filterMediaPlaylist(benignWords, "https://cdn.example.com/index.m3u8");
+      expect(resBenign.stats.removedBlocks).toBe(0);
+
+      const mostlyAdNamed = [
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:10",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        makeSegments(10, 10, "https://cdn.example.com/ad/ep1/", 0), // 100% match /ad/
+        "#EXT-X-DISCONTINUITY",
+        makeSegments(10, 10, "https://cdn.example.com/ad/ep2/", 10),
+        "#EXT-X-ENDLIST",
+      ].join("\n");
+
+      const resMajority = filterMediaPlaylist(mostlyAdNamed, "https://cdn.example.com/index.m3u8");
+      expect(resMajority.stats.removedBlocks).toBe(0);
+    });
+  });
 });

@@ -7,6 +7,10 @@ import { useButtonAnimation } from "@/hooks/useAnimation";
 import { Colors } from "@/constants/Colors";
 import { IOSTheme } from "@/constants/IOSTheme";
 import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
+import {
+  adFilterService,
+  formatAdFilterLastSummary,
+} from "@/services/adFilterService";
 
 interface AdFilterSectionProps {
   onChanged: () => void;
@@ -17,6 +21,8 @@ interface AdFilterSectionProps {
   nextFocusDown?: number;
   onRegisterRef?: (node: any) => void;
 }
+
+const SUPPORTED_SOURCE_CHIPS = ["量子", "非凡", "iKun", "重複/廣告特徵"] as const;
 
 export const AdFilterSection: React.FC<AdFilterSectionProps> = ({
   onChanged,
@@ -32,6 +38,19 @@ export const AdFilterSection: React.FC<AdFilterSectionProps> = ({
   const [isFocused, setIsFocused] = useState(false);
   const animationStyle = useButtonAnimation(isFocused, 1.08);
   const isMobile = useResponsiveLayout().deviceType === "mobile";
+
+  const lastSummary =
+    typeof adFilterService?.getLastSummary === "function"
+      ? adFilterService.getLastSummary()
+      : null;
+  const lastSummaryText = formatAdFilterLastSummary(lastSummary);
+  const isLastSummaryWarning = Boolean(
+    lastSummary?.playbackFallback ||
+      lastSummary?.reason === "timeout" ||
+      lastSummary?.reason === "http_404" ||
+      lastSummary?.reason === "self_check_failed" ||
+      lastSummary?.reason === "validation_failed"
+  );
 
   const handleToggle = useCallback(() => {
     setAdFilterEnabled(!adFilterEnabled);
@@ -58,10 +77,38 @@ export const AdFilterSection: React.FC<AdFilterSectionProps> = ({
       >
         <View style={styles.mobileSettingItem}>
           <View style={styles.settingInfo}>
-            <ThemedText style={styles.mobileSettingName}>播放前廣告過濾</ThemedText>
+            <View style={styles.titleRow}>
+              <ThemedText style={styles.mobileSettingName}>播放前廣告過濾</ThemedText>
+              <View
+                style={[
+                  styles.statusPill,
+                  adFilterEnabled ? styles.mobileStatusPillOn : styles.mobileStatusPillOff,
+                ]}
+              >
+                <ThemedText
+                  style={[
+                    styles.statusPillText,
+                    {
+                      color: adFilterEnabled
+                        ? IOSTheme.colors.accent
+                        : IOSTheme.colors.secondaryLabel,
+                    },
+                  ]}
+                >
+                  {adFilterEnabled ? "已開啟" : "預設關"}
+                </ThemedText>
+              </View>
+            </View>
             <ThemedText style={styles.mobileSettingDescription}>
-              自動偵測並移除點播清單中的插播廣告片段；若解析失敗或為直播串流，將自動改回原始網址播放。切換後立即儲存。
+              自動偵測並移除點播清單中的插播廣告片段（含重複段、廣告路徑與忽略簽名參數比對）；若解析失敗或為直播串流，自動退回原網址。切換後立即儲存。
             </ThemedText>
+            <View style={styles.chipRow}>
+              {SUPPORTED_SOURCE_CHIPS.map((label) => (
+                <View key={label} style={styles.mobileChip}>
+                  <ThemedText style={styles.mobileChipText}>{label}</ThemedText>
+                </View>
+              ))}
+            </View>
           </View>
           <Switch
             value={adFilterEnabled}
@@ -71,18 +118,21 @@ export const AdFilterSection: React.FC<AdFilterSectionProps> = ({
           />
         </View>
         <View style={styles.mobileStatusRow}>
-          <ThemedText style={styles.mobileStatusLabel}>目前狀態</ThemedText>
+          <ThemedText style={styles.mobileStatusLabel}>最近結果</ThemedText>
           <ThemedText
             style={[
               styles.mobileStatusValue,
               {
-                color: adFilterEnabled
+                color: isLastSummaryWarning
+                  ? IOSTheme.colors.warning
+                  : lastSummary?.filtered && lastSummary.removedBlocks > 0
                   ? IOSTheme.colors.accent
                   : IOSTheme.colors.secondaryLabel,
               },
             ]}
+            numberOfLines={2}
           >
-            {adFilterEnabled ? "已開啟" : "已關閉（預設）"}
+            {lastSummaryText}
           </ThemedText>
         </View>
       </SettingsSection>
@@ -102,10 +152,34 @@ export const AdFilterSection: React.FC<AdFilterSectionProps> = ({
     >
       <View style={styles.settingItem}>
         <View style={styles.settingInfo}>
-          <ThemedText style={styles.settingName}>播放前廣告過濾</ThemedText>
+          <View style={styles.titleRow}>
+            <ThemedText style={styles.settingName}>播放前廣告過濾</ThemedText>
+            <View
+              style={[
+                styles.statusPill,
+                adFilterEnabled ? styles.tvStatusPillOn : styles.tvStatusPillOff,
+              ]}
+            >
+              <ThemedText
+                style={[
+                  styles.statusPillText,
+                  { color: adFilterEnabled ? Colors.dark.focusBorder : Colors.dark.textMuted },
+                ]}
+              >
+                {adFilterEnabled ? "已開啟" : "已關閉（預設）"}
+              </ThemedText>
+            </View>
+          </View>
           <ThemedText style={styles.settingDescription}>
-            自動偵測並移除點播清單中的插播廣告片段；若解析失敗或為直播串流，將自動改回原始網址播放。切換後立即儲存。
+            自動偵測並移除點播清單中的插播廣告片段（含重複段、廣告路徑與忽略簽名參數比對）；內建 15% 安全閥保護正片，失敗或直播自動退回原網址。切換後立即儲存。
           </ThemedText>
+          <View style={styles.chipRow}>
+            {SUPPORTED_SOURCE_CHIPS.map((label) => (
+              <View key={label} style={styles.tvChip}>
+                <ThemedText style={styles.tvChipText}>{label}</ThemedText>
+              </View>
+            ))}
+          </View>
         </View>
         <Animated.View style={[styles.switchWrapper, animationStyle]}>
           <Switch
@@ -119,16 +193,21 @@ export const AdFilterSection: React.FC<AdFilterSectionProps> = ({
         </Animated.View>
       </View>
       <View style={styles.statusRow}>
-        <ThemedText style={styles.statusLabel}>目前狀態：</ThemedText>
+        <ThemedText style={styles.statusLabel}>最近結果：</ThemedText>
         <ThemedText
           style={[
             styles.statusValue,
-            { color: adFilterEnabled ? Colors.dark.focusBorder : Colors.dark.textMuted },
+            {
+              color: isLastSummaryWarning
+                ? "#FBBF24"
+                : lastSummary?.filtered && lastSummary.removedBlocks > 0
+                ? Colors.dark.focusBorder
+                : Colors.dark.textMuted,
+            },
           ]}
+          numberOfLines={1}
         >
-          {adFilterEnabled
-            ? "已開啟（手動啟用）"
-            : "已關閉（預設，確認播放正常後可手動開啟）"}
+          {lastSummaryText}
         </ThemedText>
       </View>
     </SettingsSection>
@@ -146,16 +225,80 @@ const styles = StyleSheet.create({
   settingInfo: {
     flex: 1,
   },
+  titleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginBottom: 6,
+    flexWrap: "wrap",
+  },
   settingName: {
     fontSize: 18,
     fontWeight: "bold",
-    marginBottom: 6,
     color: Colors.dark.text,
   },
   settingDescription: {
     fontSize: 14,
     lineHeight: 20,
     color: Colors.dark.textMuted,
+  },
+  chipRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 8,
+  },
+  tvChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    backgroundColor: "rgba(52, 211, 153, 0.12)",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(52, 211, 153, 0.35)",
+  },
+  tvChipText: {
+    fontSize: 12,
+    lineHeight: 16,
+    color: Colors.dark.focusBorder,
+    fontWeight: "500",
+  },
+  mobileChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    backgroundColor: IOSTheme.colors.accentMuted,
+  },
+  mobileChipText: {
+    fontSize: 11,
+    lineHeight: 15,
+    color: IOSTheme.colors.accent,
+    fontWeight: "600",
+  },
+  statusPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  tvStatusPillOn: {
+    backgroundColor: "rgba(0, 187, 94, 0.2)",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: Colors.dark.focusBorder,
+  },
+  tvStatusPillOff: {
+    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#3A3F45",
+  },
+  mobileStatusPillOn: {
+    backgroundColor: IOSTheme.colors.accentMuted,
+  },
+  mobileStatusPillOff: {
+    backgroundColor: IOSTheme.colors.tertiaryBackground,
+  },
+  statusPillText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "600",
   },
   switchWrapper: {
     justifyContent: "center",
@@ -174,6 +317,7 @@ const styles = StyleSheet.create({
     color: Colors.dark.textMuted,
   },
   statusValue: {
+    flex: 1,
     fontSize: 14,
     fontWeight: "600",
   },
@@ -189,7 +333,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "600",
     color: IOSTheme.colors.label,
-    marginBottom: 4,
   },
   mobileSettingDescription: {
     fontSize: IOSTheme.typography.footnote.fontSize,
@@ -203,6 +346,7 @@ const styles = StyleSheet.create({
     minHeight: 40,
     marginTop: 10,
     paddingTop: 10,
+    gap: 12,
     borderTopWidth: IOSTheme.hairlineWidth,
     borderTopColor: IOSTheme.colors.separator,
   },
@@ -211,7 +355,10 @@ const styles = StyleSheet.create({
     color: IOSTheme.colors.secondaryLabel,
   },
   mobileStatusValue: {
-    fontSize: IOSTheme.typography.subhead.fontSize,
+    flex: 1,
+    textAlign: "right",
+    fontSize: IOSTheme.typography.footnote.fontSize,
+    lineHeight: IOSTheme.typography.footnote.lineHeight,
     fontWeight: "600",
   },
 });

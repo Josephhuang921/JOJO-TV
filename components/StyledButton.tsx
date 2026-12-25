@@ -138,9 +138,15 @@ export const StyledButton = forwardRef<View, StyledButtonProps>(
     ref
   ) => {
     const [isFocused, setIsFocused] = React.useState(false);
-    const animationStyle = useButtonAnimation(isFocused);
+    const animationStyle = useButtonAnimation(isFocused && !disabled);
     const deviceType = useResponsiveLayout().deviceType;
     const vStyles = variantStyles[variant];
+
+    React.useEffect(() => {
+      if (disabled) {
+        setIsFocused(false);
+      }
+    }, [disabled]);
 
     const handleFocus = useCallback<NonNullable<PressableProps["onFocus"]>>(
       (event) => {

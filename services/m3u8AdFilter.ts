@@ -7,8 +7,11 @@
  *            drop short blocks (<= 60s) where > 50% of segments use a minority prefix.
  *  - Rule 3: When a dominant prefix covers >= 80% of segments, drop short blocks (<= 60s)
  *            starting with a minority-prefix segment repeated as block-start >= 3 times.
- *  - Rule 4: Drop short blocks (<= 60s) whose first segment URI repeats verbatim across
- *            >= 2 blocks in the same playlist (does not require dominant prefix share).
+ *  - Rule 4: Drop short blocks (<= 60s) whose first segment path (ignoring query/fragment,
+ *            preserving BYTERANGE identity) repeats across >= 2 blocks in the same playlist.
+ *  - Rule 5: Drop short discontinuity blocks (<= 60s) where > 50% of segment URL paths match
+ *            explicit ad directory/file tokens (/ad/, /ads/, /adjump/, /advert/, /guanggao/, etc.),
+ *            only when < 20% of total playlist segments match (prevents false positives).
  *  - Safety gate: If the playlist has NO #EXT-X-DISCONTINUITY tag, never drop segments
  *                 (only absolutize URIs).
  *  - Safety valve: If all blocks would be removed OR removed duration > 15% of total,
@@ -22,6 +25,7 @@
 const EXTINF_RE = /^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/;
 const BYTERANGE_RE = /^#EXT-X-BYTERANGE:\s*(\d+)(?:@(\d+))?/i;
 const SUBTITLE_MEDIA_RE = /\bTYPE\s*=\s*"?SUBTITLES"?(?=,|$)/i;
+const AD_PATH_TOKEN_RE = /(?:^|[/_.-])(?:adjump|advert|advertisement|guanggao|ad|ads)(?:$|[/_.-])/i;
 const URI_ATTR_RE = /URI="([^"]*)"/g;
 const SEGMENT_ENTRY_TAGS = [
   "#EXTINF:",
@@ -225,6 +229,30 @@ export function urlDirPrefix(url: string): string {
   const slash = parts.path.lastIndexOf("/");
   const dirPath = slash >= 0 ? parts.path.slice(0, slash + 1) : "/";
   return `${parts.scheme}://${parts.authority.toLowerCase()}${dirPath}`;
+}
+
+/**
+ * Normalize a segment URL for repeat-ad detection (Rule 3 & Rule 4).
+ * Strips query string and fragment so repeated ad segments with per-insertion
+ * signed/timestamp tokens still match, while preserving the full original URL
+ * for playback.
+ */
+export function segmentIdentityKey(url: string): string {
+  const parts = splitUrl(url);
+  if (!parts) {
+    return url.split(/[?#]/, 1)[0];
+  }
+  return `${parts.scheme}://${parts.authority.toLowerCase()}${parts.path}`;
+}
+
+/**
+ * Returns true when the segment URL path (never host or query) contains an
+ * explicit standalone ad token such as /ad/, /ads/, /adjump/, /guanggao/.
+ */
+export function hasAdPathToken(url: string): boolean {
+  const parts = splitUrl(url);
+  const pathOnly = parts ? parts.path : url.split(/[?#]/, 1)[0];
+  return AD_PATH_TOKEN_RE.test(pathOnly);
 }
 
 function absolutizeUriAttr(line: string, baseUrl: string): string {
@@ -496,7 +524,8 @@ export function filterMediaPlaylist(
     pendingExtinfDuration = null;
     pendingExtinfInvalid = false;
 
-    let segKey = absSeg;
+    const identityBase = segmentIdentityKey(absSeg);
+    let segKey = identityBase;
     const activeByterange = pendingByterange as { length: number; offset: number | null } | null;
     if (activeByterange !== null) {
       const effectiveOffset =
@@ -504,7 +533,7 @@ export function filterMediaPlaylist(
           ? activeByterange.offset
           : lastByterangeEndByUri.get(absSeg) ?? 0;
       lastByterangeEndByUri.set(absSeg, effectiveOffset + activeByterange.length);
-      segKey = `${absSeg}#byterange=${activeByterange.length}@${effectiveOffset}`;
+      segKey = `${identityBase}#byterange=${activeByterange.length}@${effectiveOffset}`;
       pendingByterange = null;
     }
 
@@ -642,6 +671,14 @@ export function filterMediaPlaylist(
     firstSegCounts.set(firstKey, (firstSegCounts.get(firstKey) || 0) + 1);
   }
 
+  // Rule 5 safety guard: only enable ad-path keyword matching when < 20% of all segments match,
+  // so legitimate content whose own directory contains "/ad/" is never removed.
+  const totalAdPathMatches = allSegments.reduce(
+    (acc, u) => (hasAdPathToken(u) ? acc + 1 : acc),
+    0
+  );
+  const allowAdPathRule = origSegments > 0 && totalAdPathMatches > 0 && totalAdPathMatches / origSegments < 0.2;
+
   const removedIndices = new Set<number>();
   for (let i = 0; i < segBlocks.length; i++) {
     const blk = segBlocks[i];
@@ -692,6 +729,16 @@ export function filterMediaPlaylist(
     // independent of dominant prefix ratio (catches repeated mid-roll ads such as lzi).
     if (!remove && blk.duration <= 60.0 && (firstSegCounts.get(blk.segmentKeys[0]) || 0) >= 2) {
       remove = true;
+    }
+
+    // Rule 5: explicit ad path/filename token inside short discontinuity block (<= 60s).
+    // Catches single-occurrence pre-roll/mid-roll/post-roll ads across sources even when
+    // dominant prefix ratio is < 80%.
+    if (!remove && allowAdPathRule && blk.duration <= 60.0) {
+      const adMatches = blk.segments.reduce((acc, u) => (hasAdPathToken(u) ? acc + 1 : acc), 0);
+      if (adMatches > blk.segments.length / 2) {
+        remove = true;
+      }
     }
 
     if (remove) {

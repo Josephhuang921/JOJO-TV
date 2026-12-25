@@ -231,6 +231,58 @@ export interface ResolvePlayableUrlResult {
   reason?: string;
 }
 
+export interface AdFilterLastSummary {
+  timestamp: number;
+  host?: string;
+  filtered: boolean;
+  removedBlocks: number;
+  removedDurationSec: number;
+  reason?: string;
+  playbackFallback?: boolean;
+}
+
+const extractHostSafe = (rawUrl: string): string | undefined => {
+  const m = (rawUrl || "").match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#:]+)/);
+  return m?.[1]?.toLowerCase();
+};
+
+export const formatAdFilterLastSummary = (summary: AdFilterLastSummary | null | undefined): string => {
+  if (!summary) {
+    return "尚無播放過濾紀錄";
+  }
+  const hostSuffix = summary.host ? ` · ${summary.host}` : "";
+  if (summary.playbackFallback) {
+    return `本機過濾清單播放失敗，已退回原網址${hostSuffix}`;
+  }
+  if (summary.filtered && summary.removedBlocks > 0) {
+    const dur =
+      summary.removedDurationSec > 0 ? `（約 ${Math.round(summary.removedDurationSec)} 秒）` : "";
+    return `已移除 ${summary.removedBlocks} 段廣告${dur}${hostSuffix}`;
+  }
+  if (summary.reason === "skipped") {
+    return `非 .m3u8 網址，已略過過濾${hostSuffix}`;
+  }
+  if (summary.reason === "live") {
+    return `直播串流，不進行靜態過濾${hostSuffix}`;
+  }
+  if (summary.reason === "http_404") {
+    return `清單 404，已退回原網址${hostSuffix}`;
+  }
+  if (summary.reason === "timeout") {
+    return `解析逾時，已退回原網址${hostSuffix}`;
+  }
+  if (summary.reason === "self_check_failed") {
+    return `本機清單自檢失敗，已退回原網址${hostSuffix}`;
+  }
+  if (summary.reason === "validation_failed") {
+    return `清單驗證失敗，已退回原網址${hostSuffix}`;
+  }
+  if (summary.reason === "unchanged" || summary.reason === "master") {
+    return `未偵測到符合規則的廣告段${hostSuffix}`;
+  }
+  return `未過濾（${summary.reason || "未知"}）${hostSuffix}`;
+};
+
 export const defaultSelfCheckLocalPlaylist = async (
   localUrl: string,
   timeoutMs: number
@@ -450,6 +502,7 @@ class AdFilterService {
   private routeRegistered = false;
   private urlToRegisteredIds = new Map<string, string[]>();
   private activePinnedUrl: string | null = null;
+  private lastSummary: AdFilterLastSummary | null = null;
 
   public ensureRouteRegistered() {
     if (this.routeRegistered) return;
@@ -541,6 +594,22 @@ class AdFilterService {
 
   public getCacheSize(): number {
     return this.store.size();
+  }
+
+  public getLastSummary(): AdFilterLastSummary | null {
+    return this.lastSummary;
+  }
+
+  public recordPlaybackFallback(reason?: string): void {
+    this.lastSummary = {
+      timestamp: Date.now(),
+      host: this.lastSummary?.host,
+      filtered: false,
+      removedBlocks: 0,
+      removedDurationSec: 0,
+      reason: reason || "playback_fallback",
+      playbackFallback: true,
+    };
   }
 
   public async resolvePlayableUrl(
@@ -766,7 +835,17 @@ class AdFilterService {
     })();
 
     try {
-      return await Promise.race([workPromise, timeoutPromise]);
+      const outcome = await Promise.race([workPromise, timeoutPromise]);
+      this.lastSummary = {
+        timestamp: Date.now(),
+        host: extractHostSafe(originalUrl),
+        filtered: outcome.filtered,
+        removedBlocks: outcome.stats?.removedBlocks ?? 0,
+        removedDurationSec: outcome.stats?.removedDuration ?? 0,
+        reason: outcome.reason,
+        playbackFallback: false,
+      };
+      return outcome;
     } finally {
       if (timeoutId) {
         clearTimeout(timeoutId);
@@ -778,6 +857,7 @@ class AdFilterService {
     this.store.clear();
     this.urlToRegisteredIds.clear();
     this.activePinnedUrl = null;
+    this.lastSummary = null;
   }
 }
 
