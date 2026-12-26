@@ -378,7 +378,7 @@ export default function SettingsScreen() {
       {/* 版本資訊 Grouped Card */}
       <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
       <View style={mobileSettingsStyles.versionCard}>
-        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v29（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v30（基於 1.3.14）</Text>
         <Text style={mobileSettingsStyles.versionSub}>
           自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
         </Text>
@@ -526,7 +526,7 @@ export default function SettingsScreen() {
         >
           <View style={dynamicStyles.versionBanner}>
             <ThemedText style={dynamicStyles.versionBannerText}>
-              JOJO TV 改版 v29（基於 1.3.14）
+              JOJO TV 改版 v30（基於 1.3.14）
             </ThemedText>
             <ThemedText style={dynamicStyles.versionBannerSub}>
               自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
