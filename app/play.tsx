@@ -270,10 +270,6 @@ function PlayScreenInner() {
   }, [adFilterStatus, detail?.source, source, id]);
 
   useEffect(() => {
-    if (isNativeEngine) {
-      // Native Media3 engine (Batch 0+1) does not attach AudioVolume/AGC effects yet.
-      return;
-    }
     let cancelled = false;
     applyAudioVolumeMode(audioVolumeMode)
       .then((result) => {
@@ -286,17 +282,14 @@ function PlayScreenInner() {
     return () => {
       cancelled = true;
     };
-  }, [audioVolumeMode, isNativeEngine]);
+  }, [audioVolumeMode]);
 
   useEffect(() => {
-    if (isNativeEngine) {
-      return;
-    }
     acquireAudioVolumeSession();
     return () => {
       releaseAudioVolumeSession().catch(() => {});
     };
-  }, [isNativeEngine]);
+  }, []);
 
   const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
   const watchdogRef = useRef<PlaybackWatchdogController | null>(null);

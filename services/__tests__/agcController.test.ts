@@ -68,14 +68,14 @@ describe("AgcController (closed-loop MBC+Limiter static model simulation, 50ms t
       const agcP = AUDIO_AGC_PARAMS[mode];
       const volP = AUDIO_VOLUME_PARAMS[mode];
       expect(agcP.deadbandDb).toBe(1.0);
-      expect(agcP.attackStepMaxDb).toBe(1.5);
+      expect(agcP.attackStepMaxDb).toBe(2.0);
       expect(agcP.releaseFastStepDb).toBe(0.15);
       expect(agcP.releaseSlowStepDb).toBe(0.06);
       expect(agcP.releaseFastMarginDb).toBe(4.0);
       expect(agcP.silenceGateDb).toBe(-40);
       expect(agcP.silenceFreezeMaxMs).toBe(5000);
       expect(agcP.silenceRecoveryStepDb).toBe(0.06);
-      expect(agcP.sourceChangeRecoveryStepDb).toBe(0.1);
+      expect(agcP.sourceChangeRecoveryStepDb).toBe(0.25);
       expect(agcP.gainMinDb).toBe(-20);
       expect(agcP.gainMaxDb).toBe(0);
       expect(agcP.smoothAttackAlpha).toBe(0.6);
@@ -220,14 +220,14 @@ describe("AgcController (closed-loop MBC+Limiter static model simulation, 50ms t
 
     // First tick of quiet intro: moves by at most sourceChangeRecoveryStepDb (0.1 dB), not instant jump
     agc.tick(-60);
-    expect(agc.gainDb - afterAdGain).toBeCloseTo(0.1, 4);
+    expect(agc.gainDb - afterAdGain).toBeCloseTo(0.25, 4);
 
-    // Over 3s of quiet intro: smoothly ramps up by ~6 dB
+    // Over 3s of quiet intro: smoothly ramps up (0.25 dB/tick, capped at 0 dB)
     for (let i = 0; i < 59; i += 1) {
       agc.tick(-60);
     }
-    expect(agc.gainDb - afterAdGain).toBeCloseTo(6.0, 2);
-    expect(agc.gainDb).toBeLessThan(0);
+    expect(agc.gainDb).toBeCloseTo(Math.min(0, afterAdGain + 15.0), 2);
+    expect(agc.gainDb).toBeLessThanOrEqual(0);
 
     // If new episode suddenly starts with a loud ad (-1 dBFS post-MBC), immediately cancels recovery and ducks
     for (let i = 0; i < 30; i += 1) {

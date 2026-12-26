@@ -1471,3 +1471,19 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
   - 播放較慢或短暫頓挫的來源（如 `ffzy`、`dyttzy`）時不再自動換源，不會誤跳「偵測到畫面卡住」。
   - `watchdog_timeout` 若真的發生會停在錯誤畫面供手動重試／手動換源，按 Back 可退出。
   - 預設舊引擎、seek、設定頁捲動、廣告過濾（失敗 fallback 原網址）皆無迴歸。
+
+---
+
+## v31（2026-12-26，全 App 統一音量均衡＋夜間/平衡模式＋lunatv-adproxy 規則升級）
+- **改什麼**：
+  - **原生 Media3 引擎接入 AudioVolume/AGC**：`NativePlayerController.kt` 暴露 `activeAudioSessionId`（建立 ExoPlayer 時更新、釋放時歸零）；`AudioVolumeModule.kt` 的 `findPlayerAudioSessionIdOnUiThread()` 優先讀取 `NativePlayerController.activeAudioSessionId`，再退回掃描 expo-av `VideoView`；`app/play.tsx` 移除 `if (isNativeEngine) return;` 限制，使**舊版引擎 VOD + 原生 Media3 VOD + 直播 `LivePlayer`** 全 App 共用同一套音量均衡。
+  - **新增「夜間／平衡」模式（`balanced`）**：同步更新 `services/audioVolume.ts`、`services/agcController.ts`、`AgcController.kt`、`AudioVolumeModule.kt`、`components/settings/AudioVolumeSection.tsx`（目標 RMS `-16 dB`、MBC 門檻 `-42 dB`、壓縮比 `18:1`、Attack `2 ms`、Release `600 ms`、Limiter `-4.0 dB`），並微調 AGC 爆音反應速度（`ATTACK_STEP_MAX_DB` `1.5 -> 2.0`）與換源收斂速度（`SOURCE_CHANGE_RECOVERY_STEP_DB` `0.10 -> 0.25`）。
+  - **VPS 伺服器端去廣告代理升級（`~/lunatv-adproxy/server.py`）**：補齊 Rule 4（重複短段，去 query/fragment 比對）與 Rule 5（廣告路徑關鍵字，低於 20% 安全閘門），並在刪除 discontinuity 區塊時一併移除過期的 `#EXT-X-DISCONTINUITY-SEQUENCE`；合成測試 3/3 廣告段正確移除且服務重啟 `/health` 200。
+  - **版號**：升至 **v31（`versionCode: 31`）**。
+- **為什麼**：JOJO 回報希望統一整個 App 音量不要忽大忽小，並一次落地建議的廣告過濾改進方案。
+- **驗收**：`yarn prebuild` + 連跑兩次 `yarn copy-config` 冪等（`versionCode=31`）；Jest 與 ESLint 驗證；`lunatv-adproxy` 合成自測通過。
+- **待真機驗證**：
+  - 舊版引擎 VOD、原生 Media3 VOD、直播 `LivePlayer` 切換時皆套用同一套音量均衡，無背景爆音或靜音卡死。
+  - 設定頁「音量增強」出現「夜間／平衡」選項，TV 方向鍵左右焦點鏈與手機分段切換正常。
+  - `balanced` 模式下對白音量穩定、突發廣告/爆音可快速壓制。
+  - 若使用 VPS `lunatv-adproxy`（port 3003），驗證 Rule 4/5 過濾與不影響正片播放。

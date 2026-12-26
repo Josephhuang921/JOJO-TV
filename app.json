@@ -44,7 +44,7 @@
     ],
     "android": {
       "package": "com.oriontv",
-      "versionCode": 30,
+      "versionCode": 31,
       "usesCleartextTraffic": true,
       "hardwareAcceleration": true,
       "networkSecurityConfig": "@xml/network_security_config",

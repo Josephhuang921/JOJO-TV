@@ -368,6 +368,7 @@ class NativePlayerController(
     exo.setSeekParameters(SeekParameters.EXACT)
     exo.addListener(playerListener)
     player = exo
+    activeAudioSessionId = if (exo.audioSessionId > 0) exo.audioSessionId else 0
     return exo
   }
 
@@ -383,6 +384,7 @@ class NativePlayerController(
     stopStatusTicker()
     val exo = player
     player = null
+    activeAudioSessionId = 0
     currentUrl = null
     currentHost = ""
     hasBeenReady = false
@@ -571,6 +573,7 @@ class NativePlayerController(
 
   companion object {
     private const val TAG = "OrionNativePlayer"
+    @Volatile var activeAudioSessionId: Int = 0
     const val EVENT_STATUS = "OrionNativePlayerStatus"
     const val EVENT_ERROR = "OrionNativePlayerError"
     const val EVENT_ENDED = "OrionNativePlayerEnded"

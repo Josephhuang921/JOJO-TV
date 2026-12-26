@@ -2,7 +2,7 @@ import { NativeModules, PermissionsAndroid, Platform } from "react-native";
 export { AUDIO_AGC_PARAMS } from "./agcController";
 export type { AgcMode, AgcModeParams, AgcState } from "./agcController";
 
-export type AudioVolumeMode = "off" | "standard" | "strong";
+export type AudioVolumeMode = "off" | "standard" | "balanced" | "strong";
 
 export const DEFAULT_AUDIO_VOLUME_MODE: AudioVolumeMode = "standard";
 
@@ -72,6 +72,25 @@ export const AUDIO_VOLUME_PARAMS: Record<
     limiterPostGainDb: 0,
     loudnessGainMb: 800,
   },
+  balanced: {
+    inputGainDb: 0,
+    mbcThresholdDb: -42,
+    mbcRatio: 18,
+    mbcAttackMs: 2,
+    mbcReleaseMs: 600,
+    mbcKneeWidthDb: 12,
+    mbcPreGainDb: 0,
+    mbcPostGainDb: 27,
+    mbcCutoffHz: 20000,
+    mbcNoiseGateThresholdDb: -90,
+    mbcExpanderRatio: 1,
+    limiterThresholdDb: -4.0,
+    limiterRatio: 20,
+    limiterAttackMs: 1,
+    limiterReleaseMs: 120,
+    limiterPostGainDb: 0,
+    loudnessGainMb: 600,
+  },
   strong: {
     inputGainDb: 0,
     mbcThresholdDb: -40,
@@ -96,6 +115,7 @@ export const AUDIO_VOLUME_PARAMS: Record<
 export const AUDIO_VOLUME_MODE_GAIN_LABELS: Record<AudioVolumeMode, string> = {
   off: "關",
   standard: "標準 +16dB",
+  balanced: "夜間／平衡",
   strong: "強 +20dB",
 };
 
@@ -251,7 +271,7 @@ export function __resetAudioVolumeSessionsForTest(): void {
  * 將任意輸入正規化為合法音量模式；非法值回傳預設 "standard"。
  */
 export function normalizeAudioVolumeMode(value: unknown): AudioVolumeMode {
-  if (value === "off" || value === "standard" || value === "strong") {
+  if (value === "off" || value === "standard" || value === "balanced" || value === "strong") {
     return value;
   }
   return DEFAULT_AUDIO_VOLUME_MODE;

@@ -1,4 +1,4 @@
-export type AgcMode = "standard" | "strong";
+export type AgcMode = "standard" | "balanced" | "strong";
 
 export interface AgcModeParams {
   targetRmsDb: number;
@@ -27,14 +27,14 @@ export interface AgcModeParams {
 
 const COMMON_AGC_PARAMS = {
   deadbandDb: 1.0, // 穩態允許超出 target 1dB（監督者修正：2dB 使廣告仍高對白約 3dB）
-  attackStepMaxDb: 1.5, // 最快 30 dB/s（50ms tick）
+  attackStepMaxDb: 2.0, // 最快 40 dB/s（50ms tick，v31 加快廣告爆音壓制）
   releaseFastStepDb: 0.15, // 3 dB/s（50ms tick，監督者修正以符合回正片 2-4s 恢復）
   releaseSlowStepDb: 0.06, // 1.2 dB/s（50ms tick，監督者修正）
   releaseFastMarginDb: 4.0, // smoothed < target - 4 時快速恢復
   silenceGateDb: -40.0, // Visualizer 8-bit 量化底噪約 -42 dB
   silenceFreezeMaxMs: 5000, // 連續靜音最長凍結 5s，逾時緩慢回升至 0 避免換集/長安靜後卡低檔
   silenceRecoveryStepDb: 0.06, // 靜音逾時後每 tick 回升 0.06 dB（1.2 dB/s）
-  sourceChangeRecoveryStepDb: 0.1, // 換集/換源時於靜音/低電平每 tick 緩慢回升 0.1 dB（2 dB/s）
+  sourceChangeRecoveryStepDb: 0.25, // 換集/換源時於靜音/低電平每 tick 較快收斂 0.25 dB（5 dB/s）
   gainMinDb: -20.0,
   gainMaxDb: 0.0, // 只 ducking，永不超過 v15 靜態增益
   smoothAttackAlpha: 0.6, // 快攻平滑
@@ -58,6 +58,15 @@ export const AUDIO_AGC_PARAMS: Record<AgcMode, AgcModeParams> = {
     mbcRatio: 12.0,
     mbcPostGainDb: 23.0,
     ...COMMON_AGC_PARAMS,
+  },
+  balanced: {
+    targetRmsDb: -16.0,
+    mbcThresholdDb: -42.0,
+    mbcRatio: 18.0,
+    mbcPostGainDb: 27.0,
+    ...COMMON_AGC_PARAMS,
+    mbcKneeWidthDb: 12.0,
+    limiterThresholdDb: -4.0,
   },
   strong: {
     targetRmsDb: -13.0,

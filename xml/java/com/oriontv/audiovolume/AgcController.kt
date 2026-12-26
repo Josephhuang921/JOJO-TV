@@ -27,21 +27,25 @@ class AgcController(val mode: String) {
 
   val targetRmsDb: Double = when (mode) {
     MODE_STRONG -> STRONG_TARGET_RMS_DB
+    MODE_BALANCED -> BALANCED_TARGET_RMS_DB
     else -> STANDARD_TARGET_RMS_DB
   }
 
   val mbcThresholdDb: Double = when (mode) {
     MODE_STRONG -> STRONG_MBC_THRESHOLD_DB
+    MODE_BALANCED -> BALANCED_MBC_THRESHOLD_DB
     else -> STANDARD_MBC_THRESHOLD_DB
   }
 
   val mbcRatio: Double = when (mode) {
     MODE_STRONG -> STRONG_MBC_RATIO
+    MODE_BALANCED -> BALANCED_MBC_RATIO
     else -> STANDARD_MBC_RATIO
   }
 
   val mbcPostGainDb: Double = when (mode) {
     MODE_STRONG -> STRONG_MBC_POST_GAIN_DB
+    MODE_BALANCED -> BALANCED_MBC_POST_GAIN_DB
     else -> STANDARD_MBC_POST_GAIN_DB
   }
 
@@ -174,30 +178,35 @@ class AgcController(val mode: String) {
 
   companion object {
     const val MODE_STANDARD = "standard"
+    const val MODE_BALANCED = "balanced"
     const val MODE_STRONG = "strong"
 
     // Mirrors AUDIO_AGC_PARAMS in services/agcController.ts
     const val STANDARD_TARGET_RMS_DB = -16.0
+    const val BALANCED_TARGET_RMS_DB = -16.0
     const val STRONG_TARGET_RMS_DB = -13.0
     const val STANDARD_MBC_THRESHOLD_DB = -38.0
+    const val BALANCED_MBC_THRESHOLD_DB = -42.0
     const val STRONG_MBC_THRESHOLD_DB = -40.0
     const val STANDARD_MBC_RATIO = 12.0
+    const val BALANCED_MBC_RATIO = 18.0
     const val STRONG_MBC_RATIO = 16.0
     const val STANDARD_MBC_POST_GAIN_DB = 23.0
+    const val BALANCED_MBC_POST_GAIN_DB = 27.0
     const val STRONG_MBC_POST_GAIN_DB = 29.0
     const val MBC_KNEE_WIDTH_DB = 10.0
     const val LIMITER_THRESHOLD_DB = -3.5
     const val LIMITER_RATIO = 20.0
 
     const val DEADBAND_DB = 1.0 // steady-state allowance above target (supervisor tuning)
-    const val ATTACK_STEP_MAX_DB = 1.5        // max 30 dB/s at 50ms tick
+    const val ATTACK_STEP_MAX_DB = 2.0        // max 40 dB/s at 50ms tick (v31: faster loud-ad ducking)
     const val RELEASE_FAST_STEP_DB = 0.15     // 3 dB/s at 50ms tick (supervisor tuning: 2-4s recovery)
     const val RELEASE_SLOW_STEP_DB = 0.06     // 1.2 dB/s at 50ms tick (supervisor tuning)
     const val RELEASE_FAST_MARGIN_DB = 4.0    // fast release when smoothed < target - 4
     const val SILENCE_GATE_DB = -40.0         // 8-bit Visualizer quantization floor ~ -42 dB
     const val SILENCE_FREEZE_MAX_MS = 5000L   // max continuous silence freeze before slow recovery
     const val SILENCE_RECOVERY_STEP_DB = 0.06 // 1.2 dB/s gentle recovery after freeze cap
-    const val SOURCE_CHANGE_RECOVERY_STEP_DB = 0.10 // 2.0 dB/s gentle recovery on episode/source change
+    const val SOURCE_CHANGE_RECOVERY_STEP_DB = 0.25 // 5.0 dB/s smoother faster convergence on episode/source change
     const val GAIN_MIN_DB = -20.0
     const val GAIN_MAX_DB = 0.0               // ducking only; never exceeds v15 static gain
     const val SMOOTH_ATTACK_ALPHA = 0.6
