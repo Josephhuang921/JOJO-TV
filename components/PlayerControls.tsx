@@ -236,7 +236,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({ showControls }) 
       </LinearGradient>
 
       <LinearGradient
-        colors={["transparent", "rgba(0, 0, 0, 0.56)", "rgba(0, 0, 0, 0.86)"]}
+        colors={["transparent", "rgba(0, 0, 0, 0.72)", "rgba(0, 0, 0, 0.94)"]}
         style={[
           styles.bottomControlsContainer,
           {

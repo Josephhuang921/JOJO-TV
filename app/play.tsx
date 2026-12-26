@@ -573,8 +573,9 @@ function PlayScreenInner() {
 
   useEffect(() => {
     const handleAppStateChange = (nextAppState: AppStateStatus) => {
-      if (nextAppState === "background" || nextAppState === "inactive") {
+      if (nextAppState === "background") {
         usePlayerStore.getState()._savePlayRecord({}, { immediate: true });
+        usePlayerStore.setState({ isUserPaused: true });
         effectivePlayerRef.current?.pauseAsync()?.catch(() => {});
       }
     };
@@ -789,7 +790,7 @@ function PlayScreenInner() {
       const isLoaded = Boolean(st?.isLoaded);
       const positionMillis =
         st?.isLoaded && typeof st.positionMillis === "number" ? st.positionMillis : null;
-      const shouldPlay = st?.isLoaded ? st.shouldPlay !== false : true;
+      const shouldPlay = !store.isUserPaused;
       const action = monitor.evaluate({
         nowMs: Date.now(),
         positionMillis,
@@ -809,7 +810,14 @@ function PlayScreenInner() {
         const player = effectivePlayerRef.current;
         if (player) {
           if (positionMillis !== null && positionMillis >= 0 && typeof player.setPositionAsync === "function") {
-            player.setPositionAsync(positionMillis).catch(() => {});
+            const durationMillis =
+              st?.isLoaded && typeof st.durationMillis === "number" && st.durationMillis > 0
+                ? st.durationMillis
+                : store.estimatedDurationMillis;
+            const rawTarget = positionMillis + 1500;
+            const nudgeTarget =
+              durationMillis > 0 ? Math.min(rawTarget, Math.max(positionMillis, durationMillis - 1000)) : rawTarget;
+            player.setPositionAsync(nudgeTarget).catch(() => {});
           }
           player.playAsync?.().catch(() => {});
         }

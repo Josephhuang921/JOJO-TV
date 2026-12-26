@@ -126,6 +126,7 @@ interface PlayerState {
   showSpeedModal: boolean;
   showNextEpisodeOverlay: boolean;
   isSeeking: boolean;
+  isUserPaused: boolean;
   seekPosition: number;
   seekSeq: number;
   lastSeekTargetMs: number;
@@ -196,6 +197,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
   showSpeedModal: false,
   showNextEpisodeOverlay: false,
   isSeeking: false,
+  isUserPaused: false,
   seekPosition: 0,
   seekSeq: 0,
   lastSeekTargetMs: 0,
@@ -243,6 +245,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       adFilterStatus: null,
       status: null,
       isSeeking: false,
+      isUserPaused: false,
       _seekTimeout: undefined,
       _seekSaveTimeout: undefined,
       isLoading: true,
@@ -649,6 +652,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         estimatedDurationMillis: 0,
         seekPosition: 0,
         isSeeking: false,
+        isUserPaused: false,
         _seekTimeout: undefined,
         _seekSaveTimeout: undefined,
         playbackError: null,
@@ -706,8 +710,10 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
 
     try {
       if (isCurrentlyPlaying) {
+        set({ isUserPaused: true });
         await player.pauseAsync();
       } else {
+        set({ isUserPaused: false });
         await player.playAsync();
       }
     } catch (error) {
@@ -1188,6 +1194,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       isLoading: true,
       playbackError: null,
       status: null,
+      isUserPaused: false,
       fallbackUsedForCurrentEpisode: true,
       playbackAttemptId: state.playbackAttemptId + 1,
     }));
@@ -1252,6 +1259,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       showSpeedModal: false,
       showNextEpisodeOverlay: false,
       isSeeking: false,
+      isUserPaused: false,
       seekPosition: 0,
       seekSeq: 0,
       lastSeekTargetMs: 0,
@@ -1480,6 +1488,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
           initialPosition: preservedPosition,
           isLoading: false, // 让Video组件重新渲染
           isSeeking: false,
+          isUserPaused: false,
           estimatedDurationMillis: 0,
           _seekTimeout: undefined,
           _seekSaveTimeout: undefined,
