@@ -14,6 +14,7 @@ import { APIConfigSection } from "@/components/settings/APIConfigSection";
 import { AdFilterSection } from "@/components/settings/AdFilterSection";
 import { SourceHealthSection } from "@/components/settings/SourceHealthSection";
 import { AudioVolumeSection } from "@/components/settings/AudioVolumeSection";
+import { PlaybackEngineSection } from "@/components/settings/PlaybackEngineSection";
 import { LiveStreamSection } from "@/components/settings/LiveStreamSection";
 import { RemoteInputSection } from "@/components/settings/RemoteInputSection";
 import { UpdateSection } from "@/components/settings/UpdateSection";
@@ -78,13 +79,21 @@ export default function SettingsScreen() {
   const handleAudioVolumeEntryChange = useCallback((handle: number | undefined) => {
     setAudioVolumeEntryHandle((prev) => (prev === handle ? prev : handle));
   }, []);
+  const [playbackEngineEntryHandle, setPlaybackEngineEntryHandle] = useState<number | undefined>(undefined);
+  const handlePlaybackEngineEntryChange = useCallback((handle: number | undefined) => {
+    setPlaybackEngineEntryHandle((prev) => (prev === handle ? prev : handle));
+  }, []);
 
   const isMobile = deviceType === "mobile";
   const hasDiagnostics = Boolean(lastPlaybackError || appErrors.length > 0);
   const topNavTargetHandle = isTV ? (navHandles.settings ?? navHandles.active) : undefined;
   const mergedFocusHandles = useMemo(
-    () => ({ ...handles, audioVolume: audioVolumeEntryHandle }),
-    [handles, audioVolumeEntryHandle]
+    () => ({
+      ...handles,
+      audioVolume: audioVolumeEntryHandle,
+      playbackEngine: playbackEngineEntryHandle,
+    }),
+    [handles, audioVolumeEntryHandle, playbackEngineEntryHandle]
   );
   const focusOrder = useMemo(
     () =>
@@ -287,6 +296,18 @@ export default function SettingsScreen() {
       ),
       key: "audioVolume",
     },
+    {
+      component: (
+        <PlaybackEngineSection
+          nextFocusUp={isTV ? focusLinks.playbackEngine?.nextFocusUp : undefined}
+          nextFocusDown={isTV ? focusLinks.playbackEngine?.nextFocusDown : undefined}
+          onEntryHandleChange={isTV ? handlePlaybackEngineEntryChange : undefined}
+          onChanged={markAsChanged}
+          onFocus={() => focusSection("playbackEngine")}
+        />
+      ),
+      key: "playbackEngine",
+    },
     deviceType !== "mobile" && {
       component: (
         <RemoteInputSection
@@ -357,7 +378,7 @@ export default function SettingsScreen() {
       {/* 版本資訊 Grouped Card */}
       <Text style={mobileSettingsStyles.sectionHeader}>關於</Text>
       <View style={mobileSettingsStyles.versionCard}>
-        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v27（基於 1.3.14）</Text>
+        <Text style={mobileSettingsStyles.versionTitle}>JOJO TV 改版 v28（基於 1.3.14）</Text>
         <Text style={mobileSettingsStyles.versionSub}>
           自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）
         </Text>
@@ -505,7 +526,7 @@ export default function SettingsScreen() {
         >
           <View style={dynamicStyles.versionBanner}>
             <ThemedText style={dynamicStyles.versionBannerText}>
-              JOJO TV 改版 v27（基於 1.3.14）
+              JOJO TV 改版 v28（基於 1.3.14）
             </ThemedText>
             <ThemedText style={dynamicStyles.versionBannerSub}>
               自動更新已關閉 · 廣告過濾預設關閉（確認播放正常後可手動開啟）

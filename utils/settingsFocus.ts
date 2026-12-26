@@ -3,6 +3,7 @@ export type SettingsFocusStopKey =
   | "sourceHealth"
   | "sourceHealthReset"
   | "audioVolume"
+  | "playbackEngine"
   | "remote"
   | "api"
   | "livestream"
@@ -44,6 +45,7 @@ export function buildSettingsFocusOrder(
     "sourceHealth",
     "sourceHealthReset",
     "audioVolume",
+    "playbackEngine",
   ];
 
   if (!options.isMobile) {

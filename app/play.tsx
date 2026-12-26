@@ -21,6 +21,14 @@ import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
 import { useVideoHandlers } from "@/hooks/useVideoHandlers";
 import { TvSafeArea } from "@/components/TvSafeArea";
 import { adFilterService } from "@/services/adFilterService";
+import { NativePlayerView } from "@/components/NativePlayerView";
+import {
+  PlaybackEngine,
+  createNativePlayerVideoHandle,
+  isNativePlayerAvailable,
+  mapNativeStatusToAVStatus,
+  nativePlayer,
+} from "@/services/nativePlayer";
 import {
   acquireAudioVolumeSession,
   applyAudioVolumeMode,
@@ -36,11 +44,13 @@ import {
   shouldAutoSwitchOnWatchdogTimeout,
 } from "@/utils/playbackWatchdog";
 import {
+  clampInitialSeekPosition,
   isPlaybackStatusUriMatch,
   normalizePlayableUri,
   parseSafeNonNegativeInt,
   shouldShowVideoLoadingOverlay,
 } from "@/utils/playbackHelpers";
+import { classifyPlaybackError, getPlaybackErrorUserMessage } from "@/utils/playbackError";
 import Logger from "@/utils/Logger";
 
 const logger = Logger.withTag("PlayScreen");
@@ -144,6 +154,23 @@ function PlayScreenInner() {
   const router = useRouter();
   useKeepAwake();
 
+  // Lock playback engine for the lifetime of this PlayScreen instance (re-enter to switch).
+  const [activeEngine] = useState<PlaybackEngine>(
+    () => useSettingsStore.getState().playbackEngine
+  );
+  const isNativeEngine = activeEngine === "native";
+  const activeNativeUrlRef = useRef<string | undefined>(undefined);
+  const activeNativeAttemptRef = useRef<number>(0);
+  const nativeLoadedKeyRef = useRef<string | null>(null);
+  const nativeEndedAttemptRef = useRef<number | null>(null);
+  const nativeVideoHandleRef = useRef<{ current: any }>({
+    current: createNativePlayerVideoHandle(() => ({
+      url: activeNativeUrlRef.current,
+      rate: usePlayerStore.getState().playbackRate,
+    })),
+  });
+  const effectivePlayerRef = isNativeEngine ? nativeVideoHandleRef.current : videoRef;
+
   const { deviceType } = useResponsiveLayout();
 
   const {
@@ -245,6 +272,10 @@ function PlayScreenInner() {
   }, [adFilterStatus, detail?.source, source, id]);
 
   useEffect(() => {
+    if (isNativeEngine) {
+      // Native Media3 engine (Batch 0+1) does not attach AudioVolume/AGC effects yet.
+      return;
+    }
     let cancelled = false;
     applyAudioVolumeMode(audioVolumeMode)
       .then((result) => {
@@ -257,14 +288,17 @@ function PlayScreenInner() {
     return () => {
       cancelled = true;
     };
-  }, [audioVolumeMode]);
+  }, [audioVolumeMode, isNativeEngine]);
 
   useEffect(() => {
+    if (isNativeEngine) {
+      return;
+    }
     acquireAudioVolumeSession();
     return () => {
       releaseAudioVolumeSession().catch(() => {});
     };
-  }, []);
+  }, [isNativeEngine]);
 
   const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
   const watchdogRef = useRef<PlaybackWatchdogController | null>(null);
@@ -311,7 +345,7 @@ function PlayScreenInner() {
 
   const { videoProps } = useVideoHandlers({
     videoRef,
-    playableUrl,
+    playableUrl: isNativeEngine ? undefined : playableUrl,
     playbackAttemptId,
     initialPosition,
     introEndTime,
@@ -321,6 +355,179 @@ function PlayScreenInner() {
     detail: detail || undefined,
     onFirstFrame: handleFirstFrame,
   });
+
+  // Track active native URL & attempt ID for event filtering and handle adapter.
+  useEffect(() => {
+    if (!isNativeEngine) return;
+    activeNativeAttemptRef.current = playbackAttemptId;
+    activeNativeUrlRef.current =
+      playableUrl && !isResolvingAdFilter ? playableUrl : undefined;
+  }, [isNativeEngine, playbackAttemptId, playableUrl, isResolvingAdFilter]);
+
+  // Native Media3 event subscriptions (onStatus / onError / onEnded) + cleanup release.
+  useEffect(() => {
+    if (!isNativeEngine) return;
+    if (!isNativePlayerAvailable()) {
+      return;
+    }
+
+    const statusSub = nativePlayer.onStatus((nativeStatus) => {
+      const store = usePlayerStore.getState();
+      const attemptId = activeNativeAttemptRef.current;
+      const activeUrl = activeNativeUrlRef.current;
+      if (!activeUrl || store.playbackAttemptId !== attemptId || store.playbackError) {
+        return;
+      }
+      if (store.isResolvingAdFilter || store._isSwitchingEpisode) {
+        return;
+      }
+      const avStatus = mapNativeStatusToAVStatus(nativeStatus, activeUrl, store.playbackRate);
+      if (nativeStatus.state === "ended") {
+        nativeEndedAttemptRef.current = attemptId;
+      }
+      handlePlaybackStatusUpdate(avStatus, { attemptId, expectedUri: activeUrl });
+      if (nativeStatus.isPlaying) {
+        setHasStartedPlayback(true);
+      }
+    });
+
+    const errorSub = nativePlayer.onError((nativeError) => {
+      const store = usePlayerStore.getState();
+      const attemptId = activeNativeAttemptRef.current;
+      const activeUrl = activeNativeUrlRef.current;
+      if (!activeUrl || store.playbackAttemptId !== attemptId) {
+        return;
+      }
+      const classified = classifyPlaybackError(
+        `${nativeError.code}: ${nativeError.message}`
+      );
+      if (
+        useSettingsStore.getState().adFilterEnabled &&
+        adFilterService.isLocalFilteredUrl(activeUrl)
+      ) {
+        logger.warn("[ADFILTER_FALLBACK] Native playback error on local filtered playlist");
+        adFilterService.recordPlaybackFallback?.(classified.subType || classified.type);
+        store.handleVideoError("other", activeUrl, classified.rawMessage, {
+          attemptId,
+          expectedUrl: activeUrl,
+        });
+        return;
+      }
+      Toast.show({
+        type: "error",
+        text1: getPlaybackErrorUserMessage(classified.type, classified.subType),
+        text2: "請稍候",
+      });
+      store.handleVideoError(classified.type, activeUrl, classified.rawMessage, {
+        attemptId,
+        expectedUrl: activeUrl,
+      });
+    });
+
+    const endedSub = nativePlayer.onEnded(() => {
+      const store = usePlayerStore.getState();
+      const attemptId = activeNativeAttemptRef.current;
+      const activeUrl = activeNativeUrlRef.current;
+      if (
+        !activeUrl ||
+        store.playbackAttemptId !== attemptId ||
+        store.playbackError ||
+        store.isResolvingAdFilter ||
+        store._isSwitchingEpisode ||
+        nativeEndedAttemptRef.current === attemptId
+      ) {
+        return;
+      }
+      nativeEndedAttemptRef.current = attemptId;
+      const lastPos =
+        store.status?.isLoaded && typeof store.status.positionMillis === "number"
+          ? store.status.positionMillis
+          : 0;
+      const lastDur =
+        store.status?.isLoaded && typeof store.status.durationMillis === "number"
+          ? store.status.durationMillis
+          : -1;
+      const avStatus = mapNativeStatusToAVStatus(
+        {
+          state: "ended",
+          positionMs: lastPos,
+          durationMs: lastDur,
+          isBuffering: false,
+          isPlaying: false,
+        },
+        activeUrl,
+        store.playbackRate
+      );
+      handlePlaybackStatusUpdate(avStatus, { attemptId, expectedUri: activeUrl });
+    });
+
+    return () => {
+      statusSub.remove();
+      errorSub.remove();
+      endedSub.remove();
+      nativeLoadedKeyRef.current = null;
+      nativeEndedAttemptRef.current = null;
+      nativePlayer.release().catch(() => {});
+    };
+  }, [isNativeEngine, handlePlaybackStatusUpdate]);
+
+  // Native Media3 load trigger (once per attemptId + playableUrl).
+  useEffect(() => {
+    if (!isNativeEngine) return;
+    if (!playableUrl || isResolvingAdFilter || playbackError) {
+      return;
+    }
+    if (!isNativePlayerAvailable()) {
+      Toast.show({
+        type: "error",
+        text1: "原生播放器模組未載入",
+        text2: "請至設定頁切換回舊版引擎",
+      });
+      usePlayerStore
+        .getState()
+        .setPlaybackError(
+          "原生播放器模組未載入，請至設定頁切換回舊版引擎",
+          "video_error",
+          playableUrl
+        );
+      return;
+    }
+
+    const loadKey = `${playbackAttemptId}|${playableUrl}`;
+    if (nativeLoadedKeyRef.current === loadKey) {
+      return;
+    }
+    nativeLoadedKeyRef.current = loadKey;
+    nativeEndedAttemptRef.current = null;
+    activeNativeAttemptRef.current = playbackAttemptId;
+    activeNativeUrlRef.current = playableUrl;
+
+    const startPositionMs = clampInitialSeekPosition(initialPosition || introEndTime || 0);
+    const rate = usePlayerStore.getState().playbackRate;
+    nativePlayer
+      .load(playableUrl, {
+        startPositionMs,
+        rate,
+        autoplay: true,
+      })
+      .catch((err) => {
+        const store = usePlayerStore.getState();
+        if (store.playbackAttemptId !== playbackAttemptId) return;
+        const classified = classifyPlaybackError(err);
+        store.handleVideoError(classified.type, playableUrl, classified.rawMessage, {
+          attemptId: playbackAttemptId,
+          expectedUrl: playableUrl,
+        });
+      });
+  }, [
+    isNativeEngine,
+    playableUrl,
+    isResolvingAdFilter,
+    playbackError,
+    playbackAttemptId,
+    initialPosition,
+    introEndTime,
+  ]);
 
   const tvRemoteHandler = useTVRemoteHandler();
   const dynamicStyles = useMemo(() => createResponsiveStyles(deviceType), [deviceType]);
@@ -336,7 +543,7 @@ function PlayScreenInner() {
       `[PERF] PlayScreen useEffect START - source: ${source}, id: ${id}, title: ${resolvedTitle}`
     );
 
-    setVideoRef(videoRef);
+    setVideoRef(effectivePlayerRef as any);
     if (source && id && resolvedTitle) {
       logger.info(`[PERF] Calling loadVideo with episodeIndex: ${episodeIndex}, position: ${position}`);
       loadVideo({ source, id, episodeIndex, position, title: resolvedTitle });
@@ -354,7 +561,7 @@ function PlayScreenInner() {
       usePlayerStore.getState()._savePlayRecord({}, { immediate: true });
       reset();
     };
-  }, [episodeIndex, source, position, setVideoRef, reset, loadVideo, id]);
+  }, [episodeIndex, source, position, setVideoRef, effectivePlayerRef, reset, loadVideo, id]);
 
   const onScreenPress = useCallback(() => {
     if (deviceType === "tv") {
@@ -368,7 +575,7 @@ function PlayScreenInner() {
     const handleAppStateChange = (nextAppState: AppStateStatus) => {
       if (nextAppState === "background" || nextAppState === "inactive") {
         usePlayerStore.getState()._savePlayRecord({}, { immediate: true });
-        videoRef.current?.pauseAsync()?.catch(() => {});
+        effectivePlayerRef.current?.pauseAsync()?.catch(() => {});
       }
     };
 
@@ -376,7 +583,7 @@ function PlayScreenInner() {
     return () => {
       subscription.remove();
     };
-  }, []);
+  }, [effectivePlayerRef]);
 
   useEffect(() => {
     const backAction = () => {
@@ -599,7 +806,7 @@ function PlayScreenInner() {
           text2: "正在嘗試恢復播放…",
           visibilityTime: 2500,
         });
-        const player = videoRef.current;
+        const player = effectivePlayerRef.current;
         if (player) {
           if (positionMillis !== null && positionMillis >= 0 && typeof player.setPositionAsync === "function") {
             player.setPositionAsync(positionMillis).catch(() => {});
@@ -625,10 +832,12 @@ function PlayScreenInner() {
       clearInterval(intervalId);
       monitor.reset();
     };
-  }, [hasStartedPlayback, playbackError, playbackAttemptId]);
+  }, [hasStartedPlayback, playbackError, playbackAttemptId, effectivePlayerRef]);
 
   const handleRetryLoad = useCallback(() => {
     lastWatchdogKeyRef.current = null;
+    nativeLoadedKeyRef.current = null;
+    nativeEndedAttemptRef.current = null;
     setHasStartedPlayback(false);
     usePlayerStore.getState().setPlaybackError(null);
     const resolvedTitle = titleRef.current || useDetailStore.getState().detail?.title;
@@ -741,7 +950,11 @@ function PlayScreenInner() {
   const videoLayer =
     playableUrl && !isResolvingAdFilter ? (
       <View style={dynamicStyles.videoSurfaceWrapper} collapsable={false}>
-        <Video ref={videoRef} style={dynamicStyles.videoPlayer} {...videoProps} />
+        {isNativeEngine ? (
+          <NativePlayerView style={dynamicStyles.videoPlayer} resizeMode="contain" />
+        ) : (
+          <Video ref={videoRef} style={dynamicStyles.videoPlayer} {...videoProps} />
+        )}
       </View>
     ) : (
       <LoadingContainer style={dynamicStyles.loadingContainer} hasPlayableUrl={hasPlayableUrl} />

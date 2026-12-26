@@ -27,3 +27,6 @@
 # CompositeTrustManager invoked via reflection from expo-av SharedCookiesDataSourceFactory
 -keep class com.oriontv.network.CompositeTrustManager { *; }
 -keep class com.oriontv.network.CompositeTrustManager$Companion { *; }
+
+# NativePlayer (Media3) module & view manager
+-keep class com.oriontv.nativeplayer.** { *; }

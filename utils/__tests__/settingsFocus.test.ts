@@ -21,6 +21,7 @@ describe("settingsFocus helpers and settings TV focus-chain regressions", () => 
       "sourceHealth",
       "sourceHealthReset",
       "audioVolume",
+      "playbackEngine",
       "remote",
       "api",
       "livestream",
@@ -36,6 +37,7 @@ describe("settingsFocus helpers and settings TV focus-chain regressions", () => 
       "sourceHealth",
       "sourceHealthReset",
       "audioVolume",
+      "playbackEngine",
       "remote",
       "api",
       "livestream",
@@ -50,6 +52,7 @@ describe("settingsFocus helpers and settings TV focus-chain regressions", () => 
       "sourceHealth",
       "sourceHealthReset",
       "audioVolume",
+      "playbackEngine",
       "remote",
       "api",
       "livestream",
@@ -69,6 +72,7 @@ describe("settingsFocus helpers and settings TV focus-chain regressions", () => 
       sourceHealth: 102,
       sourceHealthReset: 103,
       audioVolume: 104,
+      playbackEngine: 1045,
       remote: 105,
       api: 106,
       livestream: 107,
@@ -111,6 +115,7 @@ describe("settingsFocus helpers and settings TV focus-chain regressions", () => 
       sourceHealth: 102,
       sourceHealthReset: 103,
       audioVolume: 104,
+      playbackEngine: 1045,
       remote: 105,
       api: 106,
       livestream: 107,
@@ -155,6 +160,7 @@ describe("settingsFocus helpers and settings TV focus-chain regressions", () => 
       "adfilter",
       "sourceHealth",
       "audioVolume",
+      "playbackEngine",
       "remote",
       "api",
       "livestream",
@@ -211,6 +217,13 @@ describe("settingsFocus helpers and settings TV focus-chain regressions", () => 
     expect(audioVolume).toContain("onEntryHandleChange");
     expect(audioVolume).toContain("nextFocusLeft={prevMode ? handles[prevMode] : selfHandle}");
     expect(audioVolume).toContain("nextFocusRight={nextMode ? handles[nextMode] : selfHandle}");
+
+    const playbackEngine = readRepoFile("components/settings/PlaybackEngineSection.tsx");
+    expect(playbackEngine).toContain("nextFocusUp={nextFocusUp}");
+    expect(playbackEngine).toContain("nextFocusDown={nextFocusDown}");
+    expect(playbackEngine).toContain("onEntryHandleChange");
+    expect(playbackEngine).toContain("nextFocusLeft={prevEngine ? handles[prevEngine] : selfHandle}");
+    expect(playbackEngine).toContain("nextFocusRight={nextEngine ? handles[nextEngine] : selfHandle}");
 
     const remoteInput = readRepoFile("components/settings/RemoteInputSection.tsx");
     expect(remoteInput).toContain("nextFocusUp={nextFocusUp}");

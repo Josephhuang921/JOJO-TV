@@ -7,6 +7,11 @@ import {
   normalizeAudioVolumeMode,
 } from "./audioVolume";
 import {
+  DEFAULT_PLAYBACK_ENGINE,
+  PlaybackEngine,
+  normalizePlaybackEngine,
+} from "./nativePlayer";
+import {
   PLAYBACK_ERROR_DETAIL_MAX_LENGTH,
   sanitizePlaybackErrorDetail,
 } from "@/utils/playbackError";
@@ -49,6 +54,7 @@ export interface AppSettings {
   /** @deprecated v19 已移除電影天堂實驗模式（ExoPlayer 卡頓），強制恆為 false，保留欄位僅供舊設定遷移回寫關閉。 */
   movieHeavenStripEnabled?: boolean;
   audioVolumeMode?: AudioVolumeMode;
+  playbackEngine?: PlaybackEngine;
   videoSource: {
     enabledAll: boolean;
     sources: {
@@ -376,6 +382,7 @@ export class SettingsManager {
       sourceHealthSortingEnabled: true,
       movieHeavenStripEnabled: false,
       audioVolumeMode: DEFAULT_AUDIO_VOLUME_MODE,
+      playbackEngine: DEFAULT_PLAYBACK_ENGINE,
       videoSource: {
         enabledAll: true,
         sources: {},
@@ -414,6 +421,7 @@ export class SettingsManager {
       sourceHealthSortingEnabled: parsed.sourceHealthSortingEnabled !== false,
       movieHeavenStripEnabled: false,
       audioVolumeMode: normalizeAudioVolumeMode(parsed.audioVolumeMode),
+      playbackEngine: normalizePlaybackEngine(parsed.playbackEngine),
     };
     return {
       settings: result,

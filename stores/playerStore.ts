@@ -434,7 +434,8 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
 
       if (!needsAdFilter) {
         _attemptStartedAt = rawUrl ? Date.now() : null;
-        if (rawUrl && isM3u8Url(rawUrl)) {
+        const isNativeEngine = useSettingsStore.getState().playbackEngine === "native";
+        if (!isNativeEngine && rawUrl && isM3u8Url(rawUrl)) {
           const durationAttemptId = get().playbackAttemptId;
           getDurationFromM3U8(rawUrl)
             .then((ms) => {
@@ -505,7 +506,8 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       return;
     }
 
-    const { adFilterEnabled } = useSettingsStore.getState();
+    const { adFilterEnabled, playbackEngine } = useSettingsStore.getState();
+    const isNativeEngine = playbackEngine === "native";
     const stripDiscontinuity = false; // v19: experiment removed (ExoPlayer stall)
     _attemptStartedAt = Date.now();
     if (!adFilterEnabled || !isM3u8Url(rawUrl)) {
@@ -517,18 +519,20 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         adFilterStatus: null,
         estimatedDurationMillis: 0,
       });
-      const durationAttemptId = get().playbackAttemptId;
-      getDurationFromM3U8(rawUrl)
-        .then((ms) => {
-          if (!ms || ms <= 0) return;
-          const live = get();
-          if (live.playbackAttemptId !== durationAttemptId) return;
-          if (live.status?.isLoaded && live.status.durationMillis && live.status.durationMillis > 0) return;
-          if (live.estimatedDurationMillis === 0) {
-            set({ estimatedDurationMillis: ms });
-          }
-        })
-        .catch(() => {});
+      if (!isNativeEngine) {
+        const durationAttemptId = get().playbackAttemptId;
+        getDurationFromM3U8(rawUrl)
+          .then((ms) => {
+            if (!ms || ms <= 0) return;
+            const live = get();
+            if (live.playbackAttemptId !== durationAttemptId) return;
+            if (live.status?.isLoaded && live.status.durationMillis && live.status.durationMillis > 0) return;
+            if (live.estimatedDurationMillis === 0) {
+              set({ estimatedDurationMillis: ms });
+            }
+          })
+          .catch(() => {});
+      }
       return;
     }
 
@@ -551,9 +555,11 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       }
       const nextUrl = result.url || rawUrl;
       const statsDurationSec =
-        typeof result.estimatedDurationSec === "number" && result.estimatedDurationSec > 0
+        !isNativeEngine &&
+        typeof result.estimatedDurationSec === "number" &&
+        result.estimatedDurationSec > 0
           ? result.estimatedDurationSec
-          : result.stats && !result.stats.isLive && result.stats.keptDuration > 0
+          : !isNativeEngine && result.stats && !result.stats.isLive && result.stats.keptDuration > 0
           ? result.stats.keptDuration
           : 0;
       const statsDurationMs = statsDurationSec > 0 ? Math.round(statsDurationSec * 1000) : 0;
@@ -569,7 +575,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
           episodeIndex: index,
         },
       });
-      if (statsDurationMs === 0 && isM3u8Url(rawUrl)) {
+      if (!isNativeEngine && statsDurationMs === 0 && isM3u8Url(rawUrl)) {
         const durationAttemptId = get().playbackAttemptId;
         getDurationFromM3U8(rawUrl)
           .then((ms) => {

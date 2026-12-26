@@ -439,3 +439,55 @@ describe("settingsStore & SettingsManager v18 concurrency, safety, generation & 
     expect(useSettingsStore.getState().remoteInputEnabled).toBe(true);
   });
 });
+
+describe("settingsStore playbackEngine default & persistence (v28)", () => {
+  beforeEach(() => {
+    mockStorage.clear();
+    useSettingsStore.setState({
+      apiBaseUrl: "",
+      m3uUrl: "",
+      remoteInputEnabled: false,
+      adFilterEnabled: false,
+      adFilterV3OptIn: false,
+      playbackEngine: "legacy",
+    });
+  });
+
+  it("defaults playbackEngine to legacy on fresh install, legacy settings, and invalid values", async () => {
+    const fresh = await SettingsManager.get();
+    expect(fresh.playbackEngine).toBe("legacy");
+
+    mockStorage.set("mytv_settings", JSON.stringify({ apiBaseUrl: "http://example.local" }));
+    await useSettingsStore.getState().loadSettings();
+    expect(useSettingsStore.getState().playbackEngine).toBe("legacy");
+
+    mockStorage.set(
+      "mytv_settings",
+      JSON.stringify({ apiBaseUrl: "http://example.local", playbackEngine: "invalid" })
+    );
+    await useSettingsStore.getState().loadSettings();
+    expect(useSettingsStore.getState().playbackEngine).toBe("legacy");
+  });
+
+  it("persists setPlaybackEngine immediately and across save/reload", async () => {
+    useSettingsStore.getState().setPlaybackEngine("native");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    let persisted = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(persisted.playbackEngine).toBe("native");
+
+    useSettingsStore.setState({ playbackEngine: "legacy" });
+    await useSettingsStore.getState().loadSettings();
+    expect(useSettingsStore.getState().playbackEngine).toBe("native");
+
+    useSettingsStore.getState().setPlaybackEngine("legacy");
+    await useSettingsStore.getState().saveSettings();
+    useSettingsStore.setState({ playbackEngine: "native" });
+    await useSettingsStore.getState().loadSettings();
+    expect(useSettingsStore.getState().playbackEngine).toBe("legacy");
+
+    persisted = JSON.parse(mockStorage.get("mytv_settings") || "{}");
+    expect(persisted.playbackEngine).toBe("legacy");
+  });
+});

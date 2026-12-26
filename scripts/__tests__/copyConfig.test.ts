@@ -66,6 +66,10 @@ android {
         versionCode 17
     }
 }
+// Ex: android.packagingOptions.pickFirsts += '**/SCCS/**'
+dependencies {
+    implementation("com.facebook.react:react-android")
+}
 `;
 
 function writeFixtureFile(root: string, relPath: string, content: string): string {
@@ -95,6 +99,11 @@ function createFixtureProject(): string {
   writeFixtureFile(tmpRoot, "xml/java/com/oriontv/audiovolume/AudioVolumeModule.kt", "package com.oriontv.audiovolume\n");
   writeFixtureFile(tmpRoot, "xml/java/com/oriontv/audiovolume/AudioVolumePackage.kt", "package com.oriontv.audiovolume\n");
   writeFixtureFile(tmpRoot, "xml/java/com/oriontv/audiovolume/AgcController.kt", "package com.oriontv.audiovolume\n");
+  writeFixtureFile(tmpRoot, "xml/java/com/oriontv/nativeplayer/NativePlayerController.kt", "package com.oriontv.nativeplayer\n");
+  writeFixtureFile(tmpRoot, "xml/java/com/oriontv/nativeplayer/NativePlayerView.kt", "package com.oriontv.nativeplayer\n");
+  writeFixtureFile(tmpRoot, "xml/java/com/oriontv/nativeplayer/NativePlayerViewManager.kt", "package com.oriontv.nativeplayer\n");
+  writeFixtureFile(tmpRoot, "xml/java/com/oriontv/nativeplayer/NativePlayerModule.kt", "package com.oriontv.nativeplayer\n");
+  writeFixtureFile(tmpRoot, "xml/java/com/oriontv/nativeplayer/NativePlayerPackage.kt", "package com.oriontv.nativeplayer\n");
   writeFixtureFile(tmpRoot, "xml/java/com/oriontv/network/CompositeTrustManager.kt", "package com.oriontv.network\n");
   writeFixtureFile(tmpRoot, "xml/proguard-rules.pro", "-keep class com.oriontv.network.CompositeTrustManager { *; }\n");
 
@@ -140,6 +149,7 @@ describe("scripts/copy-config.sh (items 17 & 19)", () => {
     expect(first.status).toBe(0);
     expect(first.stdout).toContain("MainApplication.kt(patched)");
     expect(first.stdout).toContain("SharedCookiesDataSourceFactory.java(patched)");
+    expect(first.stdout).toContain("media3(patched)");
     expect(first.stdout).toContain("hermesCommand(patched)");
 
     const mainApp = fs.readFileSync(
@@ -147,8 +157,10 @@ describe("scripts/copy-config.sh (items 17 & 19)", () => {
       "utf8"
     );
     expect(mainApp).toContain("import com.oriontv.audiovolume.AudioVolumePackage");
+    expect(mainApp).toContain("import com.oriontv.nativeplayer.NativePlayerPackage");
     expect(mainApp).toContain("import com.oriontv.network.CompositeTrustManager");
     expect(mainApp).toContain("packages.add(AudioVolumePackage())");
+    expect(mainApp).toContain("packages.add(NativePlayerPackage())");
     expect(mainApp).toContain("OkHttpClientProvider.setOkHttpClientFactory(");
 
     const dsf = fs.readFileSync(
@@ -165,6 +177,15 @@ describe("scripts/copy-config.sh (items 17 & 19)", () => {
     expect(gradle).toContain('hermesCommand = ".../sdks/hermesc/linux64-bin/hermesc"');
     // Commented %OS-BIN% should remain untouched in comment
     expect(gradle).toContain('// hermesCommand = ".../sdks/hermesc/%OS-BIN%/hermesc"');
+    expect(gradle).toContain('implementation("androidx.media3:media3-exoplayer:1.4.1")');
+    expect(gradle).toContain('implementation("androidx.media3:media3-exoplayer-hls:1.4.1")');
+
+    expect(
+      fs.readFileSync(
+        path.join(root, "android/app/src/main/java/com/oriontv/nativeplayer/NativePlayerPackage.kt"),
+        "utf8"
+      )
+    ).toContain("package com.oriontv.nativeplayer");
 
     expect(
       fs.readFileSync(path.join(root, "android/app/src/main/res/raw/isrg_root_x1.pem"), "utf8")
@@ -181,6 +202,7 @@ describe("scripts/copy-config.sh (items 17 & 19)", () => {
     expect(second.status).toBe(0);
     expect(second.stdout).toContain("MainApplication.kt(skip)");
     expect(second.stdout).toContain("SharedCookiesDataSourceFactory.java(skip)");
+    expect(second.stdout).toContain("media3(skip)");
     expect(second.stdout).toContain("hermesCommand(skip)");
 
     const mainAppAfter = fs.readFileSync(
@@ -282,6 +304,8 @@ public class SharedCookiesDataSourceFactory {
       .length;
     expect(avImportCount).toBe(1);
     expect(repaired).toContain("packages.add(AudioVolumePackage())");
+    expect(repaired).toContain("import com.oriontv.nativeplayer.NativePlayerPackage");
+    expect(repaired).toContain("packages.add(NativePlayerPackage())");
     expect(repaired).toContain("OkHttpClientProvider.setOkHttpClientFactory(");
 
     // Subsequent run skips cleanly

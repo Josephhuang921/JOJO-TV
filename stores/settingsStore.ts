@@ -7,6 +7,11 @@ import {
   DEFAULT_AUDIO_VOLUME_MODE,
   normalizeAudioVolumeMode,
 } from "@/services/audioVolume";
+import {
+  DEFAULT_PLAYBACK_ENGINE,
+  PlaybackEngine,
+  normalizePlaybackEngine,
+} from "@/services/nativePlayer";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Logger from "@/utils/Logger";
 
@@ -63,6 +68,7 @@ interface SettingsState {
   movieHeavenStripEnabled: boolean;
   audioVolumeMode: AudioVolumeMode;
   audioVolumeEffectStatus: string | null;
+  playbackEngine: PlaybackEngine;
   videoSource: {
     enabledAll: boolean;
     sources: {
@@ -83,6 +89,7 @@ interface SettingsState {
   setSourceHealthSortingEnabled: (enabled: boolean) => void;
   setAudioVolumeMode: (mode: AudioVolumeMode) => void;
   setAudioVolumeEffectStatus: (status: string | null) => void;
+  setPlaybackEngine: (engine: PlaybackEngine) => void;
   saveSettings: () => Promise<void>;
   setVideoSource: (config: { enabledAll: boolean; sources: { [key: string]: boolean } }) => void;
   showModal: () => void;
@@ -100,6 +107,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   movieHeavenStripEnabled: false,
   audioVolumeMode: DEFAULT_AUDIO_VOLUME_MODE,
   audioVolumeEffectStatus: null,
+  playbackEngine: DEFAULT_PLAYBACK_ENGINE,
   isModalVisible: false,
   serverConfig: null,
   serverConfigError: null,
@@ -125,6 +133,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       sourceHealthSortingEnabled: settings.sourceHealthSortingEnabled !== false,
       movieHeavenStripEnabled: false,
       audioVolumeMode: normalizeAudioVolumeMode(settings.audioVolumeMode),
+      playbackEngine: normalizePlaybackEngine(settings.playbackEngine),
       videoSource: settings.videoSource || {
         enabledAll: true,
         sources: {},
@@ -222,6 +231,14 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     );
   },
   setAudioVolumeEffectStatus: (status) => set({ audioVolumeEffectStatus: status }),
+  setPlaybackEngine: (engine) => {
+    const normalized = normalizePlaybackEngine(engine);
+    set({ playbackEngine: normalized });
+    // 播放引擎切換點擊即持久化，不依賴設定頁「儲存設定」按鈕
+    SettingsManager.save({ playbackEngine: normalized }).catch((error) =>
+      logger.info("Failed to persist playbackEngine:", error)
+    );
+  },
   setVideoSource: (config) => set({ videoSource: config }),
   saveSettings: async () => {
     const {
@@ -232,6 +249,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       adFilterV3OptIn,
       sourceHealthSortingEnabled,
       audioVolumeMode,
+      playbackEngine,
       videoSource,
     } = get();
     const currentSettings = await SettingsManager.get();
@@ -266,6 +284,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       sourceHealthSortingEnabled,
       movieHeavenStripEnabled: false,
       audioVolumeMode: normalizeAudioVolumeMode(audioVolumeMode),
+      playbackEngine: normalizePlaybackEngine(playbackEngine),
       videoSource,
     });
     if (currentApiBaseUrl !== processedApiBaseUrl) {

@@ -561,7 +561,7 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 - **全分類 API 盤點（arm 本機直連 moontv-core:3002，App 相同登入授權，pageSize=20）**：`GET /api/douban?type=&tag=` 共 26 組——正常 20 筆：tv 热门/国产剧/美剧/英剧/韩剧/日剧/港剧/日本动画/综艺、movie 热门/最新/经典/豆瓣高分/冷门佳片/华语/欧美/韩国/日本，movie top250 回 25 筆；**0 筆（http 200 空 list）**：movie 动作/喜剧/爱情/科幻/悬疑/恐怖、tv 动画。LunaTV `/api/douban` 轉發豆瓣 `movie.douban.com/j/search_subjects`，該上游不支援類型 tag（直連豆瓣實測同樣 0 筆）；`/api/douban/categories` 類型 type 亦 0 筆。
 - **修法**：`services/api.ts` 新增 `shouldUseDoubanRecommends`，上述 7 組改打 LunaTV `GET /api/douban/recommends?kind=&limit=&start=&category=<中文類型>&format=<tv 动画=电视剧>&region=&year=&platform=&sort=&label=`（實測 movie 六類型各 19 筆、tv 动画 20 筆、start=19/38/100 分頁正常）；`DoubanResponse.hasMore` 於 recommends 路徑以 `list.length>=15` 判定（19 筆不誤判到底），homeStore 優先採用。空結果不寫入 5 分鐘快取、空快取視為無快取重抓。
 - **空白畫面第二根因**：`app/index.tsx` fadeAnim 於 loading 時歸零、僅 contentData>0 才淡入，空結果時 emptyMessage 被 opacity 0 遮住。改為 !loading 即淡入；空結果明確顯示「此分類暫無內容」＋重試（手機 retryPill、TV StyledButton 焦點可達並接 nextFocusUp/Left）；container 過渡態（有 tags 無 tag）顯示 spinner 不閃空狀態。
-- **載入速度量測（同盤點）**：分類 API 本機直連 TTFB 多數 0.35–0.51s（首打 热门剧集 1.28s）、回應僅約 3KB，TTFB≈總時間＝時間花在 LunaTV 轉發豆瓣上游等待，非傳輸；recommends 路徑 0.38–1.40s。海報經 LunaTV image-proxy 本機 0.02–0.05s/張（約 17–33KB，偶見 2.07s 上游慢）；豆瓣圖床直連回 418（防盜鏈，App 走 proxy 正確）。公網路徑 <luna-host> 首頁 TTFB 0.16s（arm 上量測，API 需登入未量公網全程）。結論：loading 慢主要是豆瓣上游回應時間＋海報逐張載入，非 TV box RAM（v9 虛擬化已解渲染累積）。
+- **載入速度量測（同盤點）**：分類 API 本機直連 TTFB 多數 0.35–0.51s（首打 热门剧集 1.28s）、回應僅約 3KB，TTFB≈總時間＝時間花在 LunaTV 轉發豆瓣上游等待，非傳輸；recommends 路徑 0.38–1.40s。海報經 LunaTV image-proxy 本機 0.02–0.05s/張（約 17–33KB，偶見 2.07s 上游慢）；豆瓣圖床直連回 418（防盜鏈，App 走 proxy 正確）。公網路徑 <your-lunatv-domain> 首頁 TTFB 0.16s（arm 上量測，API 需登入未量公網全程）。結論：loading 慢主要是豆瓣上游回應時間＋海報逐張載入，非 TV box RAM（v9 虛擬化已解渲染累積）。
 - **版本 bump v10**：versionCode 10、設定頁「JOJO TV 改版 v10（基於 1.3.14）」，UI 無 v9 殘留。新增 `services/__tests__/apiDouban.test.ts`、擴充 homeStore 測試（路由/hasMore/空不快取）。
 - **未動**：play.tsx、LivePlayer、useTVRemoteHandler、直播、廣告過濾（預設關）、自動更新（關）；v8 預載/焦點、v9 windowing/memo 保留。
 - **APK 資訊**：監督者親自複跑 Jest 208/209（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors；Gradle assembleRelease BUILD SUCCESSFUL 4m42s。APK JOJO-TV-v10.apk 66,245,009 bytes、com.oriontv、versionCode 10、versionName 1.3.14、簽名 SHA-256 與 v9 相同（fac61745…）；已上傳 gdrive「TV APK」（rclone 遠端清單確認）+ download/ Tailscale http://<tailscale-ip>:8096/JOJO-TV-v10.apk（HEAD 200、Content-Length 相符）。備份 jojo-tv-v9-backup.patch（+untracked tar，改前）與 jojo-tv-v10.patch。待 JOJO 真機驗證：手機/TV 電影六類型與電視劇動畫有內容、空分類空狀態與重試、焦點/捲動迴歸。
@@ -1395,3 +1395,56 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 2. 確認先前「找不到源／顯示錯誤」的影片能更快顯示可用源，並持續背景合併其餘來源；全失敗時錯誤訊息能具體呈現原因且「重試」可重新觸發。
 3. 確認「失效」/「曾失敗」標籤的來源在詳情頁與換源彈窗皆仍可手動點擊切換；手機/平板版面與捲動無迴歸。
 4. 實機測試繁體片名或帶「第X季／（副標）」片名於詳情頁與搜尋頁是否能自動擴大搜尋並順利命中片源。
+
+## v27（2026-12-26，GitHub 同步建置）
+- GitHub commits `91b60ab`（AGC post-MBC limiter postGain 1:1 closed-loop、settings/home updates、versionCode 27）與 `59813fb`（Mid-Playback Stall Monitor：播放中卡住 10s nudge、18s 自動換源），共 16 檔，arm 工作區與 GitHub 逐檔一致。
+- 驗收：Jest 422/423（唯一既有 ThemedText 快照）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors、APK versionCode 27 同簽名 fac61745、Drive「TV APK」與 Tailscale 下載已確認。
+- 待真機驗證：AGC 廣告音量壓制、播放中卡頓自動換源、seek/設定頁捲動無迴歸。
+
+---
+
+## v28（2026-12-26，批次 0+1）原生 Media3 播放器 PoC＋雙引擎 VOD
+
+> 本輪僅修改程式碼、測試、overlay 與文件；**未建置 APK、未上傳、未推 GitHub、未 bump `versionCode`（維持 `27`）**。廣告過濾規則/預設（關）、自動更新（關）、舊版引擎 seek/焦點鏈與 `LivePlayer` 直播皆未更動。
+
+### 架構
+- **原生 Kotlin Overlay（Old Architecture 相容）**：`xml/java/com/oriontv/nativeplayer/`
+  - `NativePlayerController.kt`：以單一 `ExoPlayer` 實例於 Android Main Looper 管理播放（HLS `HlsMediaSource` + `DefaultMediaSourceFactory` + `DefaultHttpDataSource` 支援 custom headers / cross-protocol redirects + `SeekParameters.EXACT` + 倍速）。事件透過 `RCTDeviceEventEmitter` 派發：`OrionNativePlayerStatus`（`{state, positionMs, durationMs, isBuffering, isPlaying}`；`durationMs` 未知時明確回 `-1`）、`OrionNativePlayerError`（`{code, message, host}`；`host` 僅回 hostname、訊息脫敏不洩漏 URL/token）、`OrionNativePlayerEnded`。
+  - `NativePlayerView.kt`：`FrameLayout` 內包 `SurfaceView`，明確設定 `isFocusable=false` / `FOCUS_BLOCK_DESCENDANTS` / 不置頂不搶 TV 焦點，支援 `contain`/`cover`/`stretch` 與 `onLayout` 比例計算。
+  - `NativePlayerViewManager.kt`：`OrionNativePlayerView` ViewManager，`onDropViewInstance` 安全釋放對應 view 世代的播放器（防止舊頁晚到釋放新頁）。
+  - `NativePlayerModule.kt`：`OrionNativePlayer` 原生模組，提供 `load(url, options)` / `play()` / `pause()` / `seekTo(ms)` / `setRate(rate)` / `getStatus()` / `release()`。
+  - `NativePlayerPackage.kt`：以 per-`ReactApplicationContext` `WeakHashMap` 共用單一 `NativePlayerController`。
+- **Media3 版本與理由**：選用 **`androidx.media3:media3-exoplayer:1.4.1`** 與 **`androidx.media3:media3-exoplayer-hls:1.4.1`**。
+  - 與本專案 `compileSdk 34` / `targetSdk 34` / `minSdk 23` / `AGP 8.2.1` / `Kotlin 1.9.23` 完全相容。
+  - 使用 `androidx.media3.*` namespace，與 `expo-av` 的 `com.google.android.exoplayer:exoplayer:2.18.1` 無類別名稱衝突。
+  - 本批不新增 `media3-datasource-okhttp`（避免動到 RN 的 `okhttp 4.9.2` 依賴且本批不掛 `CompositeTrustManager`）。
+- **`scripts/copy-config.sh` 與 `xml/proguard-rules.pro`**：
+  - 明確路徑原子複製（`mktemp` + `mv -f`）與 symlink 拒絕檢查涵蓋 5 個 `.kt` 檔。
+  - 冪等 patch `MainApplication.kt`（註冊 `NativePlayerPackage()`）與 `android/app/build.gradle`（加入 Media3 1.4.1 依賴），並修正 `strip_code_comments` 誤把 `// ... '**/SCCS/**'` 內 `/*` 當成區塊註解的問題。
+  - ProGuard 加入 `-keep class com.oriontv.nativeplayer.** { *; }`。
+- **JS/TS 雙引擎整合**：
+  - `services/nativePlayer.ts`：完整型別 adapter、模組缺失時安全 fallback 報錯不 crash、`mapNativeStatusToAVStatus`（直接使用 Media3 真實 `durationMs`，未知留 `undefined`）、`createNativePlayerVideoHandle`（讓 `playerStore` 與 `StallMonitor` 共用操作介面）。
+  - `components/NativePlayerView.tsx`：安全封裝 `requireNativeComponent('OrionNativePlayerView')`，非 Android 或未註冊時退回空非聚焦 `<View>`。
+  - `services/storage.ts`、`stores/settingsStore.ts`：新增 `playbackEngine: 'legacy' | 'native'`，**預設 `'legacy'`**，點擊即持久化並於 `saveSettings()` 一併儲存。
+  - `components/settings/PlaybackEngineSection.tsx`、`utils/settingsFocus.ts`、`app/settings.tsx`：設定頁新增「播放引擎（實驗）：舊版引擎（預設）／原生引擎（實驗）」，接入 `settingsFocus` 顯式雙向焦點鏈與 `onFocus` 捲動（手機版亦支援分段切換）。
+  - `app/play.tsx`、`stores/playerStore.ts`：進播放頁即鎖定當次 `playbackEngine`（切換需重進播放頁生效）；`native` 模式僅套用點播 VOD，保留 watchdog、自動換源（上限 5）、續播位置、廣告過濾本機代理 URL、健康排序、`MidPlaybackStallMonitor`、seek 累積、Back 退出 loading；原生模式略過 `getDurationFromM3U8` 與廣告過濾 `statsDurationMs` 估算，完全依賴 Media3 真實時長；`legacy` 路徑與 `LivePlayer` 直播維持不變。
+
+### 已知限制（批次 0+1）
+- **原生引擎暫無音量增強／AGC**：本批不掛 `AudioVolumeModule` / `Visualizer AGC`，`PlayScreen` 於原生引擎模式下不呼叫 `acquireAudioVolumeSession` / `applyAudioVolumeMode`（留待批次 2）。
+- **原生引擎暫無自訂憑證（`CompositeTrustManager`）**：本批使用系統預設憑證 + `network_security_config.xml`（Certum / ISRG Root X1 已由 XML 信任），ffzy 類 SSL 客製 TrustManager 留待批次 2。
+- **需重進播放頁生效**：播放中修改引擎設定不影響當前播放頁。
+- **未編譯驗證 Kotlin**：依任務要求本輪未執行 Gradle `assembleRelease`（由監督者負責建置與 bump `versionCode`）。
+
+### 待真機驗證清單（v28）
+1. 設定頁 TV 方向鍵從「音量增強」往下經「播放引擎（實驗）」兩顆按鈕左右切換再到「遠端輸入」，上下反走無斷鏈且每次聚焦皆捲入可視範圍；手機版可正常切換並重開 App 維持選項。
+2. 維持預設「舊版引擎」播放點播／直播、seek、AGC、廣告過濾、換源與設定頁無迴歸。
+3. 切換為「原生引擎（實驗）」重進播放頁播 VOD（一般 m3u8 + 開啟廣告過濾本機代理 URL）：確認畫面正常顯示、控制列/彈窗覆蓋於 `SurfaceView` 上方不搶焦點、時間軸顯示真實時長。
+4. 原生引擎測試：連續快轉/快退精確 seek、倍速切換、續播位置、片尾自動下一集、斷線/失效源自動換源（上限 5）、Mid-Playback Stall Monitor 恢復、loading 期按返回退出、離開播放頁確認播放器釋放無背景殘音。
+5. 驗證批次 2 前原生引擎暫無 AGC／音量增強行為符合設定頁說明。
+
+### 監督者驗收（v28，2026-12-26）
+- versionCode bump 28（app.json/build.gradle/設定頁顯示/版號斷言同步），copy-config 連跑兩次冪等 versionCode=28。
+- Jest 431/432（唯一既有 ThemedText 快照，+9 新測試全過）、tsc 34 既有 0 新增、ESLint 改動檔 0 errors。
+- assembleRelease BUILD SUCCESSFUL 5m37s（Media3 1.4.1 Kotlin 編譯通過，PoC 編譯驗證成立）；JOJO-TV-v28.apk 66,907,215 bytes、com.oriontv、versionCode 28、簽名 fac61745 同 v27 可覆蓋安裝。
+- Drive「TV APK」上傳大小相符，Tailscale 下載 HEAD 200。備份 patch arm ~/oriontv-adfilter/jojo-tv-v28.patch。GitHub 未推，等 JOJO 批准。
+- 真機未驗證：切原生引擎播量子/seek/換源/Back、設定頁新列焦點鏈、舊引擎無迴歸。
