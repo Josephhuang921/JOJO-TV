@@ -29,6 +29,7 @@ import {
 import { useSettingsStore } from "@/stores/settingsStore";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import {
+  MidPlaybackStallMonitor,
   PLAYBACK_WATCHDOG_TIMEOUT_MS,
   PlaybackWatchdogController,
   resolvePlayBackAction,
@@ -562,6 +563,69 @@ function PlayScreenInner() {
       watchdogRef.current?.notifySeek(lastSeekTargetMs);
     }
   }, [seekSeq, lastSeekTargetMs]);
+
+  // Mid-playback stall recovery: when BOTH audio & video freeze after playback
+  // has started (e.g. CDN drop, discontinuity hang, or ExoPlayer clock stall),
+  // nudge once at 10s and auto-switch source preserving position at 18s.
+  useEffect(() => {
+    if (!hasStartedPlayback || playbackError) {
+      return;
+    }
+    const monitor = new MidPlaybackStallMonitor();
+    const intervalId = setInterval(() => {
+      const store = usePlayerStore.getState();
+      if (store.playbackError || store.isResolvingAdFilter || store.isLoading) {
+        monitor.reset();
+        return;
+      }
+      const st = store.status;
+      const isLoaded = Boolean(st?.isLoaded);
+      const positionMillis =
+        st?.isLoaded && typeof st.positionMillis === "number" ? st.positionMillis : null;
+      const shouldPlay = st?.isLoaded ? st.shouldPlay !== false : true;
+      const action = monitor.evaluate({
+        nowMs: Date.now(),
+        positionMillis,
+        isLoaded,
+        shouldPlay,
+        isSeeking: store.isSeeking,
+      });
+
+      if (action === "nudge") {
+        logger.warn("[STALL_MONITOR] Mid-playback stall detected (10s), nudging player");
+        Toast.show({
+          type: "info",
+          text1: "偵測到畫面卡住",
+          text2: "正在嘗試恢復播放…",
+          visibilityTime: 2500,
+        });
+        const player = videoRef.current;
+        if (player) {
+          if (positionMillis !== null && positionMillis >= 0 && typeof player.setPositionAsync === "function") {
+            player.setPositionAsync(positionMillis).catch(() => {});
+          }
+          player.playAsync?.().catch(() => {});
+        }
+      } else if (action === "switch_source") {
+        const failedUrl =
+          store.resolvedEpisodeUrl ||
+          store.episodes[store.currentEpisodeIndex]?.url ||
+          "";
+        if (failedUrl && useDetailStore.getState().detail) {
+          logger.warn("[STALL_MONITOR] Mid-playback stall persisted (18s), auto-switching source");
+          store.handleVideoError("network", failedUrl, "mid_playback_stall", {
+            attemptId: store.playbackAttemptId,
+            expectedUrl: failedUrl,
+          });
+        }
+      }
+    }, 2000);
+
+    return () => {
+      clearInterval(intervalId);
+      monitor.reset();
+    };
+  }, [hasStartedPlayback, playbackError, playbackAttemptId]);
 
   const handleRetryLoad = useCallback(() => {
     lastWatchdogKeyRef.current = null;

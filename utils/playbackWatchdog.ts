@@ -466,3 +466,87 @@ export class PlaybackWatchdogController {
     this.pausedDeferred = false;
   }
 }
+
+export const STALL_NUDGE_THRESHOLD_MS = 10_000;
+export const STALL_SWITCH_THRESHOLD_MS = 18_000;
+
+export type StallRecoveryAction = "none" | "nudge" | "switch_source";
+
+export interface StallCheckInput {
+  nowMs: number;
+  positionMillis: number | null;
+  isLoaded: boolean;
+  shouldPlay: boolean;
+  isSeeking: boolean;
+}
+
+/**
+ * Pure mid-playback stall detector for cases where BOTH audio and video freeze
+ * after initial playback has already started (e.g. CDN stall, HLS discontinuity hang,
+ * or ExoPlayer clock lockup).
+ *
+ * - Resets immediately whenever `positionMillis` advances.
+ * - Suspends tracking when the user explicitly pauses (`shouldPlay === false`) or seeks.
+ * - Emits `"nudge"` once after `nudgeThresholdMs` (default 10s) of no progress.
+ * - Emits `"switch_source"` once after `switchThresholdMs` (default 18s) if still frozen.
+ */
+export class MidPlaybackStallMonitor {
+  private lastPositionMillis: number | null = null;
+  private lastProgressAtMs: number | null = null;
+  private stage: "ok" | "nudged" | "switched" = "ok";
+  private readonly nudgeThresholdMs: number;
+  private readonly switchThresholdMs: number;
+
+  constructor(
+    options: { nudgeThresholdMs?: number; switchThresholdMs?: number } = {}
+  ) {
+    this.nudgeThresholdMs = options.nudgeThresholdMs ?? STALL_NUDGE_THRESHOLD_MS;
+    this.switchThresholdMs = options.switchThresholdMs ?? STALL_SWITCH_THRESHOLD_MS;
+  }
+
+  public reset(): void {
+    this.lastPositionMillis = null;
+    this.lastProgressAtMs = null;
+    this.stage = "ok";
+  }
+
+  public evaluate(input: StallCheckInput): StallRecoveryAction {
+    const { nowMs, positionMillis, isLoaded, shouldPlay, isSeeking } = input;
+
+    // Explicit pause, seek, or unloaded state suspends stall timer without false firing.
+    if (!isLoaded || !shouldPlay || isSeeking || positionMillis === null || !Number.isFinite(positionMillis)) {
+      this.lastProgressAtMs = null;
+      this.stage = "ok";
+      if (positionMillis !== null && Number.isFinite(positionMillis)) {
+        this.lastPositionMillis = positionMillis;
+      }
+      return "none";
+    }
+
+    if (this.lastPositionMillis === null || this.lastProgressAtMs === null) {
+      this.lastPositionMillis = positionMillis;
+      this.lastProgressAtMs = nowMs;
+      this.stage = "ok";
+      return "none";
+    }
+
+    // Any forward position movement clears the stall state immediately.
+    if (positionMillis > this.lastPositionMillis) {
+      this.lastPositionMillis = positionMillis;
+      this.lastProgressAtMs = nowMs;
+      this.stage = "ok";
+      return "none";
+    }
+
+    const stalledMs = nowMs - this.lastProgressAtMs;
+    if (this.stage === "ok" && stalledMs >= this.nudgeThresholdMs) {
+      this.stage = "nudged";
+      return "nudge";
+    }
+    if (this.stage === "nudged" && stalledMs >= this.switchThresholdMs) {
+      this.stage = "switched";
+      return "switch_source";
+    }
+    return "none";
+  }
+}

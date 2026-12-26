@@ -1,7 +1,10 @@
 import {
   MAX_AUTO_SOURCE_SWITCHES,
+  MidPlaybackStallMonitor,
   PLAYBACK_WATCHDOG_TIMEOUT_MS,
   PlaybackWatchdogController,
+  STALL_NUDGE_THRESHOLD_MS,
+  STALL_SWITCH_THRESHOLD_MS,
   WATCHDOG_TIMEOUT_ERROR_MESSAGE,
   createInitialWatchdogState,
   evaluatePlaybackStatus,
@@ -527,6 +530,56 @@ describe("playbackWatchdog", () => {
           autoSourceSwitchCount: 0,
         })
       ).toBe(false);
+    });
+  });
+
+  describe("MidPlaybackStallMonitor", () => {
+    it("emits nudge once at 10s stall and switch_source once at 18s stall", () => {
+      const monitor = new MidPlaybackStallMonitor();
+      expect(
+        monitor.evaluate({ nowMs: 1_000, positionMillis: 30_000, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("none");
+      expect(
+        monitor.evaluate({ nowMs: 1_000 + STALL_NUDGE_THRESHOLD_MS - 1, positionMillis: 30_000, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("none");
+      expect(
+        monitor.evaluate({ nowMs: 1_000 + STALL_NUDGE_THRESHOLD_MS, positionMillis: 30_000, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("nudge");
+      // Does not spam nudge again
+      expect(
+        monitor.evaluate({ nowMs: 1_000 + STALL_NUDGE_THRESHOLD_MS + 2_000, positionMillis: 30_000, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("none");
+      expect(
+        monitor.evaluate({ nowMs: 1_000 + STALL_SWITCH_THRESHOLD_MS, positionMillis: 30_000, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("switch_source");
+      // Does not spam switch_source again
+      expect(
+        monitor.evaluate({ nowMs: 1_000 + STALL_SWITCH_THRESHOLD_MS + 5_000, positionMillis: 30_000, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("none");
+    });
+
+    it("resets immediately when position advances or user pauses/seeks", () => {
+      const monitor = new MidPlaybackStallMonitor();
+      monitor.evaluate({ nowMs: 0, positionMillis: 10_000, isLoaded: true, shouldPlay: true, isSeeking: false });
+      expect(
+        monitor.evaluate({ nowMs: STALL_NUDGE_THRESHOLD_MS, positionMillis: 10_000, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("nudge");
+
+      // Playback advances -> clears stall state
+      expect(
+        monitor.evaluate({ nowMs: STALL_NUDGE_THRESHOLD_MS + 500, positionMillis: 10_500, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("none");
+
+      // User pauses for a long time -> never triggers stall
+      expect(
+        monitor.evaluate({ nowMs: 100_000, positionMillis: 10_500, isLoaded: true, shouldPlay: false, isSeeking: false })
+      ).toBe("none");
+      expect(
+        monitor.evaluate({ nowMs: 101_000, positionMillis: 10_500, isLoaded: true, shouldPlay: true, isSeeking: false })
+      ).toBe("none");
+      expect(
+        monitor.evaluate({ nowMs: 101_000 + STALL_NUDGE_THRESHOLD_MS, positionMillis: 10_500, isLoaded: true, shouldPlay: true, isSeeking: true })
+      ).toBe("none");
     });
   });
 });
