@@ -10,6 +10,7 @@ jest.mock("react-native", () => ({
 
 import { NativeModules, Platform } from "react-native";
 import {
+  formatNativeTrustCallSummary,
   getTrustDiagnostics,
   runTrustDiagnosticsSuite,
   selfCheckFfzyTlsNative,
@@ -105,5 +106,21 @@ describe("trustDiagnostics v22", () => {
     (Platform as any).OS = "ios";
     expect(await selfCheckFfzyTlsNative()).toContain("non-android");
     expect(await getTrustDiagnostics()).toContain("non-android");
+  });
+
+  it("formats native engine TrustManager call counts accurately", () => {
+    expect(
+      formatNativeTrustCallSummary(
+        "enabled=true;calls=7(2a=0,s=1,e=0,x=6);nativeTls=4(ok=3,fail=1,init=1);lastHost=vip.ffzy-online2.com"
+      )
+    ).toBe("原生引擎 TrustManager 呼叫計數：總計 7 次｜原生 TLS 4（成功 3／失敗 1／init 1）");
+
+    expect(formatNativeTrustCallSummary("enabled=true;calls=2(2a=0,s=1,e=0,x=1)")).toBe(
+      "原生引擎 TrustManager 呼叫計數：總計 2 次（原生 TLS 未回報）"
+    );
+
+    expect(formatNativeTrustCallSummary("enabled=false;bridge=missing")).toBe(
+      "原生引擎 TrustManager 呼叫計數：尚無資料"
+    );
   });
 });

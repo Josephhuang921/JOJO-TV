@@ -30,7 +30,7 @@ describe("API.deleteSearchHistory A4", () => {
 
     expect(global.fetch).toHaveBeenCalledWith(
       `http://example.local/api/searchhistory?keyword=${encodeURIComponent("星際 效應&test=1")}`,
-      { method: "DELETE" }
+      expect.objectContaining({ method: "DELETE", signal: expect.any(AbortSignal) })
     );
   });
 
@@ -38,8 +38,9 @@ describe("API.deleteSearchHistory A4", () => {
     const client = new API("http://example.local");
     await client.deleteSearchHistory();
 
-    expect(global.fetch).toHaveBeenCalledWith("http://example.local/api/searchhistory", {
-      method: "DELETE",
-    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      "http://example.local/api/searchhistory",
+      expect.objectContaining({ method: "DELETE", signal: expect.any(AbortSignal) })
+    );
   });
 });

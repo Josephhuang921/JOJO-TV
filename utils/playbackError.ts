@@ -23,6 +23,7 @@ export const MAX_ERROR_CAUSE_DEPTH = 8;
 export const ALL_SOURCES_FAILED_MESSAGE = "所有來源都無法播放，請手動選源或返回";
 
 const SSL_KEYWORDS = [
+  "SSL_TRUST_ANCHOR",
   "SSLHandshakeException",
   "CertPathValidatorException",
   "Trust anchor",

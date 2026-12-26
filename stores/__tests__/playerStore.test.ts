@@ -63,6 +63,7 @@ import { adFilterService } from "@/services/adFilterService";
 import { recordSourceFailure, recordSourceSuccess } from "@/services/sourceHealth";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { AppErrorLogManager } from "@/utils/errorLog";
+import * as m3u8Module from "@/services/m3u8";
 import { MAX_AUTO_SOURCE_SWITCHES } from "@/utils/playbackWatchdog";
 import { ALL_SOURCES_FAILED_MESSAGE } from "@/utils/playbackError";
 import useDetailStore from "../detailStore";
@@ -1246,6 +1247,183 @@ describe("playerStore A1 & A2", () => {
       await usePlayerStore.getState().togglePlayPause();
       expect(pauseAsync).not.toHaveBeenCalled();
       expect(playAsync).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("v37: absolute seekTo and relative seek interoperability", () => {
+    it("seekTo jumps directly to target position, updates seek state, clamps bounds, and debounces save", async () => {
+      const setPositionAsync = jest.fn(async () => undefined);
+      const getStatusAsync = jest.fn(async () =>
+        makeLoadedStatus({ positionMillis: 10000, durationMillis: 120000 })
+      );
+      useDetailStore.setState({ detail: sampleDetail });
+      usePlayerStore.setState({
+        episodes: sampleDetail.episodes.map((url, i) => ({ url, title: `第 ${i + 1} 集` })),
+        currentEpisodeIndex: 0,
+        playbackAttemptId: 90,
+        status: makeLoadedStatus({ positionMillis: 10000, durationMillis: 120000 }),
+        isSeeking: false,
+        seekSeq: 0,
+        lastSeekTargetMs: 0,
+        estimatedDurationMillis: 0,
+        videoRef: { current: { getStatusAsync, setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState().seekTo(54000);
+      expect(setPositionAsync).toHaveBeenCalledWith(54000);
+      expect(usePlayerStore.getState().isSeeking).toBe(true);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(54000);
+      expect(usePlayerStore.getState().seekPosition).toBeCloseTo(54000 / 120000, 4);
+      expect(usePlayerStore.getState().seekSeq).toBe(1);
+
+      // Clamp above duration and below 0
+      await usePlayerStore.getState().seekTo(999999);
+      expect(setPositionAsync).toHaveBeenLastCalledWith(120000);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(120000);
+      expect(usePlayerStore.getState().seekPosition).toBe(1);
+
+      await usePlayerStore.getState().seekTo(-5000);
+      expect(setPositionAsync).toHaveBeenLastCalledWith(0);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(0);
+      expect(usePlayerStore.getState().seekPosition).toBe(0);
+
+      // Debounced save fires with latest target (0s)
+      jest.advanceTimersByTime(1500);
+      expect(PlayRecordManager.save).toHaveBeenLastCalledWith(
+        sampleDetail.source,
+        sampleDetail.id.toString(),
+        expect.objectContaining({ index: 1, play_time: 0, total_time: 120 })
+      );
+    });
+
+    it("seekTo falls back to estimatedDurationMillis when real duration is 0", async () => {
+      const setPositionAsync = jest.fn(async () => undefined);
+      usePlayerStore.setState({
+        status: makeLoadedStatus({ positionMillis: 5000, durationMillis: 0 }),
+        estimatedDurationMillis: 200000,
+        isSeeking: false,
+        videoRef: { current: { setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState().seekTo(250000);
+      expect(setPositionAsync).toHaveBeenCalledWith(200000);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(200000);
+      expect(usePlayerStore.getState().seekPosition).toBe(1);
+    });
+
+    it("seekTo ignores non-finite targets and does not pollute state on setPositionAsync failure", async () => {
+      const setPositionAsync = jest.fn(async () => {
+        throw new Error("seek_err");
+      });
+      usePlayerStore.setState({
+        status: makeLoadedStatus({ positionMillis: 20000, durationMillis: 120000 }),
+        isSeeking: false,
+        seekPosition: 0.1,
+        seekSeq: 3,
+        lastSeekTargetMs: 12000,
+        videoRef: { current: { setPositionAsync } } as any,
+      });
+
+      await usePlayerStore.getState().seekTo(Number.NaN);
+      expect(setPositionAsync).not.toHaveBeenCalled();
+
+      await usePlayerStore.getState().seekTo(60000);
+      expect(setPositionAsync).toHaveBeenCalledWith(60000);
+      expect(Toast.show).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "error", text1: "跳轉失敗" })
+      );
+      expect(usePlayerStore.getState().isSeeking).toBe(false);
+      expect(usePlayerStore.getState().seekPosition).toBe(0.1);
+      expect(usePlayerStore.getState().seekSeq).toBe(3);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(12000);
+    });
+
+    it("seekTo overrides cumulative seek target, and subsequent relative seek accumulates from seekTo target", async () => {
+      const setPositionAsync = jest.fn(async () => undefined);
+      usePlayerStore.setState({
+        status: makeLoadedStatus({ positionMillis: 10000, durationMillis: 200000 }),
+        isSeeking: false,
+        lastSeekTargetMs: 0,
+        videoRef: { current: { setPositionAsync } } as any,
+      });
+
+      // Relative seek first: 10s + 30s = 40s
+      await usePlayerStore.getState().seek(30000);
+      expect(setPositionAsync).toHaveBeenLastCalledWith(40000);
+
+      // Absolute seekTo overrides cumulative base (50s, not 40s + 50s)
+      await usePlayerStore.getState().seekTo(50000);
+      expect(setPositionAsync).toHaveBeenLastCalledWith(50000);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(50000);
+
+      // Subsequent relative -10s accumulates from 50s -> 40s
+      await usePlayerStore.getState().seek(-10000);
+      expect(setPositionAsync).toHaveBeenLastCalledWith(40000);
+      expect(usePlayerStore.getState().lastSeekTargetMs).toBe(40000);
+    });
+
+    it("seekTo aborts if playbackAttemptId changes while awaiting getStatusAsync", async () => {
+      let resolveStatus!: (val: any) => void;
+      const setPositionAsync = jest.fn(async () => undefined);
+      const getStatusAsync = jest.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveStatus = resolve;
+          })
+      );
+      usePlayerStore.setState({
+        status: null,
+        playbackAttemptId: 91,
+        isSeeking: false,
+        videoRef: { current: { getStatusAsync, setPositionAsync } } as any,
+      });
+
+      const pending = usePlayerStore.getState().seekTo(40000);
+      usePlayerStore.setState({ playbackAttemptId: 92 });
+      resolveStatus(makeLoadedStatus({ positionMillis: 10000, durationMillis: 120000 }));
+      await pending;
+
+      expect(setPositionAsync).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("v34 playback catch diagnostics", () => {
+    it("records duration_estimate error to AppErrorLogManager when getDurationFromM3U8 rejects without altering playback URL", async () => {
+      const durationSpy = jest
+        .spyOn(m3u8Module, "getDurationFromM3U8")
+        .mockRejectedValueOnce(new Error("m3u8 duration failed https://cdn.example.com/ep1.m3u8?token=SECRET"));
+      const recordSpy = jest.spyOn(AppErrorLogManager, "record").mockResolvedValueOnce({
+        timestamp: 1,
+        type: "playback",
+        message: "m3u8 duration failed [host:cdn.example.com]",
+      });
+
+      try {
+        usePlayerStore.setState({ playbackAttemptId: 77, resolvedEpisodeUrl: null, playbackError: null });
+        await usePlayerStore.getState()._resolveEpisodeUrl(0, [
+          { url: "https://cdn.example.com/ep1.m3u8?token=SECRET", title: "第 1 集" },
+        ]);
+        // Flush rejected promise microtask
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(usePlayerStore.getState().resolvedEpisodeUrl).toBe(
+          "https://cdn.example.com/ep1.m3u8?token=SECRET"
+        );
+        expect(usePlayerStore.getState().playbackError).toBeNull();
+        expect(recordSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "playback",
+            page: "play",
+            stage: "duration_estimate",
+            errorType: "duration_estimate",
+            rawUrl: "https://cdn.example.com/ep1.m3u8?token=SECRET",
+          })
+        );
+      } finally {
+        durationSpy.mockRestore();
+        recordSpy.mockRestore();
+      }
     });
   });
 });

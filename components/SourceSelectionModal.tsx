@@ -6,6 +6,7 @@ import useDetailStore, { getSourceFailureStatus } from "@/stores/detailStore";
 import usePlayerStore from "@/stores/playerStore";
 import { Colors } from "@/constants/Colors";
 import { TvSafeArea, useTvLayout } from "@/components/TvSafeArea";
+import { useResponsiveLayout } from "@/hooks/useResponsiveLayout";
 import { getSourceAdFilterBadge } from "@/utils/sourceAdFilter";
 import Logger from '@/utils/Logger';
 
@@ -23,6 +24,8 @@ export const SourceSelectionModal: React.FC = () => {
   const failedSources = useDetailStore((s) => s.failedSources);
   const failedSourceDetails = useDetailStore((s) => s.failedSourceDetails);
   const { margins, typography, spacing } = useTvLayout();
+  const { deviceType, isPortrait, screenWidth } = useResponsiveLayout();
+  const isMobile = deviceType === "mobile";
 
   const onSelectSource = (index: number) => {
     const newDetail = searchResults[index];
@@ -68,9 +71,11 @@ export const SourceSelectionModal: React.FC = () => {
     setShowSourceModal(false);
   };
 
-  const maxWidth = Math.min(380, Math.max(260, Math.round(margins.contentWidth * 0.32)));
+  const maxWidth = isMobile
+    ? Math.min(380, Math.max(260, Math.round(screenWidth * (isPortrait ? 0.8 : 0.5))))
+    : Math.min(380, Math.max(260, Math.round(margins.contentWidth * 0.32)));
   const maxHeight = Math.round(margins.contentHeight * 0.92);
-  const pad = Math.min(20, spacing.modalPadding);
+  const pad = isMobile ? 12 : Math.min(20, spacing.modalPadding);
   const itemGap = 10;
   const cellWidth = Math.max(180, maxWidth - pad * 2 - 12);
 
@@ -220,6 +225,7 @@ const styles = StyleSheet.create({
   modalTitle: {
     color: "#FFFFFF",
     fontWeight: "700",
+    flexShrink: 1,
   },
   closeButton: {
     paddingHorizontal: 14,

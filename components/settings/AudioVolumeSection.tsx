@@ -30,6 +30,10 @@ const AUDIO_VOLUME_OPTIONS: AudioVolumeOption[] = [
     label: "標準（約 +16dB）",
   },
   {
+    value: "balanced",
+    label: "夜間／平衡",
+  },
+  {
     value: "strong",
     label: "強（約 +20dB）",
   },

@@ -17,6 +17,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.hls.HlsMediaSource
@@ -28,8 +29,22 @@ import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.oriontv.network.CompositeTrustManager
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import java.io.IOException
 import java.lang.ref.WeakReference
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.security.cert.CertPathValidatorException
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLHandshakeException
 
 /**
  * Coordinates the single active Media3 ExoPlayer instance for NativePlayerModule
@@ -37,9 +52,10 @@ import java.util.Locale
  *
  * All ExoPlayer calls are marshaled strictly onto the Android main Looper.
  *
- * Batch 0+1 scope:
- * - No CompositeTrustManager / custom SSL wiring (uses platform default + network_security_config).
- * - No AudioVolume / AGC effect attachment.
+ * Batch 2A (v32):
+ * - Optional OkHttpDataSource wired to CompositeTrustManager (controlled by USE_OKHTTP_DATASOURCE).
+ * - Uses OkHttp default HostnameVerifier; never trusts arbitrary certificates.
+ * - Exposes activeAudioSessionId for AudioVolumeModule / AGC (since v31).
  */
 @OptIn(UnstableApi::class)
 class NativePlayerController(
@@ -57,6 +73,7 @@ class NativePlayerController(
   private var hasError: Boolean = false
   private var statusTickerActive: Boolean = false
   private var isReleasedOrDestroyed: Boolean = false
+  private var lastEmittedAudioSessionId: Int = 0
 
   private val statusTickerRunnable = object : Runnable {
     override fun run() {
@@ -109,10 +126,14 @@ class NativePlayerController(
       )
     }
 
+    override fun onAudioSessionIdChanged(audioSessionId: Int) {
+      syncAudioSessionId(audioSessionId, emit = true)
+    }
+
     override fun onPlayerError(error: PlaybackException) {
       hasError = true
       stopStatusTicker()
-      val code = error.errorCodeName
+      val code = if (isTlsTrustError(error)) CODE_SSL_TRUST_ANCHOR else error.errorCodeName
       val sanitizedMessage = buildSanitizedErrorMessage(error)
       val host = currentHost
       Log.w(TAG, "Playback error code=$code host=$host msg=$sanitizedMessage")
@@ -210,12 +231,21 @@ class NativePlayerController(
           bindSurfaceView(exo, surface)
         }
 
-        val httpFactory = DefaultHttpDataSource.Factory()
-          .setAllowCrossProtocolRedirects(true)
-          .setConnectTimeoutMs(DEFAULT_TIMEOUT_MS)
-          .setReadTimeoutMs(DEFAULT_TIMEOUT_MS)
-        if (headers.isNotEmpty()) {
-          httpFactory.setDefaultRequestProperties(headers)
+        val httpFactory: HttpDataSource.Factory = if (USE_OKHTTP_DATASOURCE) {
+          val okHttpFactory = OkHttpDataSource.Factory(getOrCreateOkHttpClient(reactContext))
+          if (headers.isNotEmpty()) {
+            okHttpFactory.setDefaultRequestProperties(headers)
+          }
+          okHttpFactory
+        } else {
+          val defaultHttpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(DEFAULT_TIMEOUT_MS)
+            .setReadTimeoutMs(DEFAULT_TIMEOUT_MS)
+          if (headers.isNotEmpty()) {
+            defaultHttpFactory.setDefaultRequestProperties(headers)
+          }
+          defaultHttpFactory
         }
         val dataSourceFactory = DefaultDataSource.Factory(reactContext, httpFactory)
 
@@ -238,15 +268,17 @@ class NativePlayerController(
         exo.setMediaSource(mediaSource, if (startPositionMs > 0L) startPositionMs else C.TIME_UNSET)
         exo.playWhenReady = autoplay
         exo.prepare()
+        syncAudioSessionId(exo.audioSessionId, emit = true)
 
         startStatusTicker()
         emitStatusEvent()
         promise.resolve(null)
       } catch (t: Throwable) {
         hasError = true
+        val code = if (isTlsTrustError(t)) CODE_SSL_TRUST_ANCHOR else "LOAD_EXCEPTION"
         val message = sanitizeErrorText(t.message ?: t.javaClass.simpleName)
         val payload = Arguments.createMap().apply {
-          putString("code", "LOAD_EXCEPTION")
+          putString("code", code)
           putString("message", message)
           putString("host", currentHost)
         }
@@ -368,7 +400,25 @@ class NativePlayerController(
     exo.setSeekParameters(SeekParameters.EXACT)
     exo.addListener(playerListener)
     player = exo
+    syncAudioSessionId(exo.audioSessionId, emit = false)
     return exo
+  }
+
+  private fun syncAudioSessionId(rawSessionId: Int, emit: Boolean) {
+    val normalized = if (rawSessionId > 0) rawSessionId else 0
+    val prevActive = activeAudioSessionId
+    activeAudioSessionId = normalized
+    if (normalized == 0) {
+      lastEmittedAudioSessionId = 0
+      return
+    }
+    if (emit && (normalized != lastEmittedAudioSessionId || normalized != prevActive)) {
+      lastEmittedAudioSessionId = normalized
+      val payload = Arguments.createMap().apply {
+        putInt("audioSessionId", normalized)
+      }
+      emitEvent(EVENT_AUDIO_SESSION, payload)
+    }
   }
 
   private fun bindSurfaceView(exo: ExoPlayer, surfaceView: SurfaceView) {
@@ -383,6 +433,8 @@ class NativePlayerController(
     stopStatusTicker()
     val exo = player
     player = null
+    activeAudioSessionId = 0
+    lastEmittedAudioSessionId = 0
     currentUrl = null
     currentHost = ""
     hasBeenReady = false
@@ -505,9 +557,10 @@ class NativePlayerController(
     val parts = mutableListOf<String>()
     error.errorCodeName.takeIf { it.isNotBlank() }?.let { parts.add(it) }
 
+    val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
     var cursor: Throwable? = error
     var depth = 0
-    while (cursor != null && depth < 6) {
+    while (cursor != null && depth < MAX_ERROR_CAUSE_DEPTH && seen.add(cursor)) {
       if (cursor is HttpDataSource.InvalidResponseCodeException) {
         val httpTag = "HTTP response code ${cursor.responseCode}"
         if (parts.none { it.contains(httpTag) }) {
@@ -571,16 +624,87 @@ class NativePlayerController(
 
   companion object {
     private const val TAG = "OrionNativePlayer"
+    // Single switch to revert Media3 HTTP stack back to DefaultHttpDataSource without UI changes.
+    private const val USE_OKHTTP_DATASOURCE = true
+    private const val CODE_SSL_TRUST_ANCHOR = "SSL_TRUST_ANCHOR"
+    @Volatile var activeAudioSessionId: Int = 0
+    @Volatile private var sharedOkHttpClient: OkHttpClient? = null
     const val EVENT_STATUS = "OrionNativePlayerStatus"
     const val EVENT_ERROR = "OrionNativePlayerError"
     const val EVENT_ENDED = "OrionNativePlayerEnded"
+    const val EVENT_AUDIO_SESSION = "OrionNativePlayerAudioSession"
     private const val STATUS_UPDATE_INTERVAL_MS = 500L
     private const val DEFAULT_TIMEOUT_MS = 15_000
+    private const val MAX_ERROR_CAUSE_DEPTH = 8
     private const val MAX_ERROR_MESSAGE_LENGTH = 300
     private val URL_REGEX = Regex("https?://[^\\s\"'<>)]+", RegexOption.IGNORE_CASE)
     private val SENSITIVE_PARAM_REGEX = Regex(
       "(^|[?&\\s,;('\"])(token|access_token|sign|sig|signature|auth|auth_key|key|secret|password|exp|expire|expires|cookie|sid)=([^&\\s\"'<>),;]+)",
       RegexOption.IGNORE_CASE
     )
+
+    private fun getOrCreateOkHttpClient(context: ReactApplicationContext): OkHttpClient {
+      sharedOkHttpClient?.let { return it }
+      return synchronized(this) {
+        sharedOkHttpClient ?: run {
+          val trustManager = CompositeTrustManager.getOrCreate(context)
+          val sslSocketFactory = CompositeTrustManager.createSslSocketFactory(trustManager)
+          CompositeTrustManager.recordNativeOkHttpInit()
+          // Uses OkHttp's default HostnameVerifier; never trusts arbitrary certificates.
+          OkHttpClient.Builder()
+            .connectTimeout(DEFAULT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(DEFAULT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .sslSocketFactory(sslSocketFactory, trustManager)
+            .eventListenerFactory {
+              object : EventListener() {
+                override fun secureConnectStart(call: Call) {
+                  CompositeTrustManager.recordNativeTlsStart()
+                }
+
+                override fun secureConnectEnd(call: Call, handshake: Handshake?) {
+                  CompositeTrustManager.recordNativeTlsOk()
+                }
+
+                override fun connectFailed(
+                  call: Call,
+                  inetSocketAddress: InetSocketAddress,
+                  proxy: Proxy,
+                  protocol: Protocol?,
+                  ioe: IOException
+                ) {
+                  if (isTlsTrustError(ioe)) {
+                    CompositeTrustManager.recordNativeTlsFail()
+                  }
+                }
+              }
+            }
+            .build()
+            .also { sharedOkHttpClient = it }
+        }
+      }
+    }
+
+    private fun isTlsTrustError(error: Throwable): Boolean {
+      val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+      var cursor: Throwable? = error
+      var depth = 0
+      while (cursor != null && depth < MAX_ERROR_CAUSE_DEPTH && seen.add(cursor)) {
+        if (cursor is SSLHandshakeException || cursor is CertPathValidatorException) {
+          return true
+        }
+        val className = cursor.javaClass.name
+        if (
+          className.contains("SSLHandshakeException") ||
+          className.contains("CertPathValidatorException")
+        ) {
+          return true
+        }
+        cursor = cursor.cause
+        depth += 1
+      }
+      return false
+    }
   }
 }

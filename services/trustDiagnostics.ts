@@ -60,6 +60,25 @@ export async function selfCheckFfzyTls(): Promise<string> {
 }
 
 /**
+ * Format a concise line summarizing CompositeTrustManager and native Media3 OkHttp TLS counters.
+ */
+export function formatNativeTrustCallSummary(diagnostics: string): string {
+  const callsMatch = diagnostics.match(/(?:^|;)calls=(\d+)/);
+  const nativeMatch = diagnostics.match(
+    /(?:^|;)nativeTls=(\d+)\(ok=(\d+),fail=(\d+),init=(\d+)\)/
+  );
+  if (!callsMatch && !nativeMatch) {
+    return "原生引擎 TrustManager 呼叫計數：尚無資料";
+  }
+  const totalCalls = callsMatch ? callsMatch[1] : "?";
+  if (!nativeMatch) {
+    return `原生引擎 TrustManager 呼叫計數：總計 ${totalCalls} 次（原生 TLS 未回報）`;
+  }
+  const [, tlsStart, tlsOk, tlsFail, okHttpInit] = nativeMatch;
+  return `原生引擎 TrustManager 呼叫計數：總計 ${totalCalls} 次｜原生 TLS ${tlsStart}（成功 ${tlsOk}／失敗 ${tlsFail}／init ${okHttpInit}）`;
+}
+
+/**
  * Run JS fetch and native TLS self-checks first, then read CompositeTrustManager
  * diagnostics so counters and lastFailure reflect both completed checks.
  */

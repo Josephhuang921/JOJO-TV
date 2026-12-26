@@ -1448,3 +1448,165 @@ yarn jest services/__tests__/m3u8AdFilter.test.ts services/__tests__/adFilterSer
 - assembleRelease BUILD SUCCESSFUL 5m37s（Media3 1.4.1 Kotlin 編譯通過，PoC 編譯驗證成立）；JOJO-TV-v28.apk 66,907,215 bytes、com.oriontv、versionCode 28、簽名 fac61745 同 v27 可覆蓋安裝。
 - Drive「TV APK」上傳大小相符，Tailscale 下載 HEAD 200。備份 patch arm ~/oriontv-adfilter/jojo-tv-v28.patch。GitHub 未推，等 JOJO 批准。
 - 真機未驗證：切原生引擎播量子/seek/換源/Back、設定頁新列焦點鏈、舊引擎無迴歸。
+
+---
+
+## v29（2026-12-26，GitHub 同步建置）
+- GitHub commit `4603a710`「JOJO TV v29: explicit isUserPaused stall monitor (+1.5s nudge), AppState background-only pause, darker controls scrim, cleanup empty files, versionCode 29」，共 10 檔（+32/−15）：刪除空檔 `0.05`/`0.15`/`1.0`，`app.json`/`app/settings.tsx`/`components/settings/UpdateSection.tsx`/版號斷言測試 bump v29，`app/play.tsx`、`stores/playerStore.ts`、`components/PlayerControls.tsx` 行為改動。arm 工作區與 GitHub 逐檔一致（8 個修改檔 sha256 全 SAME），未重複推送 GitHub。agy headless 權限被拒，docs 由 Muse 補。
+- 改什麼：卡頓監控改以顯式 `isUserPaused` 判斷是否應播放（使用者暫停時不誤觸 nudge/換源），nudge 前進 +1.5 秒；AppState 僅在進入 background 時暫停並存進度（inactive 不暫停）；播放控制列 scrim 加深提升可讀性。
+- 為什麼：v27 Mid-Playback Stall Monitor 需區分使用者主動暫停與真卡頓，避免暫停/切背景時誤判換源。
+- 驗收（Muse 親自複跑）：copy-config 連跑兩次冪等 versionCode=29；Jest 431/432（唯一既有 ThemedText 快照）；tsc 34 既有 0 新增；ESLint 改動檔 0 errors；assembleRelease BUILD SUCCESSFUL；JOJO-TV-v29.apk 66,907,190 bytes、com.oriontv、versionCode 29、簽名 fac61745 同 v28 可覆蓋安裝；Drive「TV APK」上傳大小相符；備份 patch arm ~/oriontv-adfilter/jojo-tv-v29.patch。
+- 待真機驗證：暫停超過 18 秒不觸發卡頓 nudge/自動換源；切到背景暫停、回前景不誤換源；真卡頓 10s nudge/18s 換源仍正常；控制列 scrim 文字可讀；seek、設定頁捲動、雙引擎預設 legacy 無迴歸。未宣稱真機通過。
+
+---
+
+## v30（2026-12-26，取消卡住／逾時自動換源）
+- **改什麼**：
+  - `app/play.tsx`：移除 `MidPlaybackStallMonitor`（播放中 10s 誤判 nudge +1.5s 與 18s 自動換源）及 unused import。
+  - `app/play.tsx`：移除 `watchdog_timeout` 的 `shouldAutoSwitchOnWatchdogTimeout` 自動換源分支，改為顯示錯誤（`setPlaybackError`）讓使用者手動重試或選源。
+  - `app.json`、`app/settings.tsx`、`components/settings/UpdateSection.tsx`、`stores/__tests__/v4FocusAndStability.test.ts`、`stores/__tests__/v5RefStabilityAndRename.test.ts`：版號升至 **v30（`versionCode: 30`）**。
+- **為什麼**：JOJO 回報並附 TV 截圖（`ffzy` 15.5s、`dyttzy` 17.6s `watchdog_timeout`），沒卡住或稍慢時也被誤判自動換源，造成很大困擾。
+- **驗收**：`yarn prebuild` + `yarn copy-config` 連跑兩次冪等（`versionCode=30`）；Jest 相關測試全過；ESLint 改動檔 0 errors。
+- **待真機驗證**：
+  - 播放較慢或短暫頓挫的來源（如 `ffzy`、`dyttzy`）時不再自動換源，不會誤跳「偵測到畫面卡住」。
+  - `watchdog_timeout` 若真的發生會停在錯誤畫面供手動重試／手動換源，按 Back 可退出。
+  - 預設舊引擎、seek、設定頁捲動、廣告過濾（失敗 fallback 原網址）皆無迴歸。
+
+---
+
+## v31（2026-12-26，全 App 統一音量均衡＋夜間/平衡模式＋lunatv-adproxy 規則升級）
+- **改什麼**：
+  - **原生 Media3 引擎接入 AudioVolume/AGC**：`NativePlayerController.kt` 暴露 `activeAudioSessionId`（建立 ExoPlayer 時更新、釋放時歸零）；`AudioVolumeModule.kt` 的 `findPlayerAudioSessionIdOnUiThread()` 優先讀取 `NativePlayerController.activeAudioSessionId`，再退回掃描 expo-av `VideoView`；`app/play.tsx` 移除 `if (isNativeEngine) return;` 限制，使**舊版引擎 VOD + 原生 Media3 VOD + 直播 `LivePlayer`** 全 App 共用同一套音量均衡。
+  - **新增「夜間／平衡」模式（`balanced`）**：同步更新 `services/audioVolume.ts`、`services/agcController.ts`、`AgcController.kt`、`AudioVolumeModule.kt`、`components/settings/AudioVolumeSection.tsx`（目標 RMS `-16 dB`、MBC 門檻 `-42 dB`、壓縮比 `18:1`、Attack `2 ms`、Release `600 ms`、Limiter `-4.0 dB`），並微調 AGC 爆音反應速度（`ATTACK_STEP_MAX_DB` `1.5 -> 2.0`）與換源收斂速度（`SOURCE_CHANGE_RECOVERY_STEP_DB` `0.10 -> 0.25`）。
+  - **VPS 伺服器端去廣告代理升級（`~/lunatv-adproxy/server.py`）**：補齊 Rule 4（重複短段，去 query/fragment 比對）與 Rule 5（廣告路徑關鍵字，低於 20% 安全閘門），並在刪除 discontinuity 區塊時一併移除過期的 `#EXT-X-DISCONTINUITY-SEQUENCE`；合成測試 3/3 廣告段正確移除且服務重啟 `/health` 200。
+  - **版號**：升至 **v31（`versionCode: 31`）**。
+- **為什麼**：JOJO 回報希望統一整個 App 音量不要忽大忽小，並一次落地建議的廣告過濾改進方案。
+- **驗收**：`yarn prebuild` + 連跑兩次 `yarn copy-config` 冪等（`versionCode=31`）；Jest 與 ESLint 驗證；`lunatv-adproxy` 合成自測通過。
+- **待真機驗證**：
+  - 舊版引擎 VOD、原生 Media3 VOD、直播 `LivePlayer` 切換時皆套用同一套音量均衡，無背景爆音或靜音卡死。
+  - 設定頁「音量增強」出現「夜間／平衡」選項，TV 方向鍵左右焦點鏈與手機分段切換正常。
+  - `balanced` 模式下對白音量穩定、突發廣告/爆音可快速壓制。
+  - 若使用 VPS `lunatv-adproxy`（port 3003），驗證 Rule 4/5 過濾與不影響正片播放。
+
+---
+
+## v32（2026-12-26，批次 2A）原生 Media3 引擎接入 CompositeTrustManager（ffzy 憑證）
+
+- **改什麼**：
+  - `scripts/copy-config.sh`：冪等 patch `android/app/build.gradle` 加入 `implementation("androidx.media3:media3-datasource-okhttp:1.4.1")` 並加入驗證斷言。
+  - `xml/proguard-rules.pro`：補上 `-keep class com.oriontv.network.** { *; }`（保留既有 `CompositeTrustManager` 規則）。
+  - `xml/java/com/oriontv/network/CompositeTrustManager.kt`：新增 `nativeOkHttpInitCount`、`nativeTlsStartCount`、`nativeTlsOkCount`、`nativeTlsFailCount` 四組 `AtomicInteger` 與對應 `@JvmStatic` 記錄方法，於 `getDiagnostics()` 追加 `;nativeTls=...(ok=...,fail=...,init=...)`（既有欄位完全保留）。
+  - `xml/java/com/oriontv/nativeplayer/NativePlayerController.kt`：
+    - 新增單一開關常數 `USE_OKHTTP_DATASOURCE = true`（不進設定頁 UI；改回 `false` 即退回 `DefaultHttpDataSource`）。
+    - 以 `CompositeTrustManager.getOrCreate(reactContext)` 建立單例 `OkHttpClient`（connect/read timeout 沿用 `DEFAULT_TIMEOUT_MS`、`followRedirects(true)`、`followSslRedirects(true)`、使用 OkHttp 預設 `HostnameVerifier`，絕不 trust-all），並透過被動 `EventListener` 記錄原生 TLS 握手次數/成敗。
+    - `load()` 改以 `OkHttpDataSource.Factory(client).setDefaultRequestProperties(headers)` 取代 `DefaultHttpDataSource.Factory`，其餘 `DefaultDataSource` / `HlsMediaSource` / `DefaultMediaSourceFactory` 組裝、`releaseForView` 世代 guard、`activeAudioSessionId` 與 status 事件格式（不加 `uri`）全部維持不變。
+    - `onPlayerError()`（與 `load()` catch）檢查 cause chain（含循環防護與深度上限 8），若含 `SSLHandshakeException` 或 `CertPathValidatorException`，錯誤碼回 `SSL_TRUST_ANCHOR`；訊息脫敏、host 只回 hostname；**不新增自動換源**。
+  - `utils/playbackError.ts`、`services/nativePlayer.ts`：`SSL_KEYWORDS` 加入 `"SSL_TRUST_ANCHOR"`；`normalizeNativePlayerError` 追加 `sanitizePlaybackErrorDetail` 雙層脫敏，確保錯誤訊息不含完整 URL/token。
+  - `services/trustDiagnostics.ts`、`components/settings/TrustDiagnosticsSection.tsx`：新增 `formatNativeTrustCallSummary()`，於設定頁憑證診斷區塊補一行非聚焦文字顯示 TrustManager 總呼叫次數與原生 TLS 握手計數（不動焦點鏈）。
+  - 測試更新：`scripts/__tests__/copyConfig.test.ts`、`utils/__tests__/playbackError.test.ts`、`services/__tests__/nativePlayer.test.ts`、`services/__tests__/trustDiagnostics.test.ts`、`stores/__tests__/v4FocusAndStability.test.ts`、`stores/__tests__/v5RefStabilityAndRename.test.ts`。
+  - 版號：`app.json`、`android/app/build.gradle`、`app/settings.tsx`、`components/settings/UpdateSection.tsx` bump 至 **v32（`versionCode: 32`）**；預設播放引擎維持 `legacy`。
+- **為什麼**：批次 2A（規格 `~/batch2-spec-20261226.md` §2）。原原生 Media3 路徑使用 `DefaultHttpDataSource`，無法注入自訂 `SSLSocketFactory`/`TrustManager`，在信任庫缺根之 Android TV 機上盒播放非凡（ffzy）會遇 `Trust anchor not found`。
+- **驗收**：
+  - `scripts/copy-config.sh` 連跑兩次冪等通過（首跑 `media3(patched)`、次跑 `media3(skip)`、`versionCode=32`，管理檔 `diff -ru` 為空）。
+  - Jest 全跑：**434 / 435 passed**（40 / 41 suites；唯一失敗為既有 `components/__tests__/ThemedText-test.tsx` 快照 `#11181C` vs `#ECEDEE`）。
+  - TypeScript（`tsc --noEmit`）：**34 個既有錯誤，0 新增**。
+  - ESLint（全部 12 個改動 JS/TS/TSX 檔）：**0 errors**（7 個既有 `import/first` warnings，位於 `jest.mock` 後）。
+  - `assembleRelease`：`BUILD SUCCESSFUL in 5m 25s`；APK `android/app/build/outputs/apk/release/app-release.apk`（`66,914,313` bytes）、套件名 `com.oriontv`、`versionCode='32'`、`versionName='1.3.14'`、`application-label:'JOJO TV'`、簽名 SHA-256 `fac61745dc0903786fb9ede62a962b399f7348f0bb6f899b8332667591033b9c`（與 v31 完全相同）。
+  - 未上傳 Google Drive、未推送 GitHub、預設播放引擎維持 `legacy`。
+- **待真機驗證**：
+  - 切換至「原生引擎（實驗）」重進播放頁，播放非凡（ffzy）原本 `Trust anchor` 失敗的集數，確認能否正常播放或正確分類為 `SSL_TRUST_ANCHOR`（無 URL/token 洩漏、無自動換源）。
+  - 進入設定頁「憑證信任診斷（ffzy）」，確認新增的「原生引擎 TrustManager 呼叫計數」一行有正確顯示且播放後數字增加。
+  - 確認引入 `media3-datasource-okhttp:1.4.1`（可能升級 OkHttp 依賴）後，RN 網路（LunaTV API 搜尋／詳情／海報圖片）與舊版引擎 `legacy` 播放皆無迴歸。
+  - 確認一般 HTTPS m3u8、本機廣告過濾代理 URL、帶 custom headers 來源於原生引擎可正常播放。
+
+---
+
+## v33（2026-12-26，批次 2B）AGC 原生路徑時序／rebind／釋放與 balanced 參數一致性補強
+
+- **改什麼**：
+  - **session 時序與換源 rebind（原生 Media3）**：
+    - `xml/java/com/oriontv/nativeplayer/NativePlayerController.kt`：新增 `EVENT_AUDIO_SESSION = "OrionNativePlayerAudioSession"` 與 `syncAudioSessionId(rawSessionId, emit)`；覆寫 `Player.Listener.onAudioSessionIdChanged(audioSessionId)` 並在 `load()` 的 `exo.prepare()` 後同步與發出事件（僅 session > 0 且變更時派發，不改動 `EVENT_STATUS` 結構亦不加 `uri`）；`ensurePlayer()` 初始化同步 `activeAudioSessionId`，`releaseInternal()` 同步歸零 `activeAudioSessionId` 與 `lastEmittedAudioSessionId`。
+    - `services/nativePlayer.ts`：新增 `NATIVE_PLAYER_EVENT_AUDIO_SESSION` 與 `nativePlayer.onAudioSessionChanged(listener)`（僅接收正整數 sessionId，缺模組安全 no-op）。
+    - `app/play.tsx`：原生引擎掛載期間延後非 `"off"` 的初始套用至 `nativePlayer.load()` 完成後，避免先綁定全域 session 0；`load()` 成功後立即呼叫 `applyNativeAudioVolume("native_load", true, playbackAttemptId)`，若結果仍含 `@global` 則排程一次 `400ms` 延遲重試；訂閱 `onAudioSessionChanged` 取消重試並立即 rebind；元件卸載／換嘗試／清理時取消重試計時器並阻擋 stale callback。
+  - **release 與 session 切換 guard**：
+    - `xml/java/com/oriontv/audiovolume/AudioVolumeModule.kt`：於 `applyActiveParamsLocked` 捕捉 `prevSessionId` 並記錄 `Session transition $prevSessionId -> $safeSessionId`；確認並註明永遠先 `stopAgcLocked()` 釋放舊 Visualizer／執行緒、再 `releaseEffectsLocked()` 停用並釋放舊 `DynamicsProcessing` / `LoudnessEnhancer`，最後才綁新 session（避免殘留舊效果與雙重增益）；既有 `commandSeq` / `agcGeneration` / `releaseInternal()` 歸零保護完整保留。
+  - **修復 `balanced` 模式參數漂移（Kotlin↔TS 單一來源防線）**：
+    - `xml/java/com/oriontv/audiovolume/AgcController.kt`：修正原本共用全域常數 `MBC_KNEE_WIDTH_DB = 10.0` 與 `LIMITER_THRESHOLD_DB = -3.5` 導致 `balanced` 模式漂移的 bug，改為依模式分派並新增 `STANDARD_*` / `BALANCED_*` / `STRONG_*` 常數（`balanced`: `mbcKneeWidthDb = 12.0`、`limiterThresholdDb = -4.0`），`estimateEffectiveRatio()` 改讀實例欄位。
+    - `services/audioVolume.ts`：註解補上 `BALANCED_PARAMS`。
+  - **測試補強**：
+    - `services/__tests__/audioVolume.test.ts`：補 `AUDIO_VOLUME_PARAMS.balanced` 與 `AUDIO_AGC_PARAMS.balanced` 斷言；新增 TS↔Kotlin 參數漂移防護測試（解析 `AudioVolumeModule.kt` 與 `AgcController.kt` 比對三模式全部參數）；新增 `PlayScreen`／`NativePlayerController`／`AudioVolumeModule` session 時序、rebind 與釋放 guard 靜態契約測試。
+    - `services/__tests__/agcController.test.ts`：單一真相來源檢查涵蓋 `"balanced"`，並新增 `balanced` 模式閉迴路模擬測試。
+    - `services/__tests__/nativePlayer.test.ts`：補 `onAudioSessionChanged` 合法/非法值過濾與缺模組防護測試。
+  - **版號與斷言同步**：`app.json`、`android/app/build.gradle`、`app/settings.tsx`、`components/settings/UpdateSection.tsx`、`stores/__tests__/v4FocusAndStability.test.ts`、`stores/__tests__/v5RefStabilityAndRename.test.ts` bump 至 **v33（`versionCode: 33`）**。預設播放引擎維持 `legacy`，未重做 AGC 架構、未採 Media3 `AudioProcessor`、未疊加 `LoudnessEnhancer`。
+- **為什麼**：批次 2B（規格 `~/batch2-spec-20261226.md` §3）。審查發現原生引擎在 `PlayScreen` 掛載時先於 `ensurePlayer()` 套用音量效果且 `load()` 後未 rebind，導致原生路徑停留在 session 0（`dynamics@global|agc-unavailable`）；同時 `AgcController.kt` 的 `balanced` 模式 `mbcKneeWidthDb`（10 vs 12）與 `limiterThresholdDb`（-3.5 vs -4.0）與 TS 端漂移。
+- **驗收**：
+  - `scripts/copy-config.sh` 連跑兩次冪等通過（`versionCode=33`，第二次全 `skip`，`xml/java/...` 與 `android/app/src/main/java/...` `diff -u` 為空）。
+  - Jest 全跑：**437 / 438 passed**（40 / 41 suites；唯一失敗為既有 `components/__tests__/ThemedText-test.tsx` 快照 `#11181C` vs `#ECEDEE`）。
+  - TypeScript（`tsc --noEmit`）：**34 個既有錯誤，0 新增**。
+  - ESLint（全部 10 個改動 JS/TS/TSX 檔）：**0 errors**（5 個既有 `import/first` warnings，位於 `jest.mock` 後）。
+  - `assembleRelease`：`BUILD SUCCESSFUL in 6m 20s`；APK `android/app/build/outputs/apk/release/app-release.apk`（`66,916,434` bytes）、套件名 `com.oriontv`、`versionCode='33'`、`versionName='1.3.14'`、`application-label:'JOJO TV'`、簽名 SHA-256 `fac61745dc0903786fb9ede62a962b399f7348f0bb6f899b8332667591033b9c`（與 v32 完全相同）。
+  - 未上傳 Google Drive、未推送 GitHub；預設播放引擎維持 `legacy`。
+- **待真機驗證**：
+  - 原生引擎播量子廣告段音量壓制是否確實掛到播放器真 session（設定頁顯示 `dynamics+agc@session`）且壓制生效。
+  - 對白是否穩定不忽大忽小、換源/換集後無爆音或靜音卡死。
+  - 拒絕 `RECORD_AUDIO` 權限時靜態壓縮是否仍作用（`dynamics@session|agc-denied`）。
+  - `balanced` 夜間／平衡模式實際聽感與夜間抑揚效果；切回舊引擎與直播 session 切換無異常。
+  - 離開播放頁後 AGC 不再作用於其他 App 音訊。
+
+---
+
+## v35（2026-12-26）手機版詳情頁選集上移與空集數狀態
+
+- **改什麼**：
+  - `app/detail.tsx`：
+    - 複查手機版渲染分支（`ResponsiveNavigation` → `MobileTabContainer` → `ResponsiveHeader` → `ScrollView` → `MobileEpisodePill`），確認無條件渲染阻擋、高度裁切或顏色問題；另補 `Array.isArray(detail?.episodes)` 防呆，避免異常來源回傳非陣列時崩潰。
+    - 手機版將「選集」區塊移至播放按鈕正下方（簡介與播放源之前），保留 `>30` 集自動分組與 `MobileEpisodePill` 行為；播放源區塊保留在選集之後。
+    - 手機版當 `episodes` 為空（`0` 集）時顯示明確空狀態卡片「此來源暫無集數，請換播放源或重試」，並提供「重試」按鈕呼叫既有 `handleRetry`（有 `q` 時顯示）。
+    - TV 與平板分支完全未動。
+  - `app/__tests__/detailMobile.test.tsx`（新增）：驗證手機版區塊順序（播放鈕 → 選集 → 簡介 → 播放源）、點擊選集跳播放頁、`>30` 集分組切換、空集數空狀態與重試呼叫、非陣列 `episodes` 防呆。
+  - `app.json`、`app/settings.tsx`、`components/settings/UpdateSection.tsx`、`stores/__tests__/v4FocusAndStability.test.ts`、`stores/__tests__/v5RefStabilityAndRename.test.ts`：版號 bump 至 **v35（`versionCode: 35`）**；未手改 `android/app/build.gradle`。
+- **為什麼**：JOJO 回報手機版詳情頁看不到集數列表可選、也沒有其他選項。實查選集排在簡介與播放源之後（ScrollView 最底端），且空集數時僅顯示空標題「選集（0 集）」。
+- **驗收**（Muse 親自複跑）：yarn prebuild＋copy-config 連跑兩次冪等 versionCode=35；Jest 454/455（唯一既有 ThemedText 快照）；tsc 34 既有 0 新增；ESLint 改動檔 0 errors；assembleRelease BUILD SUCCESSFUL 8m14s；JOJO-TV-v35.apk 66,928,774 bytes、com.oriontv、versionCode 35、簽名 fac61745 同 v34 可覆蓋安裝；Drive「TV APK」上傳大小相符；備份 patch arm ~/oriontv-adfilter/jojo-tv-v35.patch。未推 GitHub，等 JOJO 批准。
+- **待真機驗證**：
+  - 手機版進入詳情頁第一屏即可看到「選集」與集數按鈕，超過 30 集可橫向切換分組。
+  - 手機版遇到無集數來源時顯示「此來源暫無集數，請換播放源或重試」與重試鈕，下方仍可切換播放源。
+  - 監督者執行 `yarn prebuild`（同步 `android/app/build.gradle` `versionCode 35`）與 `assembleRelease` 後驗證覆蓋安裝及 TV/平板詳情頁無迴歸。
+
+---
+
+## v36（2026-12-26）手機/平板播放器自訂控制列：選集/換源入口＋沉浸
+
+- **改什麼**：
+  - 根因：`app/play.tsx` 非 TV 分支不渲染 `PlayerControls`，且 `hooks/useVideoHandlers.ts` 非 TV 用 expo-av `useNativeControls:true`，手機只有原生控制列（快退/暫停/快進/進度/全螢幕），無選集/換源/倍速入口；原生 Media3 引擎手機更無控制列。
+  - `useNativeControls` 全裝置關閉；非 TV 分支改渲染自訂 `PlayerControls`（與 TV 同元件，compact 版面 9 鈕手機橫向單列），點畫面切換顯示/隱藏、按鈕點擊不被外層吞掉；播放中 4 秒自動隱藏，暫停或任一 modal 開啟不隱藏、關閉後重新計時；TV 焦點鏈與 `useTVRemoteHandler` 未動。
+  - `EpisodeSelectionModal` 手機適配（欄數/高度依方向與螢幕、分組橫向捲動、>30 集分組、目前集高亮、點選切換該集）；`SourceSelectionModal` 手機寬度小修。Back 先關面板（既有 `resolvePlayBackAction`，新增手機路徑測試）。
+  - 沉浸：播放頁非 TV 掛 expo-status-bar `<StatusBar hidden />`；`scripts/copy-config.sh` 冪等 patch `styles.xml` 的 `statusBarColor`/`navigationBarColor` 為 `#000000` 修底部白條（系統手勢橫條前景色視 OEM/Android 版本）。
+  - 版號 bump v36（app.json/settings/UpdateSection/斷言測試；build.gradle 經 copy-config 同步）。
+- **為什麼**：JOJO 手機播放中截圖回報沒看到選集，控制列無選集入口，底部另有白條未沉浸。
+- **驗收**（agy Helium 寫、Muse 親自複跑）：copy-config 連跑兩次冪等 versionCode=36；Jest 463/464（唯一既有 ThemedText 快照，新增 playMobile 測試）；tsc 34 既有 0 新增；ESLint 改動檔 0 errors；assembleRelease BUILD SUCCESSFUL 6m5s；JOJO-TV-v36.apk 66,932,288 bytes、com.oriontv、versionCode 36、簽名 fac61745 同 v35 可覆蓋安裝；Drive「TV APK」上傳大小相符；備份 arm ~/oriontv-adfilter/jojo-tv-v36.patch（play/PlayerControls diff）＋ backups/v36-changed-files.tgz（改動檔全份）。未推 GitHub，等 JOJO 批准。
+- **待真機驗證**：
+  - 手機點畫面顯示控制列，選集/換源/倍速可點，選集面板分組/高亮/切集正常（舊引擎與原生引擎皆測）。
+  - 播放中 4 秒自動隱藏、暫停不隱藏、面板開啟不隱藏、Back 先關面板。
+  - 狀態列隱藏/離開恢復、底部白條消失。
+  - TV 控制列/焦點鏈/seek/設定捲動無迴歸。未宣稱真機通過。
+
+---
+
+## v37（2026-12-26）進度條拖曳 seek＋-10 秒按鈕＋播放頁真沉浸（底部白條）
+
+- **改什麼**：
+  - 根因 1（進度條不能拖）：`components/PlayerControls.tsx` 的 `PlayerProgressSection` 進度條只有顯示，`progressBarTouchable` 是無 `onPress`/responder 的 `Pressable`。
+  - 根因 2（無 -10 秒）：控制列只有 -30/+30，`stores/playerStore.ts` 只有相對 `seek(delta)`。
+  - 根因 3（底部白條）：`app/play.tsx` 非 TV 只掛 expo-status-bar `<StatusBar hidden />`（只藏狀態列、不藏導航列）；`styles.xml` AppTheme parent 為 `Theme.AppCompat.Light.NoActionBar` 且無 `windowLightNavigationBar` 等設定，v36 的黑底 `navigationBarColor` 被 Light 主題/系統對比覆蓋，白條即未隱藏的 navigation bar 手勢區。
+  - 拖曳 seek：非 TV 進度條加 `PanResponder`（44dp 熱區、視覺條維持 6px），點按跳轉、拖動即時顯示「拖曳至 mm:ss / 總長」亮綠放大文字與放大 thumb、放開才跳轉一次，terminate 取消不 seek；拖動中 status 不拉回顯示、控制列不被 4 秒 auto-hide 藏掉（store 新增 primitive `isScrubbing`，`app/play.tsx` timer 感知）；duration 未知（real 與 estimated 皆 0）不可拖且呈淡化。TV 進度條維持 `focusable={false}` 無 PanResponder，遙控左右/快轉 seek 不迴歸。座標換算抽 `utils/progressScrub.ts` 純函數。
+  - store 新增絕對 `seekTo(positionMs)`，與相對 `seek(delta)` 共用抽出的 `performPlayerSeek` 核心（累積 seek、fresh `getStatusAsync`、estimated duration fallback、attempt guard、延遲存檔 snapshot guard、失敗 Toast 不污染 state 全保留）；雙引擎皆經 `videoRef` adapter `setPositionAsync`，legacy 與 native Media3 共用。seekTo 在累積中以絕對目標覆蓋，之後相對 seek 從新目標累積。
+  - -10 秒按鈕：`RotateCcw` icon，順序片頭/-30秒/-10秒/播放/+30秒/下集/片尾/分隔線/選集/倍速/換源共 10 鈕，disabled 同 `canSeek`、走 `seek(-10000)` 累積路徑，未加 +10 秒；三裝置縮緊 minWidth/gap/padding（手機橫向單列 nowrap、TV compact minWidth 56），`MediaButton` label 加 `numberOfLines={1}`。
+  - 真沉浸：新增原生模組 `xml/java/com/oriontv/immersive/`（`OrionImmersive`，Android 11+ `WindowInsetsControllerCompat` hide systemBars＋transient swipe、舊版 immersive sticky flags；離開恢復 show＋黑底＋light bars=false＋關 contrast 強制），`services/immersive.ts` wrapper 缺模組安全 no-op；`app/play.tsx` 非 TV 掛載 enter/卸載 exit（涵蓋載入/錯誤分支，TV 不呼叫）。`scripts/copy-config.sh` 冪等落地模組＋MainApplication 註冊＋proguard keep，並 patch styles.xml AppTheme 補 `windowLightStatusBar=false`、`windowLightNavigationBar=false`（targetApi 27）、`navigationBarDividerColor=#000000`（28）、`enforceNavigationBarContrast=false`（29）與驗證斷言。
+  - 版號 bump v37（app.json/settings/UpdateSection/斷言測試；build.gradle 經 copy-config 同步）。
+- **為什麼**：JOJO 手機 v36 播放截圖回報綠線進度條不能滑動拖到想要的時間、沒有往前 10 秒選項，截圖底部白條仍在。
+- **驗收**（agy Helium 寫、Muse 親自審 diff 並複跑）：copy-config 連跑兩次冪等 versionCode=37（全 skip）；Jest 482/483（唯一既有 ThemedText 快照，新增 progressScrub/immersive/seekTo/拖曳/-10秒 測試）；tsc 34 既有 0 新增；ESLint 改動檔 0 errors（19 既有 import/first warnings）；assembleRelease BUILD SUCCESSFUL 5m9s（Kotlin 與 styles 資源編譯通過）；JOJO-TV-v37.apk 66,935,789 bytes、com.oriontv、versionCode 37、簽名 fac61745 同 v36 可覆蓋安裝；Drive「TV APK」上傳大小相符（66,935,789）；Tailscale http://<tailscale-ip>:8096/JOJO-TV-v37.apk HEAD 200 Content-Length 相符；備份 arm ~/oriontv-adfilter/jojo-tv-v37.patch＋backups/v37-changed-files.tgz。未推 GitHub，等 JOJO 批准。
+- **待真機驗證**：
+  - 手機/平板進度條點按跳轉、拖動顯示目標時間、放開跳轉、不被點畫面切換吞掉、拖超過 4 秒控制列不隱藏、中斷手勢不誤跳；雙引擎（legacy/native）皆測。
+  - -10秒 按鈕與連按 -10/-30/+30 累積；手機橫向 10 鈕單列不溢出、標籤不截斷。
+  - 播放頁（含載入/錯誤）底部白條消失、邊緣滑動暫時顯示系統列；離開播放頁系統列恢復黑底淺色手勢條。
+  - TV 控制列 10 鈕排版/焦點鏈、遙控左右與快轉鍵 seek、設定捲動無迴歸。未宣稱真機通過。

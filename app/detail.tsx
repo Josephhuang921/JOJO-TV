@@ -218,16 +218,17 @@ function DetailScreenInner() {
   const posterUri = detail?.poster?.trim() || "";
   const isPosterFailed = Boolean(posterUri && failedPosterUri === posterUri);
 
+  const totalEpisodes = Array.isArray(detail?.episodes) ? detail.episodes.length : 0;
+
   const lastWatchedEpisodeIndex =
     detail &&
     playRecord &&
     typeof playRecord.index === "number" &&
     playRecord.index >= 1 &&
-    playRecord.index <= detail.episodes.length
+    playRecord.index <= totalEpisodes
       ? playRecord.index - 1
       : null;
 
-  const totalEpisodes = detail?.episodes.length ?? 0;
   const episodeGroupCount = Math.max(1, Math.ceil(totalEpisodes / DETAIL_EPISODE_GROUP_SIZE));
   const clampedEpisodeGroup = Math.min(selectedEpisodeGroup, episodeGroupCount - 1);
   const groupStartIndex = clampedEpisodeGroup * DETAIL_EPISODE_GROUP_SIZE;
@@ -804,8 +805,9 @@ function DetailScreenInner() {
           </View>
 
           {/* 全寬藍色 pill 播放按鈕 */}
-          {detail.episodes.length > 0 && (
+          {totalEpisodes > 0 && (
             <TouchableOpacity
+              testID="mobile-play-button"
               style={mobileDetailStyles.playButton}
               activeOpacity={0.82}
               onPress={() =>
@@ -824,9 +826,84 @@ function DetailScreenInner() {
             </TouchableOpacity>
           )}
 
+          {/* 選集 Pill Chips（置於播放鈕正下方，超過 30 集自動分組 + memo 化按鈕） */}
+          <View testID="mobile-episodes-section" style={mobileDetailStyles.section}>
+            <Text style={mobileDetailStyles.sectionHeader}>
+              選集（{totalEpisodes} 集）
+            </Text>
+            {totalEpisodes === 0 ? (
+              <View testID="mobile-empty-episodes" style={mobileDetailStyles.emptyEpisodesCard}>
+                <Text style={mobileDetailStyles.emptyEpisodesText}>
+                  此來源暫無集數，請換播放源或重試
+                </Text>
+                {q ? (
+                  <TouchableOpacity
+                    testID="mobile-empty-episodes-retry"
+                    style={mobileDetailStyles.emptyRetryButton}
+                    activeOpacity={0.8}
+                    onPress={handleRetry}
+                    accessibilityRole="button"
+                    accessibilityLabel="重試載入集數"
+                  >
+                    <Text style={mobileDetailStyles.emptyRetryButtonText}>重試</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            ) : (
+              <>
+                {episodeGroupCount > 1 && (
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    contentContainerStyle={mobileDetailStyles.episodeGroupRow}
+                  >
+                    {Array.from({ length: episodeGroupCount }, (_, gIdx) => {
+                      const start = gIdx * DETAIL_EPISODE_GROUP_SIZE + 1;
+                      const end = Math.min((gIdx + 1) * DETAIL_EPISODE_GROUP_SIZE, totalEpisodes);
+                      const isActiveGroup = clampedEpisodeGroup === gIdx;
+                      return (
+                        <TouchableOpacity
+                          key={`mob-ep-group-${gIdx}`}
+                          style={[
+                            mobileDetailStyles.episodeGroupPill,
+                            isActiveGroup && mobileDetailStyles.episodeGroupPillSelected,
+                          ]}
+                          onPress={() => setSelectedEpisodeGroup(gIdx)}
+                          activeOpacity={0.75}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: isActiveGroup }}
+                        >
+                          <Text
+                            style={[
+                              mobileDetailStyles.episodeGroupPillText,
+                              isActiveGroup && mobileDetailStyles.episodeGroupPillTextSelected,
+                            ]}
+                          >
+                            {start}-{end}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </ScrollView>
+                )}
+                <View style={mobileDetailStyles.episodeGrid}>
+                  {visibleEpisodeIndices.map((index) => (
+                    <MobileEpisodePill
+                      key={index}
+                      index={index}
+                      isLastWatched={lastWatchedEpisodeIndex === index}
+                      resumePositionMs={resumePositionMs}
+                      onPlay={handlePlay}
+                    />
+                  ))}
+                </View>
+              </>
+            )}
+          </View>
+
           {/* 簡介 */}
           {detail.desc ? (
-            <View style={mobileDetailStyles.section}>
+            <View testID="mobile-description-section" style={mobileDetailStyles.section}>
               <Text style={mobileDetailStyles.sectionHeader}>簡介</Text>
               <View style={mobileDetailStyles.groupedCard}>
                 <Text style={mobileDetailStyles.description}>{detail.desc}</Text>
@@ -835,7 +912,7 @@ function DetailScreenInner() {
           ) : null}
 
           {/* 播放源（iOS Grouped List） */}
-          <View style={mobileDetailStyles.section}>
+          <View testID="mobile-sources-section" style={mobileDetailStyles.section}>
             <View style={mobileDetailStyles.sectionHeaderRow}>
               <Text style={mobileDetailStyles.sectionHeader}>
                 播放源（{searchResults.length}）
@@ -914,59 +991,6 @@ function DetailScreenInner() {
                   </View>
                 );
               })}
-            </View>
-          </View>
-
-          {/* 選集 Pill Chips（超過 30 集自動分組 + memo 化按鈕） */}
-          <View style={mobileDetailStyles.section}>
-            <Text style={mobileDetailStyles.sectionHeader}>
-              選集（{detail.episodes.length} 集）
-            </Text>
-            {episodeGroupCount > 1 && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={mobileDetailStyles.episodeGroupRow}
-              >
-                {Array.from({ length: episodeGroupCount }, (_, gIdx) => {
-                  const start = gIdx * DETAIL_EPISODE_GROUP_SIZE + 1;
-                  const end = Math.min((gIdx + 1) * DETAIL_EPISODE_GROUP_SIZE, totalEpisodes);
-                  const isActiveGroup = clampedEpisodeGroup === gIdx;
-                  return (
-                    <TouchableOpacity
-                      key={`mob-ep-group-${gIdx}`}
-                      style={[
-                        mobileDetailStyles.episodeGroupPill,
-                        isActiveGroup && mobileDetailStyles.episodeGroupPillSelected,
-                      ]}
-                      onPress={() => setSelectedEpisodeGroup(gIdx)}
-                      activeOpacity={0.75}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: isActiveGroup }}
-                    >
-                      <Text
-                        style={[
-                          mobileDetailStyles.episodeGroupPillText,
-                          isActiveGroup && mobileDetailStyles.episodeGroupPillTextSelected,
-                        ]}
-                      >
-                        {start}-{end}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-            )}
-            <View style={mobileDetailStyles.episodeGrid}>
-              {visibleEpisodeIndices.map((index) => (
-                <MobileEpisodePill
-                  key={index}
-                  index={index}
-                  isLastWatched={lastWatchedEpisodeIndex === index}
-                  resumePositionMs={resumePositionMs}
-                  onPlay={handlePlay}
-                />
-              ))}
             </View>
           </View>
         </ScrollView>
@@ -1564,6 +1588,34 @@ const mobileDetailStyles = StyleSheet.create({
     backgroundColor: IOSTheme.colors.groupedBackground,
     borderRadius: IOSTheme.radii.group,
     overflow: "hidden",
+  },
+  emptyEpisodesCard: {
+    backgroundColor: IOSTheme.colors.groupedBackground,
+    borderRadius: IOSTheme.radii.group,
+    paddingHorizontal: 16,
+    paddingVertical: 18,
+    alignItems: "center",
+    gap: 12,
+  },
+  emptyEpisodesText: {
+    color: IOSTheme.colors.secondaryLabel,
+    fontSize: IOSTheme.typography.subhead.fontSize,
+    lineHeight: 20,
+    textAlign: "center",
+  },
+  emptyRetryButton: {
+    minWidth: 108,
+    height: 40,
+    paddingHorizontal: 20,
+    borderRadius: IOSTheme.radii.pill,
+    backgroundColor: IOSTheme.colors.accent,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  emptyRetryButtonText: {
+    color: IOSTheme.colors.label,
+    fontSize: IOSTheme.typography.subhead.fontSize,
+    fontWeight: "600",
   },
   description: {
     color: IOSTheme.colors.secondaryLabel,

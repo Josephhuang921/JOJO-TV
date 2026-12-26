@@ -62,20 +62,21 @@ function runMbcConstantContent(
 describe("AgcController (closed-loop MBC+Limiter static model simulation, 50ms tick)", () => {
   it("exposes single-source-of-truth AGC & MBC parameters matching AUDIO_VOLUME_PARAMS", () => {
     expect(AUDIO_AGC_PARAMS.standard.targetRmsDb).toBe(-16);
+    expect(AUDIO_AGC_PARAMS.balanced.targetRmsDb).toBe(-16);
     expect(AUDIO_AGC_PARAMS.strong.targetRmsDb).toBe(-13);
 
-    for (const mode of ["standard", "strong"] as const) {
+    for (const mode of ["standard", "balanced", "strong"] as const) {
       const agcP = AUDIO_AGC_PARAMS[mode];
       const volP = AUDIO_VOLUME_PARAMS[mode];
       expect(agcP.deadbandDb).toBe(1.0);
-      expect(agcP.attackStepMaxDb).toBe(1.5);
+      expect(agcP.attackStepMaxDb).toBe(2.0);
       expect(agcP.releaseFastStepDb).toBe(0.15);
       expect(agcP.releaseSlowStepDb).toBe(0.06);
       expect(agcP.releaseFastMarginDb).toBe(4.0);
       expect(agcP.silenceGateDb).toBe(-40);
       expect(agcP.silenceFreezeMaxMs).toBe(5000);
       expect(agcP.silenceRecoveryStepDb).toBe(0.06);
-      expect(agcP.sourceChangeRecoveryStepDb).toBe(0.1);
+      expect(agcP.sourceChangeRecoveryStepDb).toBe(0.25);
       expect(agcP.gainMinDb).toBe(-20);
       expect(agcP.gainMaxDb).toBe(0);
       expect(agcP.smoothAttackAlpha).toBe(0.6);
@@ -220,14 +221,14 @@ describe("AgcController (closed-loop MBC+Limiter static model simulation, 50ms t
 
     // First tick of quiet intro: moves by at most sourceChangeRecoveryStepDb (0.1 dB), not instant jump
     agc.tick(-60);
-    expect(agc.gainDb - afterAdGain).toBeCloseTo(0.1, 4);
+    expect(agc.gainDb - afterAdGain).toBeCloseTo(0.25, 4);
 
-    // Over 3s of quiet intro: smoothly ramps up by ~6 dB
+    // Over 3s of quiet intro: smoothly ramps up (0.25 dB/tick, capped at 0 dB)
     for (let i = 0; i < 59; i += 1) {
       agc.tick(-60);
     }
-    expect(agc.gainDb - afterAdGain).toBeCloseTo(6.0, 2);
-    expect(agc.gainDb).toBeLessThan(0);
+    expect(agc.gainDb).toBeCloseTo(Math.min(0, afterAdGain + 15.0), 2);
+    expect(agc.gainDb).toBeLessThanOrEqual(0);
 
     // If new episode suddenly starts with a loud ad (-1 dBFS post-MBC), immediately cancels recovery and ducks
     for (let i = 0; i < 30; i += 1) {
@@ -249,6 +250,23 @@ describe("AgcController (closed-loop MBC+Limiter static model simulation, 50ms t
     const rec4s = runMbcConstantContent(agc, -28, 4000);
     expect(rec4s.gainDb).toBeGreaterThanOrEqual(ad.gainDb);
     expect(rec4s.outputDb).toBeGreaterThanOrEqual(-14.5);
+    expect(rec4s.signFlips).toBe(0);
+  });
+
+  it("7b. balanced mode with MBC (target -16dB, knee 12dB, limiter -4.0dB): ad settles without oscillation", () => {
+    const agc = new AgcController("balanced");
+    expect(agc.params.mbcKneeWidthDb).toBe(12.0);
+    expect(agc.params.limiterThresholdDb).toBe(-4.0);
+    runMbcConstantContent(agc, -30, 3000);
+
+    const ad = runMbcConstantContent(agc, -20, 3000);
+    expect(ad.outputDb).toBeGreaterThanOrEqual(-16 - 1.5);
+    expect(ad.outputDb).toBeLessThanOrEqual(-16 + 1.5);
+    expect(ad.signFlips).toBe(0);
+
+    const rec4s = runMbcConstantContent(agc, -30, 4000);
+    expect(rec4s.gainDb).toBeGreaterThanOrEqual(ad.gainDb);
+    expect(rec4s.outputDb).toBeGreaterThanOrEqual(-17.5);
     expect(rec4s.signFlips).toBe(0);
   });
 

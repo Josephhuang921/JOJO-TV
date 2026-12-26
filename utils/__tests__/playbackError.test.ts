@@ -14,6 +14,8 @@ import {
 describe("playbackError utility", () => {
   it("classifies all specified SSL exception patterns as ssl (including when IOException is also present)", () => {
     const sslSamples = [
+      "SSL_TRUST_ANCHOR: Error thrown by TLS handshake",
+      "SSL_TRUST_ANCHOR",
       "javax.net.ssl.SSLHandshakeException: Chain validation failed",
       "java.security.cert.CertPathValidatorException: Trust anchor for certification path not found",
       "Trust anchor missing in system store",

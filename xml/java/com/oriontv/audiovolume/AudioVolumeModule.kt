@@ -139,6 +139,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
           return
         }
         MODE_STANDARD -> STANDARD_PARAMS
+        MODE_BALANCED -> BALANCED_PARAMS
         MODE_STRONG -> STRONG_PARAMS
         else -> {
           val status = synchronized(lock) {
@@ -273,6 +274,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   private fun applyActiveParamsLocked(mode: String, params: ModeParams, sessionId: Int): String {
+    val prevSessionId = activeAudioSessionId
     val safeSessionId = if (sessionId > 0) sessionId else GLOBAL_AUDIO_SESSION_ID
     val suffix = if (safeSessionId > 0) SESSION_SUFFIX_PLAYER else SESSION_SUFFIX_GLOBAL
     val isSameMode = activeMode == mode
@@ -291,6 +293,13 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
         0.0
       }
 
+    if (prevSessionId != null && prevSessionId != safeSessionId) {
+      Log.i(
+        TAG,
+        "Session transition $prevSessionId -> $safeSessionId (mode=$mode, sameMode=$isSameMode, preservedGainDb=$preservedGainDb)"
+      )
+    }
+
     if (!isSameMode) {
       stopAgcLocked(resetController = true, reason = "mode_change")
     } else if (!canKeepVisualizer) {
@@ -301,6 +310,8 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       )
     }
 
+    // Always disable & release prior DP/LE before attaching to safeSessionId to prevent
+    // lingering effects on an old session or accidental double gain.
     releaseEffectsLocked()
     activeMode = mode
 
@@ -656,6 +667,15 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
   }
 
   private fun findPlayerAudioSessionIdOnUiThread(): Int {
+    // Prefer active Media3 NativePlayer audio session when using the native engine.
+    val nativeSessionId = try {
+      com.oriontv.nativeplayer.NativePlayerController.activeAudioSessionId
+    } catch (_: Throwable) {
+      GLOBAL_AUDIO_SESSION_ID
+    }
+    if (nativeSessionId > 0) {
+      return nativeSessionId
+    }
     return try {
       val decorView = reactApplicationContext.currentActivity?.window?.decorView
         ?: return GLOBAL_AUDIO_SESSION_ID
@@ -858,6 +878,7 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
 
     private const val MODE_OFF = "off"
     private const val MODE_STANDARD = "standard"
+    private const val MODE_BALANCED = "balanced"
     private const val MODE_STRONG = "strong"
 
     private const val STATUS_DYNAMICS = "dynamics"
@@ -893,6 +914,26 @@ class AudioVolumeModule(reactContext: ReactApplicationContext) :
       limiterReleaseMs = 100.0f,
       limiterPostGainDb = 0.0f,
       loudnessGainMb = 800
+    )
+
+    private val BALANCED_PARAMS = ModeParams(
+      inputGainDb = 0.0f,
+      mbcThresholdDb = -42.0f,
+      mbcRatio = 18.0f,
+      mbcAttackMs = 2.0f,
+      mbcReleaseMs = 600.0f,
+      mbcKneeWidthDb = 12.0f,
+      mbcPreGainDb = 0.0f,
+      mbcPostGainDb = 27.0f,
+      mbcCutoffHz = 20000.0f,
+      mbcNoiseGateThresholdDb = -90.0f,
+      mbcExpanderRatio = 1.0f,
+      limiterThresholdDb = -4.0f,
+      limiterRatio = 20.0f,
+      limiterAttackMs = 1.0f,
+      limiterReleaseMs = 120.0f,
+      limiterPostGainDb = 0.0f,
+      loudnessGainMb = 600
     )
 
     private val STRONG_PARAMS = ModeParams(

@@ -241,6 +241,30 @@ class CompositeTrustManager(
     private val systemFailCount = AtomicInteger(0)
     private val customOkCount = AtomicInteger(0)
     private val bothFailCount = AtomicInteger(0)
+    private val nativeOkHttpInitCount = AtomicInteger(0)
+    private val nativeTlsStartCount = AtomicInteger(0)
+    private val nativeTlsOkCount = AtomicInteger(0)
+    private val nativeTlsFailCount = AtomicInteger(0)
+
+    @JvmStatic
+    fun recordNativeOkHttpInit() {
+      nativeOkHttpInitCount.incrementAndGet()
+    }
+
+    @JvmStatic
+    fun recordNativeTlsStart() {
+      nativeTlsStartCount.incrementAndGet()
+    }
+
+    @JvmStatic
+    fun recordNativeTlsOk() {
+      nativeTlsOkCount.incrementAndGet()
+    }
+
+    @JvmStatic
+    fun recordNativeTlsFail() {
+      nativeTlsFailCount.incrementAndGet()
+    }
 
     private fun formatShortError(t: Throwable): String {
       val msg = (t.message ?: "").replace('\n', ' ').replace('\r', ' ').take(120)
@@ -255,6 +279,7 @@ class CompositeTrustManager(
         "calls=${totalCalls.get()}(2a=${calls2Arg.get()},s=${callsSocket.get()},e=${callsEngine.get()},x=${callsExtStr.get()});" +
         "lastHost=${lastHost ?: "none"};lastSrc=${lastSource ?: "none"};" +
         "sysFail=${systemFailCount.get()};customOk=${customOkCount.get()};bothFail=${bothFailCount.get()};" +
+        "nativeTls=${nativeTlsStartCount.get()}(ok=${nativeTlsOkCount.get()},fail=${nativeTlsFailCount.get()},init=${nativeOkHttpInitCount.get()});" +
         "lastOk=${lastSuccessPath ?: "none"};" +
         "loadError=${loadError ?: "none"};lastFailureHost=${lastFailureHost ?: "none"};" +
         "lastFailure=${lastFailureType ?: "none"};lastCustomErr=${lastCustomError ?: "none"}"

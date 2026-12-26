@@ -2,7 +2,10 @@ import React, { useEffect, useState } from "react";
 import { View, StyleSheet } from "react-native";
 import { ThemedText } from "@/components/ThemedText";
 import { Colors } from "@/constants/Colors";
-import { runTrustDiagnosticsSuite } from "@/services/trustDiagnostics";
+import {
+  formatNativeTrustCallSummary,
+  runTrustDiagnosticsSuite,
+} from "@/services/trustDiagnostics";
 
 /** v22: non-focusable diagnostics; reads TM counters AFTER JS + native self-checks finish. */
 export const TrustDiagnosticsSection: React.FC = () => {
@@ -25,6 +28,7 @@ export const TrustDiagnosticsSection: React.FC = () => {
     <View style={styles.card} accessible={false}>
       <ThemedText style={styles.title}>憑證信任診斷（ffzy）</ThemedText>
       <ThemedText style={styles.line}>{diag}</ThemedText>
+      <ThemedText style={styles.line}>{formatNativeTrustCallSummary(diag)}</ThemedText>
       <ThemedText style={styles.line}>JS fetch 自檢：{jsCheck}</ThemedText>
       <ThemedText style={styles.line}>原生 TLS 自檢：{nativeCheck}</ThemedText>
     </View>

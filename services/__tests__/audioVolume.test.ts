@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import { NativeModules, PermissionsAndroid, Platform } from "react-native";
 import { AUDIO_AGC_PARAMS } from "../agcController";
 import {
@@ -32,7 +34,7 @@ describe("audioVolume service", () => {
     jest.restoreAllMocks();
   });
 
-  it("exposes expected v15 strong-compression single-source-of-truth parameters for standard and strong modes", () => {
+  it("exposes expected v15/v31 single-source-of-truth parameters for standard, balanced, and strong modes", () => {
     expect(DEFAULT_AUDIO_VOLUME_MODE).toBe("standard");
 
     expect(AUDIO_VOLUME_PARAMS.standard).toEqual({
@@ -53,6 +55,26 @@ describe("audioVolume service", () => {
       limiterReleaseMs: 100,
       limiterPostGainDb: 0,
       loudnessGainMb: 800,
+    });
+
+    expect(AUDIO_VOLUME_PARAMS.balanced).toEqual({
+      inputGainDb: 0,
+      mbcThresholdDb: -42,
+      mbcRatio: 18,
+      mbcAttackMs: 2,
+      mbcReleaseMs: 600,
+      mbcKneeWidthDb: 12,
+      mbcPreGainDb: 0,
+      mbcPostGainDb: 27,
+      mbcCutoffHz: 20000,
+      mbcNoiseGateThresholdDb: -90,
+      mbcExpanderRatio: 1,
+      limiterThresholdDb: -4.0,
+      limiterRatio: 20,
+      limiterAttackMs: 1,
+      limiterReleaseMs: 120,
+      limiterPostGainDb: 0,
+      loudnessGainMb: 600,
     });
 
     expect(AUDIO_VOLUME_PARAMS.strong).toEqual({
@@ -79,9 +101,117 @@ describe("audioVolume service", () => {
   it("re-exports single-source-of-truth AUDIO_AGC_PARAMS identical to agcController", () => {
     expect(REEXPORTED_AUDIO_AGC_PARAMS).toBe(AUDIO_AGC_PARAMS);
     expect(REEXPORTED_AUDIO_AGC_PARAMS.standard.targetRmsDb).toBe(-16);
+    expect(REEXPORTED_AUDIO_AGC_PARAMS.balanced.targetRmsDb).toBe(-16);
     expect(REEXPORTED_AUDIO_AGC_PARAMS.strong.targetRmsDb).toBe(-13);
+    expect(REEXPORTED_AUDIO_AGC_PARAMS.balanced.mbcKneeWidthDb).toBe(12);
+    expect(REEXPORTED_AUDIO_AGC_PARAMS.balanced.limiterThresholdDb).toBe(-4.0);
     expect(REEXPORTED_AUDIO_AGC_PARAMS.standard.gainMinDb).toBe(-20);
     expect(REEXPORTED_AUDIO_AGC_PARAMS.standard.gainMaxDb).toBe(0);
+  });
+
+  it("keeps TS and Kotlin parameters in sync for standard, balanced, and strong modes (drift guard)", () => {
+    const repoRoot = path.resolve(__dirname, "../..");
+    const avKotlin = fs.readFileSync(
+      path.join(repoRoot, "xml/java/com/oriontv/audiovolume/AudioVolumeModule.kt"),
+      "utf8"
+    );
+    const agcKotlin = fs.readFileSync(
+      path.join(repoRoot, "xml/java/com/oriontv/audiovolume/AgcController.kt"),
+      "utf8"
+    );
+
+    const parseModeParamsBlock = (src: string, constName: string): Record<string, number> => {
+      const re = new RegExp(`private val ${constName} = ModeParams\\(([\\s\\S]*?)\\n\\s*\\)`);
+      const match = src.match(re);
+      expect(match).not.toBeNull();
+      const body = match![1];
+      const out: Record<string, number> = {};
+      for (const line of body.split("\n")) {
+        const kv = line.match(/^\s*(\w+)\s*=\s*(-?\d+(?:\.\d+)?)f?\s*,?\s*$/);
+        if (kv) {
+          out[kv[1]] = Number(kv[2]);
+        }
+      }
+      return out;
+    };
+
+    const parseConst = (src: string, name: string): number => {
+      const re = new RegExp(`const val ${name}\\s*=\\s*(-?\\d+(?:\\.\\d+)?)[fL]?`);
+      const match = src.match(re);
+      expect(match).not.toBeNull();
+      return Number(match![1]);
+    };
+
+    expect(parseModeParamsBlock(avKotlin, "STANDARD_PARAMS")).toEqual(AUDIO_VOLUME_PARAMS.standard);
+    expect(parseModeParamsBlock(avKotlin, "BALANCED_PARAMS")).toEqual(AUDIO_VOLUME_PARAMS.balanced);
+    expect(parseModeParamsBlock(avKotlin, "STRONG_PARAMS")).toEqual(AUDIO_VOLUME_PARAMS.strong);
+
+    for (const [mode, prefix] of [
+      ["standard", "STANDARD"],
+      ["balanced", "BALANCED"],
+      ["strong", "STRONG"],
+    ] as const) {
+      const p = AUDIO_AGC_PARAMS[mode];
+      expect(parseConst(agcKotlin, `${prefix}_TARGET_RMS_DB`)).toBe(p.targetRmsDb);
+      expect(parseConst(agcKotlin, `${prefix}_MBC_THRESHOLD_DB`)).toBe(p.mbcThresholdDb);
+      expect(parseConst(agcKotlin, `${prefix}_MBC_RATIO`)).toBe(p.mbcRatio);
+      expect(parseConst(agcKotlin, `${prefix}_MBC_POST_GAIN_DB`)).toBe(p.mbcPostGainDb);
+      expect(parseConst(agcKotlin, `${prefix}_MBC_KNEE_WIDTH_DB`)).toBe(p.mbcKneeWidthDb);
+      expect(parseConst(agcKotlin, `${prefix}_LIMITER_THRESHOLD_DB`)).toBe(p.limiterThresholdDb);
+      expect(parseConst(agcKotlin, "LIMITER_RATIO")).toBe(p.limiterRatio);
+      expect(parseConst(agcKotlin, "DEADBAND_DB")).toBe(p.deadbandDb);
+      expect(parseConst(agcKotlin, "ATTACK_STEP_MAX_DB")).toBe(p.attackStepMaxDb);
+      expect(parseConst(agcKotlin, "RELEASE_FAST_STEP_DB")).toBe(p.releaseFastStepDb);
+      expect(parseConst(agcKotlin, "RELEASE_SLOW_STEP_DB")).toBe(p.releaseSlowStepDb);
+      expect(parseConst(agcKotlin, "RELEASE_FAST_MARGIN_DB")).toBe(p.releaseFastMarginDb);
+      expect(parseConst(agcKotlin, "SILENCE_GATE_DB")).toBe(p.silenceGateDb);
+      expect(parseConst(agcKotlin, "SILENCE_FREEZE_MAX_MS")).toBe(p.silenceFreezeMaxMs);
+      expect(parseConst(agcKotlin, "SILENCE_RECOVERY_STEP_DB")).toBe(p.silenceRecoveryStepDb);
+      expect(parseConst(agcKotlin, "SOURCE_CHANGE_RECOVERY_STEP_DB")).toBe(p.sourceChangeRecoveryStepDb);
+      expect(parseConst(agcKotlin, "GAIN_MIN_DB")).toBe(p.gainMinDb);
+      expect(parseConst(agcKotlin, "GAIN_MAX_DB")).toBe(p.gainMaxDb);
+      expect(parseConst(agcKotlin, "SMOOTH_ATTACK_ALPHA")).toBe(p.smoothAttackAlpha);
+      expect(parseConst(agcKotlin, "SMOOTH_RELEASE_ALPHA")).toBe(p.smoothReleaseAlpha);
+      expect(parseConst(agcKotlin, "TICK_INTERVAL_MS")).toBe(p.tickIntervalMs);
+    }
+  });
+
+  it("enforces native audio session timing, rebind on load/change, and release guards (v33)", () => {
+    const repoRoot = path.resolve(__dirname, "../..");
+    const playSrc = fs.readFileSync(path.join(repoRoot, "app/play.tsx"), "utf8");
+    const npKt = fs.readFileSync(
+      path.join(repoRoot, "xml/java/com/oriontv/nativeplayer/NativePlayerController.kt"),
+      "utf8"
+    );
+    const avKt = fs.readFileSync(
+      path.join(repoRoot, "xml/java/com/oriontv/audiovolume/AudioVolumeModule.kt"),
+      "utf8"
+    );
+
+    // PlayScreen defers non-off apply until native load(), rebinds on load().then() with 1x @global retry,
+    // listens to onAudioSessionChanged, and clears retry timer on unmount.
+    expect(playSrc).toContain('if (isNativeEngine && audioVolumeMode !== "off" && !nativeAudioBoundOnceRef.current)');
+    expect(playSrc).toContain('applyNativeAudioVolume("native_load", true, playbackAttemptId)');
+    expect(playSrc).toContain('result.includes("@global")');
+    expect(playSrc).toContain("onAudioSessionChanged");
+    expect(playSrc).toContain("clearNativeAudioRetryTimer()");
+
+    // NativePlayerController emits session change event & resets activeAudioSessionId to 0 on release.
+    expect(npKt).toContain("override fun onAudioSessionIdChanged(audioSessionId: Int)");
+    expect(npKt).toContain("syncAudioSessionId(exo.audioSessionId, emit = true)");
+    expect(npKt).toContain('const val EVENT_AUDIO_SESSION = "OrionNativePlayerAudioSession"');
+    expect(npKt).toMatch(/private fun releaseInternal\(\)[\s\S]*?activeAudioSessionId = 0/);
+
+    // AudioVolumeModule stops old AGC and releases prior DP/LE before rebinding to new session.
+    expect(avKt).toContain("Session transition $prevSessionId -> $safeSessionId");
+    const applyBlock = avKt.slice(
+      avKt.indexOf("private fun applyActiveParamsLocked("),
+      avKt.indexOf("private fun hasRecordAudioPermission(")
+    );
+    expect(applyBlock.indexOf("stopAgcLocked(")).toBeLessThan(applyBlock.indexOf("releaseEffectsLocked()"));
+    expect(applyBlock.indexOf("releaseEffectsLocked()")).toBeLessThan(
+      applyBlock.indexOf("tryApplyDynamicsProcessingLocked(")
+    );
   });
 
   it("formatAudioVolumeStatus maps v16 AGC status strings and keeps legacy compatibility", () => {

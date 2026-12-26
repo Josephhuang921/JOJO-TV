@@ -16,9 +16,11 @@ jest.mock("react-native", () => ({
 }));
 
 import { NativeModules, Platform } from "react-native";
+import { classifyPlaybackError } from "../../utils/playbackError";
 import {
   DEFAULT_PLAYBACK_ENGINE,
   IDLE_NATIVE_PLAYER_STATUS,
+  NATIVE_PLAYER_EVENT_AUDIO_SESSION,
   NATIVE_PLAYER_EVENT_ENDED,
   NATIVE_PLAYER_EVENT_ERROR,
   NATIVE_PLAYER_EVENT_STATUS,
@@ -82,9 +84,11 @@ describe("nativePlayer adapter", () => {
     const statusSub = nativePlayer.onStatus(() => {});
     const errorSub = nativePlayer.onError(() => {});
     const endedSub = nativePlayer.onEnded(() => {});
+    const sessionSub = nativePlayer.onAudioSessionChanged(() => {});
     expect(() => statusSub.remove()).not.toThrow();
     expect(() => errorSub.remove()).not.toThrow();
     expect(() => endedSub.remove()).not.toThrow();
+    expect(() => sessionSub.remove()).not.toThrow();
   });
 
   it("reports unavailable on non-Android platforms even if module exists", () => {
@@ -145,6 +149,51 @@ describe("nativePlayer adapter", () => {
       message: "Unknown native player error",
       host: "",
     });
+  });
+
+  it("preserves SSL_TRUST_ANCHOR code and sanitizes leaked URL/token from error message and host", () => {
+    const normalized = normalizeNativePlayerError({
+      code: "SSL_TRUST_ANCHOR",
+      message:
+        "SSLHandshakeException on https://user:pw@vip.ffzy-online2.com:443/2026/index.m3u8?token=SECRET_TOK&sig=XYZ",
+      host: "https://user:pw@vip.ffzy-online2.com:443/2026/index.m3u8?token=SECRET_TOK",
+    });
+
+    expect(normalized.code).toBe("SSL_TRUST_ANCHOR");
+    expect(normalized.host).toBe("vip.ffzy-online2.com");
+    expect(normalized.message).toContain("[host:vip.ffzy-online2.com:443]");
+    expect(normalized.message).not.toContain("SECRET_TOK");
+    expect(normalized.message).not.toContain("XYZ");
+    expect(normalized.message).not.toContain("/2026/index.m3u8");
+    expect(normalized.message).not.toContain("user:pw");
+
+    expect(classifyPlaybackError(`${normalized.code}: ${normalized.message}`)).toMatchObject({
+      type: "ssl",
+      subType: "ssl",
+    });
+  });
+
+  it("passes custom request headers unchanged to native load bridge", async () => {
+    (NativeModules as Record<string, unknown>)[NATIVE_PLAYER_MODULE_NAME] = mockNativeModule;
+    const headers = {
+      Referer: "https://vip.ffzy-online2.com/",
+      "User-Agent": "Mozilla/5.0 (Linux; Android 11) JOJO-TV",
+      "X-Custom-Header": "value-123",
+    };
+
+    await nativePlayer.load("https://vip.ffzy-online2.com/2026/index.m3u8", {
+      headers,
+      startPositionMs: 0,
+      autoplay: true,
+    });
+
+    expect(mockNativeModule.load).toHaveBeenCalledWith(
+      "https://vip.ffzy-online2.com/2026/index.m3u8",
+      {
+        headers,
+        autoplay: true,
+      }
+    );
   });
 
   it("maps native status to expo-av AVPlaybackStatus shape using real duration only", () => {
@@ -230,9 +279,11 @@ describe("nativePlayer adapter", () => {
     const onStatus = jest.fn();
     const onError = jest.fn();
     const onEnded = jest.fn();
+    const onSession = jest.fn();
     const sub1 = nativePlayer.onStatus(onStatus);
     const sub2 = nativePlayer.onError(onError);
     const sub3 = nativePlayer.onEnded(onEnded);
+    const sub4 = nativePlayer.onAudioSessionChanged(onSession);
 
     mockListeners.get(NATIVE_PLAYER_EVENT_STATUS)?.({
       state: "playing",
@@ -247,6 +298,10 @@ describe("nativePlayer adapter", () => {
       host: "https://cdn.example.com/ep1.m3u8?token=abc",
     });
     mockListeners.get(NATIVE_PLAYER_EVENT_ENDED)?.({});
+    mockListeners.get(NATIVE_PLAYER_EVENT_AUDIO_SESSION)?.({ audioSessionId: 0 });
+    mockListeners.get(NATIVE_PLAYER_EVENT_AUDIO_SESSION)?.({ audioSessionId: -5 });
+    mockListeners.get(NATIVE_PLAYER_EVENT_AUDIO_SESSION)?.({ audioSessionId: "bad" });
+    mockListeners.get(NATIVE_PLAYER_EVENT_AUDIO_SESSION)?.({ audioSessionId: 42.7 });
 
     expect(onStatus).toHaveBeenCalledWith({
       state: "playing",
@@ -261,6 +316,8 @@ describe("nativePlayer adapter", () => {
       host: "cdn.example.com",
     });
     expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(onSession).toHaveBeenCalledTimes(1);
+    expect(onSession).toHaveBeenCalledWith(42);
 
     const handle = createNativePlayerVideoHandle(() => ({
       url: "https://cdn.example.com/ep1.m3u8",
@@ -288,5 +345,6 @@ describe("nativePlayer adapter", () => {
     sub1.remove();
     sub2.remove();
     sub3.remove();
+    sub4.remove();
   });
 });

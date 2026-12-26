@@ -33,6 +33,7 @@ import {
   isPlaybackStatusUriMatch,
   resolveEffectiveDurationMillis,
 } from "@/utils/playbackHelpers";
+import { resolveClampedSeekTargetMs } from "@/utils/progressScrub";
 import Logger from '@/utils/Logger';
 
 const logger = Logger.withTag('PlayerStore');
@@ -67,6 +68,25 @@ const resetSustainedPlaybackTracking = (attemptId?: number | null) => {
 
 const getAttemptElapsedMs = (): number | undefined =>
   _attemptStartedAt !== null ? Math.max(0, Date.now() - _attemptStartedAt) : undefined;
+
+const recordPlaybackCatchError = (
+  stage: string,
+  error: unknown,
+  rawUrl?: string,
+  source?: string
+) => {
+  AppErrorLogManager.record({
+    type: "playback",
+    page: "play",
+    stage,
+    ...(source ? { source } : {}),
+    errorType: stage,
+    ...(rawUrl ? { rawUrl } : {}),
+    message: error,
+  }).catch((logError) => {
+    logger.warn(`Failed to record ${stage} error log:`, logError);
+  });
+};
 
 const isPlaybackStatusUsable = (status: AVPlaybackStatus | null | undefined): boolean => {
   if (!status) return false;
@@ -126,6 +146,7 @@ interface PlayerState {
   showSpeedModal: boolean;
   showNextEpisodeOverlay: boolean;
   isSeeking: boolean;
+  isScrubbing: boolean;
   isUserPaused: boolean;
   seekPosition: number;
   seekSeq: number;
@@ -147,6 +168,8 @@ interface PlayerState {
   playEpisode: (index: number) => void;
   togglePlayPause: () => void;
   seek: (duration: number) => void;
+  seekTo: (positionMs: number) => void;
+  setIsScrubbing: (scrubbing: boolean) => void;
   handlePlaybackStatusUpdate: (newStatus: AVPlaybackStatus, meta?: PlaybackStatusMeta) => void;
   setLoading: (loading: boolean) => void;
   setPlaybackError: (message: string | null, stage?: PlaybackErrorStage, rawUrl?: string) => void;
@@ -176,6 +199,201 @@ interface PlayerState {
   ) => Promise<void>;
 }
 
+type SeekRequest =
+  | { mode: "relative"; deltaMs: number }
+  | { mode: "absolute"; targetMs: number };
+
+async function performPlayerSeek(
+  get: () => PlayerState,
+  set: (
+    partial: Partial<PlayerState> | ((state: PlayerState) => Partial<PlayerState>)
+  ) => void,
+  request: SeekRequest
+): Promise<void> {
+  if (request.mode === "absolute" && !Number.isFinite(request.targetMs)) {
+    return;
+  }
+
+  const { status, videoRef, currentEpisodeIndex, playbackAttemptId, estimatedDurationMillis } = get();
+  const player = videoRef?.current;
+  if (!player?.setPositionAsync) {
+    Toast.show({
+      type: "info",
+      text1: "播放器尚未就緒，暫無法快轉/快退",
+      visibilityTime: 1500,
+    });
+    return;
+  }
+
+  const snapshotDetail = useDetailStore.getState().detail;
+  const snapshotEpisodeIndex = currentEpisodeIndex;
+  const snapshotSource = snapshotDetail?.source;
+  const snapshotId = snapshotDetail?.id != null ? snapshotDetail.id.toString() : undefined;
+  const snapshotAttemptId = playbackAttemptId;
+
+  // v23: never let a stale/frozen store status block seek. When store status is unloaded
+  // (or when starting a non-cumulative seek), query the native player via getStatusAsync()
+  // and treat isLoaded / isPlaying / positionMillis > 0 as seekable.
+  let canSeek = isPlaybackStatusUsable(status);
+  let basePosition = getStatusPositionMillis(status);
+  let nativeDurationMillis = getStatusDurationMillis(status);
+  let freshStatus: AVPlaybackStatus | undefined;
+
+  const stateNow = get();
+  const isCumulativeRelative =
+    request.mode === "relative" &&
+    stateNow.isSeeking &&
+    typeof stateNow.lastSeekTargetMs === "number";
+
+  if (isCumulativeRelative) {
+    // v19: cumulative seek base so rapid left/right presses keep accumulating
+    canSeek = true;
+    basePosition = stateNow.lastSeekTargetMs;
+  } else if (request.mode === "absolute" && stateNow.isSeeking && nativeDurationMillis > 0) {
+    // Absolute seek overrides cumulative base immediately when effective duration is already known
+    canSeek = true;
+  } else {
+    if (request.mode === "absolute" && stateNow.isSeeking) {
+      canSeek = true;
+    }
+    try {
+      freshStatus = await player.getStatusAsync?.();
+      if (get().playbackAttemptId !== snapshotAttemptId) {
+        return;
+      }
+      if (isPlaybackStatusUsable(freshStatus)) {
+        canSeek = true;
+        basePosition = getStatusPositionMillis(freshStatus);
+        const freshDuration = getStatusDurationMillis(freshStatus);
+        if (freshDuration > 0) {
+          nativeDurationMillis = freshDuration;
+        }
+      }
+    } catch {
+      // fall back to store status
+    }
+  }
+
+  if (!canSeek) {
+    Toast.show({
+      type: "info",
+      text1: "影片載入中，暫無法快轉/快退",
+      visibilityTime: 1500,
+    });
+    return;
+  }
+
+  // v22: prefer native durationMillis, fall back to estimated playlist duration (e.g. HLS/ad-filter)
+  // so progress bar and seeking remain responsive instead of sticking at 00:00.
+  const { millis: durationMillis } = resolveEffectiveDurationMillis(
+    nativeDurationMillis,
+    estimatedDurationMillis
+  );
+  const snapshotDurationSec = Math.floor(durationMillis / 1000);
+
+  const rawTargetMs =
+    request.mode === "relative" ? basePosition + request.deltaMs : request.targetMs;
+  const newPosition = resolveClampedSeekTargetMs(rawTargetMs, durationMillis);
+  if (newPosition === null) {
+    return;
+  }
+
+  try {
+    await player.setPositionAsync(newPosition);
+  } catch (error) {
+    logger.debug("Failed to seek video:", error);
+    Toast.show({
+      type: "error",
+      text1: request.mode === "absolute" ? "跳轉失敗" : "快轉/快退失敗",
+      visibilityTime: 2000,
+    });
+    return;
+  }
+
+  if (get().playbackAttemptId !== snapshotAttemptId) {
+    return;
+  }
+
+  set((state) => {
+    const activeUrl = selectPlayableEpisodeUrl(state);
+    const freshUri =
+      freshStatus?.isLoaded && typeof freshStatus.uri === "string"
+        ? freshStatus.uri.trim()
+        : "";
+    const shouldSyncFreshStatus = Boolean(
+      !state.status?.isLoaded &&
+        freshStatus?.isLoaded &&
+        state.playbackAttemptId === snapshotAttemptId &&
+        !state.playbackError &&
+        !state.isResolvingAdFilter &&
+        !state._isSwitchingEpisode &&
+        (!freshUri || !activeUrl || isPlaybackStatusUriMatch(freshUri, activeUrl))
+    );
+    const nextRatio =
+      durationMillis > 0 ? Math.min(1, Math.max(0, newPosition / durationMillis)) : 0;
+
+    return {
+      isSeeking: true,
+      seekPosition: nextRatio,
+      seekSeq: state.seekSeq + 1,
+      lastSeekTargetMs: newPosition,
+      ...(shouldSyncFreshStatus && freshStatus?.isLoaded
+        ? {
+            status: freshStatus,
+            progressPosition: nextRatio,
+            ...(state.isLoading && freshStatus.isPlaying ? { isLoading: false } : {}),
+          }
+        : {}),
+    };
+  });
+
+  if (durationMillis <= 0) {
+    Toast.show({
+      type: "info",
+      text1:
+        request.mode === "absolute"
+          ? `跳轉至 ${formatDuration(newPosition)}`
+          : `${request.deltaMs >= 0 ? "快轉" : "快退"}至 ${formatDuration(newPosition)}`,
+      visibilityTime: 1500,
+    });
+  }
+
+  const prevSeekTimeout = get()._seekTimeout;
+  if (prevSeekTimeout) {
+    clearTimeout(prevSeekTimeout);
+  }
+  const timeoutId = setTimeout(() => set({ isSeeking: false, _seekTimeout: undefined }), 1000);
+
+  const prevSeekSaveTimeout = get()._seekSaveTimeout;
+  if (prevSeekSaveTimeout) {
+    clearTimeout(prevSeekSaveTimeout);
+  }
+  const seekSaveTimeoutId = setTimeout(() => {
+    set({ _seekSaveTimeout: undefined });
+    const liveState = get();
+    const liveDetail = useDetailStore.getState().detail;
+    // Guard: only save if still on the exact same episode/source/attempt as when seek happened
+    if (
+      liveState.playbackAttemptId !== snapshotAttemptId ||
+      liveState.currentEpisodeIndex !== snapshotEpisodeIndex ||
+      liveDetail?.source !== snapshotSource ||
+      (liveDetail?.id != null ? liveDetail.id.toString() : undefined) !== snapshotId
+    ) {
+      return;
+    }
+    liveState._savePlayRecord(
+      {
+        index: snapshotEpisodeIndex + 1,
+        play_time: Math.floor(newPosition / 1000),
+        total_time: snapshotDurationSec,
+      },
+      { immediate: true }
+    );
+  }, 1500);
+
+  set({ _seekTimeout: timeoutId, _seekSaveTimeout: seekSaveTimeoutId });
+}
+
 const usePlayerStore = create<PlayerState>((set, get) => ({
   videoRef: null,
   episodes: [],
@@ -197,6 +415,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
   showSpeedModal: false,
   showNextEpisodeOverlay: false,
   isSeeking: false,
+  isScrubbing: false,
   isUserPaused: false,
   seekPosition: 0,
   seekSeq: 0,
@@ -245,6 +464,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       adFilterStatus: null,
       status: null,
       isSeeking: false,
+      isScrubbing: false,
       isUserPaused: false,
       _seekTimeout: undefined,
       _seekSaveTimeout: undefined,
@@ -450,7 +670,10 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
                 set({ estimatedDurationMillis: ms });
               }
             })
-            .catch(() => {});
+            .catch((error) => {
+              if (get().playbackAttemptId !== durationAttemptId) return;
+              recordPlaybackCatchError("duration_estimate", error, rawUrl, detail?.source);
+            });
         }
       }
 
@@ -485,7 +708,9 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         errorType: "detail",
         elapsedMs,
         message,
-      }).catch(() => {});
+      }).catch((logError) => {
+        logger.warn("Failed to record detail error log:", logError);
+      });
       set({ isLoading: false, playbackError: message });
       
       const perfEnd = performance.now();
@@ -534,7 +759,15 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
               set({ estimatedDurationMillis: ms });
             }
           })
-          .catch(() => {});
+          .catch((error) => {
+            if (get().playbackAttemptId !== durationAttemptId) return;
+            recordPlaybackCatchError(
+              "duration_estimate",
+              error,
+              rawUrl,
+              useDetailStore.getState().detail?.source
+            );
+          });
       }
       return;
     }
@@ -590,7 +823,15 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
               set({ estimatedDurationMillis: ms });
             }
           })
-          .catch(() => {});
+          .catch((error) => {
+            if (get().playbackAttemptId !== durationAttemptId) return;
+            recordPlaybackCatchError(
+              "duration_estimate",
+              error,
+              rawUrl,
+              useDetailStore.getState().detail?.source
+            );
+          });
       }
     } catch (error) {
       logger.warn("Failed to resolve ad-filtered URL, falling back:", error);
@@ -652,6 +893,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         estimatedDurationMillis: 0,
         seekPosition: 0,
         isSeeking: false,
+        isScrubbing: false,
         isUserPaused: false,
         _seekTimeout: undefined,
         _seekSaveTimeout: undefined,
@@ -722,160 +964,19 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
     }
   },
 
+  setIsScrubbing: (scrubbing) => {
+    const next = Boolean(scrubbing);
+    if (get().isScrubbing !== next) {
+      set({ isScrubbing: next });
+    }
+  },
+
   seek: async (duration) => {
-    const { status, videoRef, currentEpisodeIndex, playbackAttemptId, estimatedDurationMillis } = get();
-    const player = videoRef?.current;
-    if (!player?.setPositionAsync) {
-      Toast.show({
-        type: "info",
-        text1: "播放器尚未就緒，暫無法快轉/快退",
-        visibilityTime: 1500,
-      });
-      return;
-    }
+    await performPlayerSeek(get, set, { mode: "relative", deltaMs: duration });
+  },
 
-    const snapshotDetail = useDetailStore.getState().detail;
-    const snapshotEpisodeIndex = currentEpisodeIndex;
-    const snapshotSource = snapshotDetail?.source;
-    const snapshotId = snapshotDetail?.id != null ? snapshotDetail.id.toString() : undefined;
-    const snapshotAttemptId = playbackAttemptId;
-
-    // v23: never let a stale/frozen store status block seek. When store status is unloaded
-    // (or when starting a non-cumulative seek), query the native player via getStatusAsync()
-    // and treat isLoaded / isPlaying / positionMillis > 0 as seekable.
-    let canSeek = isPlaybackStatusUsable(status);
-    let basePosition = getStatusPositionMillis(status);
-    let nativeDurationMillis = getStatusDurationMillis(status);
-    let freshStatus: AVPlaybackStatus | undefined;
-
-    const stateNow = get();
-    if (stateNow.isSeeking && typeof stateNow.lastSeekTargetMs === "number") {
-      // v19: cumulative seek base so rapid left/right presses keep accumulating
-      canSeek = true;
-      basePosition = stateNow.lastSeekTargetMs;
-    } else {
-      try {
-        freshStatus = await player.getStatusAsync?.();
-        if (get().playbackAttemptId !== snapshotAttemptId) {
-          return;
-        }
-        if (isPlaybackStatusUsable(freshStatus)) {
-          canSeek = true;
-          basePosition = getStatusPositionMillis(freshStatus);
-          const freshDuration = getStatusDurationMillis(freshStatus);
-          if (freshDuration > 0) {
-            nativeDurationMillis = freshDuration;
-          }
-        }
-      } catch {
-        // fall back to store status
-      }
-    }
-
-    if (!canSeek) {
-      Toast.show({
-        type: "info",
-        text1: "影片載入中，暫無法快轉/快退",
-        visibilityTime: 1500,
-      });
-      return;
-    }
-
-    // v22: prefer native durationMillis, fall back to estimated playlist duration (e.g. HLS/ad-filter)
-    // so progress bar and seeking remain responsive instead of sticking at 00:00.
-    const { millis: durationMillis } = resolveEffectiveDurationMillis(
-      nativeDurationMillis,
-      estimatedDurationMillis
-    );
-    const snapshotDurationSec = Math.floor(durationMillis / 1000);
-
-    const newPosition = Math.max(
-      0,
-      durationMillis > 0 ? Math.min(basePosition + duration, durationMillis) : basePosition + duration
-    );
-    try {
-      await player.setPositionAsync(newPosition);
-    } catch (error) {
-      logger.debug("Failed to seek video:", error);
-      Toast.show({ type: "error", text1: "快轉/快退失敗", visibilityTime: 2000 });
-      return;
-    }
-
-    set((state) => {
-      const activeUrl = selectPlayableEpisodeUrl(state);
-      const freshUri =
-        freshStatus?.isLoaded && typeof freshStatus.uri === "string"
-          ? freshStatus.uri.trim()
-          : "";
-      const shouldSyncFreshStatus = Boolean(
-        !state.status?.isLoaded &&
-          freshStatus?.isLoaded &&
-          state.playbackAttemptId === snapshotAttemptId &&
-          !state.playbackError &&
-          !state.isResolvingAdFilter &&
-          !state._isSwitchingEpisode &&
-          (!freshUri || !activeUrl || isPlaybackStatusUriMatch(freshUri, activeUrl))
-      );
-      const nextRatio =
-        durationMillis > 0 ? Math.min(1, Math.max(0, newPosition / durationMillis)) : 0;
-
-      return {
-        isSeeking: true,
-        seekPosition: nextRatio,
-        seekSeq: state.seekSeq + 1,
-        lastSeekTargetMs: newPosition,
-        ...(shouldSyncFreshStatus && freshStatus?.isLoaded
-          ? {
-              status: freshStatus,
-              progressPosition: nextRatio,
-              ...(state.isLoading && freshStatus.isPlaying ? { isLoading: false } : {}),
-            }
-          : {}),
-      };
-    });
-
-    if (durationMillis <= 0) {
-      Toast.show({
-        type: "info",
-        text1: `${duration >= 0 ? "快轉" : "快退"}至 ${formatDuration(newPosition)}`,
-        visibilityTime: 1500,
-      });
-    }
-
-    const prevSeekTimeout = get()._seekTimeout;
-    if (prevSeekTimeout) {
-      clearTimeout(prevSeekTimeout);
-    }
-    const timeoutId = setTimeout(() => set({ isSeeking: false, _seekTimeout: undefined }), 1000);
-
-    const prevSeekSaveTimeout = get()._seekSaveTimeout;
-    if (prevSeekSaveTimeout) {
-      clearTimeout(prevSeekSaveTimeout);
-    }
-    const seekSaveTimeoutId = setTimeout(() => {
-      set({ _seekSaveTimeout: undefined });
-      const liveState = get();
-      const liveDetail = useDetailStore.getState().detail;
-      // Guard: only save if still on the exact same episode/source/attempt as when seek happened
-      if (
-        liveState.playbackAttemptId !== snapshotAttemptId ||
-        liveState.currentEpisodeIndex !== snapshotEpisodeIndex ||
-        liveDetail?.source !== snapshotSource ||
-        (liveDetail?.id != null ? liveDetail.id.toString() : undefined) !== snapshotId
-      ) {
-        return;
-      }
-      liveState._savePlayRecord(
-        {
-          index: snapshotEpisodeIndex + 1,
-          play_time: Math.floor(newPosition / 1000),
-          total_time: snapshotDurationSec,
-        },
-        { immediate: true }
-      );
-    }, 1500);
-
-    set({ _seekTimeout: timeoutId, _seekSaveTimeout: seekSaveTimeoutId });
+  seekTo: async (positionMs) => {
+    await performPlayerSeek(get, set, { mode: "absolute", targetMs: positionMs });
   },
 
   setIntroEndTime: () => {
@@ -1108,7 +1209,9 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
         errorType,
         message,
         rawUrl: targetUrl,
-      }).catch(() => {});
+      }).catch((logError) => {
+        logger.warn("Failed to record playback error log:", logError);
+      });
     }
     set({
       playbackError: message,
@@ -1177,7 +1280,9 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       errorType: reason,
       message: fallbackMessage,
       rawUrl: rawEpisodeUrl,
-    }).catch(() => {});
+    }).catch((logError) => {
+      logger.warn("Failed to record fallback error log:", logError);
+    });
     Toast.show({
       type: "info",
       text1: "廣告過濾播放異常",
@@ -1259,6 +1364,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
       showSpeedModal: false,
       showNextEpisodeOverlay: false,
       isSeeking: false,
+      isScrubbing: false,
       isUserPaused: false,
       seekPosition: 0,
       seekSeq: 0,
@@ -1369,7 +1475,9 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
           errorType: diagErrorType,
           message: diagnosticMessage,
           rawUrl: failedUrl,
-        }).catch(() => {});
+        }).catch((logError) => {
+          logger.warn("Failed to record video error log:", logError);
+        });
       }
 
       // Preserve playback position (>5s) for same-episode source switching
@@ -1488,6 +1596,7 @@ const usePlayerStore = create<PlayerState>((set, get) => ({
           initialPosition: preservedPosition,
           isLoading: false, // 让Video组件重新渲染
           isSeeking: false,
+          isScrubbing: false,
           isUserPaused: false,
           estimatedDurationMillis: 0,
           _seekTimeout: undefined,

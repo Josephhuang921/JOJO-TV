@@ -36,7 +36,6 @@ export const useVideoHandlers = ({
   introEndTime,
   playbackRate,
   handlePlaybackStatusUpdate,
-  deviceType,
   detail,
   onFirstFrame,
 }: UseVideoHandlersProps) => {
@@ -221,7 +220,7 @@ export const useVideoHandlers = ({
       onLoadStart,
       onReadyForDisplay,
       onError,
-      useNativeControls: deviceType !== "tv",
+      useNativeControls: false,
       shouldPlay: true,
     }),
     [
@@ -233,7 +232,6 @@ export const useVideoHandlers = ({
       onLoadStart,
       onReadyForDisplay,
       onError,
-      deviceType,
     ]
   );
 

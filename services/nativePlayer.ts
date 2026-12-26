@@ -1,5 +1,6 @@
 import { NativeEventEmitter, NativeModules, Platform } from "react-native";
 import type { AVPlaybackStatus } from "expo-av";
+import { sanitizePlaybackErrorDetail } from "../utils/playbackError";
 
 export type PlaybackEngine = "legacy" | "native";
 
@@ -62,6 +63,7 @@ export const NATIVE_PLAYER_MODULE_NAME = "OrionNativePlayer";
 export const NATIVE_PLAYER_EVENT_STATUS = "OrionNativePlayerStatus";
 export const NATIVE_PLAYER_EVENT_ERROR = "OrionNativePlayerError";
 export const NATIVE_PLAYER_EVENT_ENDED = "OrionNativePlayerEnded";
+export const NATIVE_PLAYER_EVENT_AUDIO_SESSION = "OrionNativePlayerAudioSession";
 
 export const IDLE_NATIVE_PLAYER_STATUS: NativePlayerStatus = {
   state: "idle",
@@ -163,10 +165,10 @@ export function normalizeNativePlayerError(raw: unknown): NativePlayerError {
   }
   const obj = raw as Record<string, unknown>;
   const code = typeof obj.code === "string" && obj.code.trim() ? obj.code.trim() : "UNKNOWN";
+  const rawMessage = typeof obj.message === "string" ? obj.message.trim() : "";
   const message =
-    typeof obj.message === "string" && obj.message.trim()
-      ? obj.message.trim()
-      : "Unknown native player error";
+    (rawMessage ? sanitizePlaybackErrorDetail(rawMessage, 300) : undefined) ||
+    "Unknown native player error";
   const rawHost = typeof obj.host === "string" ? obj.host.trim() : "";
   // Strip any accidental scheme/path/query/userinfo so only hostname survives
   const hostMatch = rawHost.match(/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)?(?:[^@/]*@)?([^/?#:]+)/);
@@ -307,6 +309,21 @@ export const nativePlayer = {
     if (!emitter) return { remove: () => {} };
     const sub = emitter.addListener(NATIVE_PLAYER_EVENT_ENDED, () => {
       listener();
+    });
+    return { remove: () => sub.remove() };
+  },
+
+  onAudioSessionChanged(
+    listener: (audioSessionId: number) => void
+  ): NativePlayerSubscription {
+    const emitter = getEmitter();
+    if (!emitter) return { remove: () => {} };
+    const sub = emitter.addListener(NATIVE_PLAYER_EVENT_AUDIO_SESSION, (payload: unknown) => {
+      if (!payload || typeof payload !== "object") return;
+      const rawId = (payload as Record<string, unknown>).audioSessionId;
+      if (typeof rawId === "number" && Number.isFinite(rawId) && rawId > 0) {
+        listener(Math.floor(rawId));
+      }
     });
     return { remove: () => sub.remove() };
   },

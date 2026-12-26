@@ -1,27 +1,33 @@
 import React, { ComponentProps } from "react";
 import { StyledButton } from "./StyledButton";
-import { StyleSheet, View, Text } from "react-native";
+import { StyleSheet, View, Text, StyleProp, TextStyle, ViewStyle } from "react-native";
 
 type StyledButtonProps = ComponentProps<typeof StyledButton> & {
   label?: string;
   timeLabel?: string;
+  buttonStyle?: StyleProp<ViewStyle>;
+  labelStyle?: StyleProp<TextStyle>;
+  timeLabelStyle?: StyleProp<TextStyle>;
 };
 
-export const MediaButton = React.memo<StyledButtonProps>(({ label, timeLabel, style, ...props }) => (
-  <View style={styles.wrapper}>
-    <StyledButton
-      {...props}
-      style={style ? [styles.mediaControlButton, style] : styles.mediaControlButton}
-      variant="ghost"
-    />
-    {(label || timeLabel) && (
-      <View style={styles.captionRow}>
-        {label ? <Text style={styles.labelText}>{label}</Text> : null}
-        {timeLabel ? <Text style={styles.timeLabel}>{timeLabel}</Text> : null}
-      </View>
-    )}
-  </View>
-));
+export const MediaButton = React.memo<StyledButtonProps>(
+  ({ label, timeLabel, style, buttonStyle, labelStyle, timeLabelStyle, ...props }) => (
+    <View style={styles.wrapper}>
+      <StyledButton
+        {...props}
+        style={style ? [styles.mediaControlButton, style] : styles.mediaControlButton}
+        pressableStyle={buttonStyle}
+        variant="ghost"
+      />
+      {(label || timeLabel) && (
+        <View style={styles.captionRow}>
+          {label ? <Text numberOfLines={1} style={[styles.labelText, labelStyle]}>{label}</Text> : null}
+          {timeLabel ? <Text style={[styles.timeLabel, timeLabelStyle]}>{timeLabel}</Text> : null}
+        </View>
+      )}
+    </View>
+  )
+);
 
 MediaButton.displayName = "MediaButton";
 

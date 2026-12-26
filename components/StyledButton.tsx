@@ -11,6 +11,7 @@ interface StyledButtonProps extends PressableProps {
   variant?: "default" | "primary" | "ghost";
   isSelected?: boolean;
   style?: StyleProp<ViewStyle>;
+  pressableStyle?: StyleProp<ViewStyle>;
   textStyle?: StyleProp<TextStyle>;
 }
 
@@ -128,6 +129,7 @@ export const StyledButton = forwardRef<View, StyledButtonProps>(
       variant = "default",
       isSelected = false,
       style,
+      pressableStyle,
       textStyle,
       onFocus,
       onBlur,
@@ -177,6 +179,7 @@ export const StyledButton = forwardRef<View, StyledButtonProps>(
           style={({ focused }) => [
             baseStyles.button,
             vStyles.button,
+            pressableStyle,
             isSelected && (vStyles.selectedButton ?? baseStyles.selectedButton),
             focused && (vStyles.focusedButton ?? baseStyles.focusedButton),
           ]}

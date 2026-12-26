@@ -54,7 +54,7 @@ describe("API.getDoubanData v10 routing and hasMore hint", () => {
       const res = await client.getDoubanData("movie", tag, 20, 19);
       expect(global.fetch).toHaveBeenCalledWith(
         `http://example.local/api/douban/recommends?kind=movie&limit=20&start=19&category=${encodeURIComponent(tag)}&format=&region=&year=&platform=&sort=&label=`,
-        {}
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
       expect(res.list).toHaveLength(19);
       expect(res.hasMore).toBe(true);
@@ -73,7 +73,7 @@ describe("API.getDoubanData v10 routing and hasMore hint", () => {
 
       expect(global.fetch).toHaveBeenCalledWith(
         `http://example.local/api/douban/recommends?kind=tv&limit=20&start=0&category=${encodeURIComponent(tag)}&format=${encodeURIComponent("电视剧")}&region=&year=&platform=&sort=&label=`,
-        {}
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
       expect(res.list).toHaveLength(20);
       expect(res.hasMore).toBe(true);
@@ -106,7 +106,7 @@ describe("API.getDoubanData v10 routing and hasMore hint", () => {
       const res = await client.getDoubanData(type, tag, 20, 0);
       expect(global.fetch).toHaveBeenCalledWith(
         `http://example.local/api/douban/recommends?kind=${type}&limit=20&start=0&category=&format=${encodeURIComponent(format)}&region=${encodeURIComponent(expectedRegion)}&year=&platform=&sort=&label=`,
-        {}
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
       expect(res.list).toHaveLength(20);
       expect(res.hasMore).toBe(true);
@@ -133,7 +133,7 @@ describe("API.getDoubanData v10 routing and hasMore hint", () => {
       const res = await client.getDoubanData(type, tag, 20, 0);
       expect(global.fetch).toHaveBeenCalledWith(
         `http://example.local/api/douban?type=${type}&tag=${encodeURIComponent(tag)}&pageSize=20&pageStart=0`,
-        {}
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
       expect(res.hasMore).toBeUndefined();
     }

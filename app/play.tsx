@@ -3,6 +3,7 @@ import { StyleSheet, TouchableOpacity, BackHandler, AppState, AppStateStatus, Vi
 import Toast from "react-native-toast-message";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Video } from "expo-av";
+import { StatusBar } from "expo-status-bar";
 import { useKeepAwake } from "expo-keep-awake";
 import { ThemedView } from "@/components/ThemedView";
 import { ThemedText } from "@/components/ThemedText";
@@ -34,14 +35,13 @@ import {
   applyAudioVolumeMode,
   releaseAudioVolumeSession,
 } from "@/services/audioVolume";
+import { enterImmersive, exitImmersive } from "@/services/immersive";
 import { useSettingsStore } from "@/stores/settingsStore";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import {
-  MidPlaybackStallMonitor,
   PLAYBACK_WATCHDOG_TIMEOUT_MS,
   PlaybackWatchdogController,
   resolvePlayBackAction,
-  shouldAutoSwitchOnWatchdogTimeout,
 } from "@/utils/playbackWatchdog";
 import {
   clampInitialSeekPosition,
@@ -54,6 +54,8 @@ import { classifyPlaybackError, getPlaybackErrorUserMessage } from "@/utils/play
 import Logger from "@/utils/Logger";
 
 const logger = Logger.withTag("PlayScreen");
+
+export const MOBILE_CONTROLS_TIMEOUT_MS = 4000;
 
 // 不可聚焦且不攔截觸控/遙控事件
 const LoadingContainer = memo(
@@ -207,6 +209,7 @@ function PlayScreenInner() {
   const playbackAttemptId = usePlayerStore((s) => s.playbackAttemptId);
   const status = usePlayerStore((s) => s.status);
   const isSeeking = usePlayerStore((s) => s.isSeeking);
+  const isScrubbing = usePlayerStore((s) => s.isScrubbing);
   const seekSeq = usePlayerStore((s) => s.seekSeq);
   const lastSeekTargetMs = usePlayerStore((s) => s.lastSeekTargetMs);
   const showControls = usePlayerStore((s) => s.showControls);
@@ -271,9 +274,59 @@ function PlayScreenInner() {
     }
   }, [adFilterStatus, detail?.source, source, id]);
 
+  const isAudioVolumeMountedRef = useRef(true);
+  const nativeAudioBoundOnceRef = useRef(false);
+  const nativeAudioRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearNativeAudioRetryTimer = useCallback(() => {
+    if (nativeAudioRetryTimerRef.current) {
+      clearTimeout(nativeAudioRetryTimerRef.current);
+      nativeAudioRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const applyNativeAudioVolume = useCallback(
+    (reason: string, allowRetry: boolean, expectedAttemptId?: number) => {
+      if (!isAudioVolumeMountedRef.current) {
+        return;
+      }
+      if (
+        expectedAttemptId !== undefined &&
+        usePlayerStore.getState().playbackAttemptId !== expectedAttemptId
+      ) {
+        return;
+      }
+      const mode = useSettingsStore.getState().audioVolumeMode;
+      applyAudioVolumeMode(mode)
+        .then((result) => {
+          if (!isAudioVolumeMountedRef.current || result === "stale") {
+            return;
+          }
+          if (
+            expectedAttemptId !== undefined &&
+            usePlayerStore.getState().playbackAttemptId !== expectedAttemptId
+          ) {
+            return;
+          }
+          useSettingsStore.getState().setAudioVolumeEffectStatus(result);
+          logger.info(`[AudioVolume] Native rebind (${reason}) mode=${mode}, result=${result}`);
+          if (allowRetry && mode !== "off" && result.includes("@global")) {
+            clearNativeAudioRetryTimer();
+            nativeAudioRetryTimerRef.current = setTimeout(() => {
+              nativeAudioRetryTimerRef.current = null;
+              applyNativeAudioVolume(`${reason}_retry`, false, expectedAttemptId);
+            }, 400);
+          }
+        })
+        .catch(() => {});
+    },
+    [clearNativeAudioRetryTimer]
+  );
+
   useEffect(() => {
-    if (isNativeEngine) {
-      // Native Media3 engine (Batch 0+1) does not attach AudioVolume/AGC effects yet.
+    // On native engine, defer initial non-"off" binding until ExoPlayer is created in load()
+    // so we attach directly to the real player session instead of session 0 (global mix).
+    if (isNativeEngine && audioVolumeMode !== "off" && !nativeAudioBoundOnceRef.current) {
       return;
     }
     let cancelled = false;
@@ -291,14 +344,14 @@ function PlayScreenInner() {
   }, [audioVolumeMode, isNativeEngine]);
 
   useEffect(() => {
-    if (isNativeEngine) {
-      return;
-    }
+    isAudioVolumeMountedRef.current = true;
     acquireAudioVolumeSession();
     return () => {
+      isAudioVolumeMountedRef.current = false;
+      clearNativeAudioRetryTimer();
       releaseAudioVolumeSession().catch(() => {});
     };
-  }, [isNativeEngine]);
+  }, [clearNativeAudioRetryTimer]);
 
   const [hasStartedPlayback, setHasStartedPlayback] = useState(false);
   const watchdogRef = useRef<PlaybackWatchdogController | null>(null);
@@ -461,15 +514,24 @@ function PlayScreenInner() {
       handlePlaybackStatusUpdate(avStatus, { attemptId, expectedUri: activeUrl });
     });
 
+    const audioSessionSub = nativePlayer.onAudioSessionChanged((sessionId) => {
+      clearNativeAudioRetryTimer();
+      nativeAudioBoundOnceRef.current = true;
+      applyNativeAudioVolume(`session_changed_${sessionId}`, false, activeNativeAttemptRef.current);
+    });
+
     return () => {
+      clearNativeAudioRetryTimer();
       statusSub.remove();
       errorSub.remove();
       endedSub.remove();
+      audioSessionSub.remove();
+      nativeAudioBoundOnceRef.current = false;
       nativeLoadedKeyRef.current = null;
       nativeEndedAttemptRef.current = null;
       nativePlayer.release().catch(() => {});
     };
-  }, [isNativeEngine, handlePlaybackStatusUpdate]);
+  }, [isNativeEngine, handlePlaybackStatusUpdate, applyNativeAudioVolume, clearNativeAudioRetryTimer]);
 
   // Native Media3 load trigger (once per attemptId + playableUrl).
   useEffect(() => {
@@ -502,6 +564,7 @@ function PlayScreenInner() {
     activeNativeAttemptRef.current = playbackAttemptId;
     activeNativeUrlRef.current = playableUrl;
 
+    clearNativeAudioRetryTimer();
     const startPositionMs = clampInitialSeekPosition(initialPosition || introEndTime || 0);
     const rate = usePlayerStore.getState().playbackRate;
     nativePlayer
@@ -509,6 +572,16 @@ function PlayScreenInner() {
         startPositionMs,
         rate,
         autoplay: true,
+      })
+      .then(() => {
+        if (
+          !isAudioVolumeMountedRef.current ||
+          usePlayerStore.getState().playbackAttemptId !== playbackAttemptId
+        ) {
+          return;
+        }
+        nativeAudioBoundOnceRef.current = true;
+        applyNativeAudioVolume("native_load", true, playbackAttemptId);
       })
       .catch((err) => {
         const store = usePlayerStore.getState();
@@ -527,10 +600,56 @@ function PlayScreenInner() {
     playbackAttemptId,
     initialPosition,
     introEndTime,
+    applyNativeAudioVolume,
+    clearNativeAudioRetryTimer,
   ]);
 
   const tvRemoteHandler = useTVRemoteHandler();
   const dynamicStyles = useMemo(() => createResponsiveStyles(deviceType), [deviceType]);
+  const isPlaying = Boolean(status?.isLoaded && status.isPlaying);
+  const touchHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearTouchHideTimer = useCallback(() => {
+    if (touchHideTimerRef.current) {
+      clearTimeout(touchHideTimerRef.current);
+      touchHideTimerRef.current = null;
+    }
+  }, []);
+
+  // True immersive fullscreen (hide status + navigation bars) on non-TV playback screens.
+  // Runs at PlayScreenInner mount/unmount so loading and error branches stay consistently immersive.
+  useEffect(() => {
+    if (deviceType === "tv") {
+      return;
+    }
+    enterImmersive();
+    return () => {
+      exitImmersive();
+    };
+  }, [deviceType]);
+
+  // Mobile/tablet auto-hide timer (4s while playing, no modal open, and not scrubbing).
+  // TV keeps using useTVRemoteHandler's existing timer without double-timing.
+  useEffect(() => {
+    if (deviceType === "tv") {
+      clearTouchHideTimer();
+      return;
+    }
+
+    if (showControls && isPlaying && !anyModalOpen && !isScrubbing) {
+      clearTouchHideTimer();
+      touchHideTimerRef.current = setTimeout(() => {
+        touchHideTimerRef.current = null;
+        setShowControls(false);
+      }, MOBILE_CONTROLS_TIMEOUT_MS);
+    } else {
+      clearTouchHideTimer();
+    }
+
+    return () => {
+      clearTouchHideTimer();
+    };
+  }, [deviceType, showControls, isPlaying, anyModalOpen, isScrubbing, clearTouchHideTimer, setShowControls]);
 
   // Keep title in a ref so display-only title updates never reset playback or watchdog.
   const titleRef = useRef(title);
@@ -567,9 +686,9 @@ function PlayScreenInner() {
     if (deviceType === "tv") {
       tvRemoteHandler.onScreenPress();
     } else {
-      setShowControls(!showControls);
+      setShowControls(!usePlayerStore.getState().showControls);
     }
-  }, [deviceType, tvRemoteHandler, setShowControls, showControls]);
+  }, [deviceType, tvRemoteHandler, setShowControls]);
 
   useEffect(() => {
     const handleAppStateChange = (nextAppState: AppStateStatus) => {
@@ -662,26 +781,11 @@ function PlayScreenInner() {
               store.resolvedEpisodeUrl ||
               store.episodes[store.currentEpisodeIndex]?.url ||
               "";
-            const hasDetail = Boolean(useDetailStore.getState().detail);
-            if (
-              shouldAutoSwitchOnWatchdogTimeout({
-                stage: action.stage,
-                hasDetail,
-                hasFailedUrl: Boolean(failedUrl),
-                autoSourceSwitchCount: store.autoSourceSwitchCount,
-              })
-            ) {
-              store.handleVideoError("network", failedUrl, "watchdog_timeout", {
-                attemptId: store.playbackAttemptId,
-                expectedUrl: failedUrl,
-              });
-            } else {
-              store.setPlaybackError(
-                action.message,
-                action.stage === "detail" ? "detail" : "watchdog_timeout",
-                failedUrl || undefined
-              );
-            }
+            store.setPlaybackError(
+              action.message,
+              action.stage === "detail" ? "detail" : "watchdog_timeout",
+              failedUrl || undefined
+            );
           }
         },
       });
@@ -772,76 +876,6 @@ function PlayScreenInner() {
     }
   }, [seekSeq, lastSeekTargetMs]);
 
-  // Mid-playback stall recovery: when BOTH audio & video freeze after playback
-  // has started (e.g. CDN drop, discontinuity hang, or ExoPlayer clock stall),
-  // nudge once at 10s and auto-switch source preserving position at 18s.
-  useEffect(() => {
-    if (!hasStartedPlayback || playbackError) {
-      return;
-    }
-    const monitor = new MidPlaybackStallMonitor();
-    const intervalId = setInterval(() => {
-      const store = usePlayerStore.getState();
-      if (store.playbackError || store.isResolvingAdFilter || store.isLoading) {
-        monitor.reset();
-        return;
-      }
-      const st = store.status;
-      const isLoaded = Boolean(st?.isLoaded);
-      const positionMillis =
-        st?.isLoaded && typeof st.positionMillis === "number" ? st.positionMillis : null;
-      const shouldPlay = !store.isUserPaused;
-      const action = monitor.evaluate({
-        nowMs: Date.now(),
-        positionMillis,
-        isLoaded,
-        shouldPlay,
-        isSeeking: store.isSeeking,
-      });
-
-      if (action === "nudge") {
-        logger.warn("[STALL_MONITOR] Mid-playback stall detected (10s), nudging player");
-        Toast.show({
-          type: "info",
-          text1: "偵測到畫面卡住",
-          text2: "正在嘗試恢復播放…",
-          visibilityTime: 2500,
-        });
-        const player = effectivePlayerRef.current;
-        if (player) {
-          if (positionMillis !== null && positionMillis >= 0 && typeof player.setPositionAsync === "function") {
-            const durationMillis =
-              st?.isLoaded && typeof st.durationMillis === "number" && st.durationMillis > 0
-                ? st.durationMillis
-                : store.estimatedDurationMillis;
-            const rawTarget = positionMillis + 1500;
-            const nudgeTarget =
-              durationMillis > 0 ? Math.min(rawTarget, Math.max(positionMillis, durationMillis - 1000)) : rawTarget;
-            player.setPositionAsync(nudgeTarget).catch(() => {});
-          }
-          player.playAsync?.().catch(() => {});
-        }
-      } else if (action === "switch_source") {
-        const failedUrl =
-          store.resolvedEpisodeUrl ||
-          store.episodes[store.currentEpisodeIndex]?.url ||
-          "";
-        if (failedUrl && useDetailStore.getState().detail) {
-          logger.warn("[STALL_MONITOR] Mid-playback stall persisted (18s), auto-switching source");
-          store.handleVideoError("network", failedUrl, "mid_playback_stall", {
-            attemptId: store.playbackAttemptId,
-            expectedUrl: failedUrl,
-          });
-        }
-      }
-    }, 2000);
-
-    return () => {
-      clearInterval(intervalId);
-      monitor.reset();
-    };
-  }, [hasStartedPlayback, playbackError, playbackAttemptId, effectivePlayerRef]);
-
   const handleRetryLoad = useCallback(() => {
     lastWatchdogKeyRef.current = null;
     nativeLoadedKeyRef.current = null;
@@ -875,9 +909,12 @@ function PlayScreenInner() {
     }
   }, [handleRetryLoad]);
 
+  const statusBarElement = deviceType !== "tv" ? <StatusBar hidden /> : null;
+
   if (playbackError) {
     return (
       <TvSafeArea>
+        {statusBarElement}
         <ThemedView style={dynamicStyles.errorContainer}>
           <ThemedText style={dynamicStyles.errorTitle}>無法播放影片</ThemedText>
           <ThemedText style={dynamicStyles.errorText}>{playbackError}</ThemedText>
@@ -903,6 +940,7 @@ function PlayScreenInner() {
     if (showError) {
       return (
         <TvSafeArea>
+          {statusBarElement}
           <ThemedView style={dynamicStyles.errorContainer}>
             <ThemedText style={dynamicStyles.errorTitle}>無法載入影片</ThemedText>
             <ThemedText style={dynamicStyles.errorText}>
@@ -935,6 +973,7 @@ function PlayScreenInner() {
         hasTVPreferredFocus={deviceType === "tv"}
         style={dynamicStyles.container}
       >
+        {statusBarElement}
         <View
           style={dynamicStyles.loadingContainer}
           pointerEvents="none"
@@ -974,6 +1013,7 @@ function PlayScreenInner() {
       hasTVPreferredFocus={deviceType === "tv" && isWaitingToPlay && !showControls && !anyModalOpen}
       style={dynamicStyles.container}
     >
+      {statusBarElement}
       {deviceType === "tv" ? (
         <View style={dynamicStyles.videoContainer} collapsable={false}>
           {videoLayer}
@@ -997,13 +1037,19 @@ function PlayScreenInner() {
           )}
         </View>
       ) : (
-        <TouchableOpacity
-          activeOpacity={1}
-          style={dynamicStyles.videoContainer}
-          onPress={onScreenPress}
-          disabled={showControls}
-        >
-          {videoLayer}
+        <View style={dynamicStyles.videoContainer} collapsable={false}>
+          <TouchableOpacity
+            testID="non-tv-video-touch-area"
+            activeOpacity={1}
+            style={dynamicStyles.videoSurfaceWrapper}
+            onPress={onScreenPress}
+          >
+            {videoLayer}
+          </TouchableOpacity>
+
+          {showControls && (
+            <PlayerControls showControls={showControls} setShowControls={setShowControls} />
+          )}
 
           <SeekingBar />
 
@@ -1018,7 +1064,7 @@ function PlayScreenInner() {
               <VideoLoadingAnimation showProgressBar />
             </View>
           )}
-        </TouchableOpacity>
+        </View>
       )}
 
       <EpisodeSelectionModal />

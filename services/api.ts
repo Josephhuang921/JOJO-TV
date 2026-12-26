@@ -168,40 +168,171 @@ export interface ServerConfig {
   StorageType: "localstorage" | "redis" | string;
 }
 
+export const DEFAULT_API_TIMEOUT_MS = 15_000;
+
+export class ApiTimeoutError extends Error {
+  public readonly isTimeout = true;
+  public readonly timeoutMs: number;
+
+  constructor(timeoutMs: number, message?: string) {
+    super(message ?? `API request timed out after ${timeoutMs}ms`);
+    this.name = "TimeoutError";
+    this.timeoutMs = timeoutMs;
+    Object.setPrototypeOf(this, ApiTimeoutError.prototype);
+  }
+}
+
+export function isApiTimeoutError(error: unknown): error is ApiTimeoutError {
+  return (
+    error instanceof ApiTimeoutError ||
+    (typeof error === "object" &&
+      error !== null &&
+      ((error as { name?: unknown }).name === "TimeoutError" ||
+        (error as { isTimeout?: unknown }).isTimeout === true))
+  );
+}
+
+const createAbortError = (reason?: unknown): Error => {
+  if (reason instanceof Error) {
+    return reason;
+  }
+  const err = new Error(
+    typeof reason === "string" && reason ? reason : "The operation was aborted."
+  );
+  err.name = "AbortError";
+  return err;
+};
+
 export class API {
   public baseURL: string = "";
+  private defaultTimeoutMs: number = DEFAULT_API_TIMEOUT_MS;
 
   // 会话恢复回调（由 authStore 注册），401 时自动重登并重试一次
   private sessionRestorer: (() => Promise<boolean>) | null = null;
 
-  constructor(baseURL?: string) {
+  constructor(baseURL?: string, timeoutMs: number = DEFAULT_API_TIMEOUT_MS) {
     if (baseURL) {
       this.baseURL = baseURL;
     }
+    this.setTimeoutMs(timeoutMs);
   }
 
   public setBaseUrl(url: string) {
     this.baseURL = url;
   }
 
+  public setTimeoutMs(timeoutMs: number) {
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      this.defaultTimeoutMs = timeoutMs;
+    }
+  }
+
   public setSessionRestorer(restorer: (() => Promise<boolean>) | null) {
     this.sessionRestorer = restorer;
   }
 
-  private async _fetch(url: string, options: RequestInit = {}): Promise<Response> {
+  private async _fetchWithTimeout(
+    fullUrl: string,
+    options: RequestInit,
+    timeoutMs: number
+  ): Promise<Response> {
+    const effectiveTimeoutMs =
+      Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : this.defaultTimeoutMs;
+    const externalSignal = options.signal ?? undefined;
+
+    if (externalSignal?.aborted) {
+      throw createAbortError(externalSignal.reason);
+    }
+
+    const controller = new AbortController();
+    let didTimeout = false;
+    let timeoutError: ApiTimeoutError | null = null;
+    let rejectAbort!: (reason?: unknown) => void;
+
+    const abortPromise = new Promise<never>((_, reject) => {
+      rejectAbort = reject;
+    });
+
+    const onExternalAbort = () => {
+      if (!controller.signal.aborted) {
+        if (externalSignal && externalSignal.reason !== undefined) {
+          controller.abort(externalSignal.reason);
+        } else {
+          controller.abort();
+        }
+      }
+    };
+
+    const onControllerAbort = () => {
+      if (didTimeout && timeoutError) {
+        rejectAbort(timeoutError);
+      } else {
+        rejectAbort(createAbortError(externalSignal?.reason ?? controller.signal.reason));
+      }
+    };
+
+    controller.signal.addEventListener("abort", onControllerAbort, { once: true });
+    if (externalSignal) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const timeoutId = setTimeout(() => {
+      didTimeout = true;
+      timeoutError = new ApiTimeoutError(effectiveTimeoutMs);
+      if (!controller.signal.aborted) {
+        controller.abort(timeoutError);
+      } else {
+        rejectAbort(timeoutError);
+      }
+    }, effectiveTimeoutMs);
+
+    const mergedOptions: RequestInit = {
+      ...options,
+      signal: controller.signal,
+    };
+
+    const fetchPromise = Promise.resolve().then(() => fetch(fullUrl, mergedOptions));
+    // Prevent unhandled rejection if abortPromise wins the race before fetch settles
+    fetchPromise.catch(() => {});
+
+    try {
+      return await Promise.race([fetchPromise, abortPromise]);
+    } catch (error) {
+      if (didTimeout && timeoutError) {
+        throw timeoutError;
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutId);
+      controller.signal.removeEventListener("abort", onControllerAbort);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  }
+
+  private async _fetch(
+    url: string,
+    options: RequestInit = {},
+    timeoutMs: number = this.defaultTimeoutMs
+  ): Promise<Response> {
     if (!this.baseURL) {
       throw new Error("API_URL_NOT_SET");
     }
 
     // 框架默认会携带 cookie，无需手动设置
-    const response = await fetch(`${this.baseURL}${url}`, options);
+    const response = await this._fetchWithTimeout(`${this.baseURL}${url}`, options, timeoutMs);
 
     if (response.status === 401) {
       // 会话过期：自动重登后重试一次（登录接口本身除外，避免循环）
       if (this.sessionRestorer && !url.startsWith("/api/login")) {
         const restored = await this.sessionRestorer();
         if (restored) {
-          const retryResponse = await fetch(`${this.baseURL}${url}`, options);
+          const retryResponse = await this._fetchWithTimeout(
+            `${this.baseURL}${url}`,
+            options,
+            timeoutMs
+          );
           if (retryResponse.status === 401) {
             throw new Error("UNAUTHORIZED");
           }
